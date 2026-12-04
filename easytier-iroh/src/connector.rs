@@ -1,22 +1,45 @@
 //! Outbound [`ExternalTunnelConnector`] for dialling `iroh://<endpoint-id>`.
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
 use easytier_core::{connectivity::manual::ExternalTunnelConnector, tunnel::Tunnel};
 use iroh::Endpoint;
 use url::Url;
 
-use crate::{PEER_ALPN, SCHEME, parse_endpoint_url, tunnel::IrohTunnel};
+use crate::{
+    PEER_ALPN, SCHEME, guard::MeshGuard, parse_endpoint_url, registry::ConnectionRegistry,
+    tunnel::IrohTunnel,
+};
 
 /// Dials `iroh://<endpoint-id>` peers using the instance's shared [`Endpoint`].
 #[derive(Debug, Clone)]
 pub struct IrohConnector {
     endpoint: Endpoint,
+    mesh_guard: Option<Arc<MeshGuard>>,
+    registry: Option<Arc<ConnectionRegistry>>,
 }
 
 impl IrohConnector {
     pub fn new(endpoint: Endpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            mesh_guard: None,
+            registry: None,
+        }
+    }
+
+    pub fn with_m4(
+        endpoint: Endpoint,
+        mesh_guard: Arc<MeshGuard>,
+        registry: Arc<ConnectionRegistry>,
+    ) -> Self {
+        Self {
+            endpoint,
+            mesh_guard: Some(mesh_guard),
+            registry: Some(registry),
+        }
     }
 }
 
@@ -39,12 +62,17 @@ impl ExternalTunnelConnector for IrohConnector {
             .await
             .with_context(|| format!("failed to connect to iroh peer {url}"))?;
 
+        if let Some(ref reg) = self.registry {
+            reg.register(conn.clone());
+        }
+
         // Pass the exact dialled URL as remote_addr so EasyTier's connector
         // manager recognises the tunnel as alive and does not redial.
-        Ok(Box::new(IrohTunnel::new(
+        Ok(Box::new(IrohTunnel::new_with_guard(
             conn,
             self.endpoint.id(),
             url.clone(),
+            self.mesh_guard.clone(),
         )))
     }
 }

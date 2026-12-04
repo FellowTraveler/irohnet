@@ -1,7 +1,7 @@
 //! External listener factory and [`SocketListener`] for incoming `iroh://`
 //! peer connections.
 
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use anyhow::{bail, ensure};
 use async_trait::async_trait;
@@ -11,12 +11,18 @@ use easytier_core::{
     socket::SocketListener,
     tunnel::Tunnel,
 };
-use iroh::Endpoint;
+use iroh::{Endpoint, endpoint::Connection};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::{PEER_ALPN, SCHEME, endpoint_url, parse_endpoint_url, tunnel::IrohTunnel};
+use crate::{
+    BUNDLE_ALPN, PEER_ALPN, SCHEME, endpoint_url, guard::MeshGuard, parse_endpoint_url,
+    registry::ConnectionRegistry, tunnel::IrohTunnel,
+};
+
+/// Callback invoked for incoming connections negotiating [`BUNDLE_ALPN`].
+pub type BundleConnectionHandler = Arc<dyn Fn(Connection) + Send + Sync>;
 
 /// Maximum concurrent in-flight QUIC handshakes accepted by one listener.
 const MAX_CONCURRENT_HANDSHAKES: usize = 32;
@@ -25,14 +31,47 @@ const MAX_CONCURRENT_HANDSHAKES: usize = 32;
 const ACCEPTED_QUEUE_CAPACITY: usize = 32;
 
 /// Registers the `iroh` scheme with EasyTier's native external listener seam.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IrohListenerFactory {
     endpoint: Endpoint,
+    mesh_guard: Option<Arc<MeshGuard>>,
+    registry: Option<Arc<ConnectionRegistry>>,
+    bundle_handler: Option<BundleConnectionHandler>,
+}
+
+impl fmt::Debug for IrohListenerFactory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrohListenerFactory")
+            .field("endpoint_id", &self.endpoint.id().to_string())
+            .field("guarded", &self.mesh_guard.is_some())
+            .field("tracked", &self.registry.is_some())
+            .field("bundle_sync", &self.bundle_handler.is_some())
+            .finish()
+    }
 }
 
 impl IrohListenerFactory {
     pub fn new(endpoint: Endpoint) -> Self {
-        Self { endpoint }
+        Self {
+            endpoint,
+            mesh_guard: None,
+            registry: None,
+            bundle_handler: None,
+        }
+    }
+
+    pub fn with_m4(
+        endpoint: Endpoint,
+        mesh_guard: Arc<MeshGuard>,
+        registry: Arc<ConnectionRegistry>,
+        bundle_handler: Option<BundleConnectionHandler>,
+    ) -> Self {
+        Self {
+            endpoint,
+            mesh_guard: Some(mesh_guard),
+            registry: Some(registry),
+            bundle_handler,
+        }
     }
 }
 
@@ -48,18 +87,31 @@ impl ExternalListenerFactory<NativeAcceptedTransport> for IrohListenerFactory {
         Box::new(IrohSocketListener {
             endpoint: self.endpoint.clone(),
             local_url: request.url,
+            mesh_guard: self.mesh_guard.clone(),
+            registry: self.registry.clone(),
+            bundle_handler: self.bundle_handler.clone(),
             accepted_rx: None,
             cancel: CancellationToken::new(),
         })
     }
 }
 
-#[derive(Debug)]
 struct IrohSocketListener {
     endpoint: Endpoint,
     local_url: Url,
+    mesh_guard: Option<Arc<MeshGuard>>,
+    registry: Option<Arc<ConnectionRegistry>>,
+    bundle_handler: Option<BundleConnectionHandler>,
     accepted_rx: Option<mpsc::Receiver<Box<dyn Tunnel>>>,
     cancel: CancellationToken,
+}
+
+impl fmt::Debug for IrohSocketListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IrohSocketListener")
+            .field("local_url", &self.local_url)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Drop for IrohSocketListener {
@@ -85,7 +137,14 @@ impl SocketListener for IrohSocketListener {
         let (tx, rx) = mpsc::channel(ACCEPTED_QUEUE_CAPACITY);
         let cancel = self.cancel.clone();
         let endpoint = self.endpoint.clone();
-        tokio::spawn(accept_loop(endpoint, tx, cancel));
+        tokio::spawn(accept_loop(
+            endpoint,
+            tx,
+            self.mesh_guard.clone(),
+            self.registry.clone(),
+            self.bundle_handler.clone(),
+            cancel,
+        ));
         self.accepted_rx = Some(rx);
         Ok(())
     }
@@ -111,6 +170,9 @@ impl SocketListener for IrohSocketListener {
 async fn accept_loop(
     endpoint: Endpoint,
     tx: mpsc::Sender<Box<dyn Tunnel>>,
+    mesh_guard: Option<Arc<MeshGuard>>,
+    registry: Option<Arc<ConnectionRegistry>>,
+    bundle_handler: Option<BundleConnectionHandler>,
     cancel: CancellationToken,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
@@ -133,6 +195,9 @@ async fn accept_loop(
         };
 
         let tx = tx.clone();
+        let mesh_guard = mesh_guard.clone();
+        let registry = registry.clone();
+        let bundle_handler = bundle_handler.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
             let _permit = permit;
@@ -148,6 +213,18 @@ async fn accept_loop(
                 },
             };
 
+            if conn.alpn() == BUNDLE_ALPN {
+                if let Some(handler) = bundle_handler {
+                    handler(conn);
+                } else {
+                    tracing::debug!(
+                        remote = %conn.remote_id().fmt_short(),
+                        "ignoring incoming bundle sync connection (no handler configured)"
+                    );
+                }
+                return;
+            }
+
             if conn.alpn() != PEER_ALPN {
                 tracing::debug!(
                     remote = %conn.remote_id().fmt_short(),
@@ -157,8 +234,14 @@ async fn accept_loop(
                 return;
             }
 
+            if let Some(ref reg) = registry {
+                reg.register(conn.clone());
+            }
+
             let remote_url = endpoint_url(conn.remote_id());
-            let tunnel: Box<dyn Tunnel> = Box::new(IrohTunnel::new(conn, local_id, remote_url));
+            let tunnel: Box<dyn Tunnel> = Box::new(IrohTunnel::new_with_guard(
+                conn, local_id, remote_url, mesh_guard,
+            ));
             let _ = tx.send(tunnel).await;
         });
     }

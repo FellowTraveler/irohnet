@@ -176,6 +176,22 @@ impl IrohEndpoint {
         seed_peer_lookup(&self.lookup, id, &self.relay_urls, direct_addrs);
     }
 
+    /// Refreshes addressing hints in `MemoryLookup` from an updated signed
+    /// bundle's relay URLs and member peer hints.
+    pub fn sync_peers(&self, relay_urls: &[RelayUrl], peers: &[PeerHint]) {
+        let relays = if relay_urls.is_empty() {
+            &self.relay_urls
+        } else {
+            relay_urls
+        };
+        let local_id = self.id();
+        for peer in peers {
+            if peer.id != local_id {
+                seed_peer_lookup(&self.lookup, peer.id, relays, &peer.direct_addrs);
+            }
+        }
+    }
+
     /// Gracefully closes the underlying iroh endpoint.
     pub async fn close(self) {
         self.endpoint.close().await;
