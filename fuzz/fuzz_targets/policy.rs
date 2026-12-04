@@ -26,6 +26,8 @@ fuzz_target!(|data: &[u8]| {
                 ipv4: "10.77.0.1".parse().unwrap(),
                 tags: vec!["t1".to_owned()],
                 direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
             },
             easytier_iroh::bundle::BundleDevice {
                 name: "dev-b".to_owned(),
@@ -33,6 +35,8 @@ fuzz_target!(|data: &[u8]| {
                 ipv4: "10.77.0.2".parse().unwrap(),
                 tags: vec!["t2".to_owned()],
                 direct_addrs: Vec::new(),
+                advertise_routes: vec!["198.51.100.0/24".parse().unwrap()],
+                exit_node: true,
             },
         ],
         policy,

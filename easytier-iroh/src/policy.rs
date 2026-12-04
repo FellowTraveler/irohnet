@@ -28,12 +28,16 @@ pub struct DeviceIdentity {
     pub name: String,
     pub endpoint_id: EndpointId,
     pub ipv4: Ipv4Addr,
+    pub advertise_routes: Vec<Ipv4Cidr>,
+    pub exit_node: bool,
 }
 
 #[derive(Debug, Clone)]
 struct CompiledRule {
     src: HashSet<EndpointId>,
-    dst: HashSet<EndpointId>,
+    dst_devices: HashSet<EndpointId>,
+    dst_cidrs: Vec<Ipv4Cidr>,
+    dst_exit: bool,
     proto: PolicyProto,
     ports: Vec<PortRange>,
 }
@@ -76,17 +80,22 @@ impl CompiledPolicy {
                     name: dev.name.clone(),
                     endpoint_id: dev.endpoint_id,
                     ipv4: dev.ipv4,
+                    advertise_routes: dev.advertise_routes.clone(),
+                    exit_node: dev.exit_node,
                 },
             );
         }
 
         let mut rules = Vec::with_capacity(payload.policy.rules.len());
         for rule in &payload.policy.rules {
-            let src = resolve_selectors(&rule.src, &all_ids, &by_name, &by_tag);
-            let dst = resolve_selectors(&rule.dst, &all_ids, &by_name, &by_tag);
+            let src = resolve_device_selectors(&rule.src, &all_ids, &by_name, &by_tag);
+            let (dst_devices, dst_cidrs, dst_exit) =
+                resolve_dst_selectors(&rule.dst, &all_ids, &by_name, &by_tag);
             rules.push(CompiledRule {
                 src,
-                dst,
+                dst_devices,
+                dst_cidrs,
+                dst_exit,
                 proto: rule.proto,
                 ports: rule.ports.clone(),
             });
@@ -129,8 +138,18 @@ impl CompiledPolicy {
         self.by_id.keys().copied()
     }
 
+    pub fn is_exit_node(&self, id: &EndpointId) -> bool {
+        self.by_id.get(id).is_some_and(|dev| dev.exit_node)
+    }
+
+    pub fn advertises_ip(&self, id: &EndpointId, ip: Ipv4Addr) -> bool {
+        self.by_id
+            .get(id)
+            .is_some_and(|dev| dev.advertise_routes.iter().any(|cidr| cidr.contains(&ip)))
+    }
+
     /// Evaluates whether `src` is explicitly permitted to initiate traffic to
-    /// `dst` using `proto` and optional `dst_port`. Deny-by-default.
+    /// mesh device `dst` using `proto` and optional `dst_port`. Deny-by-default.
     pub fn allows(
         &self,
         src: EndpointId,
@@ -141,13 +160,43 @@ impl CompiledPolicy {
         if !self.is_member(&src) || !self.is_member(&dst) {
             return false;
         }
-        self.rules
-            .iter()
-            .any(|rule| rule_matches(rule, src, dst, proto, dst_port))
+        self.rules.iter().any(|rule| {
+            rule.src.contains(&src)
+                && rule.dst_devices.contains(&dst)
+                && proto_and_port_match(rule, proto, dst_port)
+        })
+    }
+
+    /// Evaluates whether `src` is permitted to reach external subnet host `dst_ip`.
+    pub fn allows_cidr(
+        &self,
+        src: EndpointId,
+        dst_ip: Ipv4Addr,
+        proto: IpProto,
+        dst_port: Option<u16>,
+    ) -> bool {
+        if !self.is_member(&src) {
+            return false;
+        }
+        self.rules.iter().any(|rule| {
+            rule.src.contains(&src)
+                && rule.dst_cidrs.iter().any(|cidr| cidr.contains(&dst_ip))
+                && proto_and_port_match(rule, proto, dst_port)
+        })
+    }
+
+    /// Evaluates whether `src` is permitted to send traffic out an exit node.
+    pub fn allows_exit(&self, src: EndpointId, proto: IpProto, dst_port: Option<u16>) -> bool {
+        if !self.is_member(&src) {
+            return false;
+        }
+        self.rules.iter().any(|rule| {
+            rule.src.contains(&src) && rule.dst_exit && proto_and_port_match(rule, proto, dst_port)
+        })
     }
 }
 
-fn resolve_selectors(
+fn resolve_device_selectors(
     selectors: &[String],
     all_ids: &HashSet<EndpointId>,
     by_name: &HashMap<&str, EndpointId>,
@@ -170,16 +219,38 @@ fn resolve_selectors(
     out
 }
 
-fn rule_matches(
-    rule: &CompiledRule,
-    src: EndpointId,
-    dst: EndpointId,
-    proto: IpProto,
-    dst_port: Option<u16>,
-) -> bool {
-    if !rule.src.contains(&src) || !rule.dst.contains(&dst) {
-        return false;
+fn resolve_dst_selectors(
+    selectors: &[String],
+    all_ids: &HashSet<EndpointId>,
+    by_name: &HashMap<&str, EndpointId>,
+    by_tag: &HashMap<&str, Vec<EndpointId>>,
+) -> (HashSet<EndpointId>, Vec<Ipv4Cidr>, bool) {
+    let mut devices = HashSet::new();
+    let mut cidrs = Vec::new();
+    let mut exit = false;
+    for sel in selectors {
+        if sel == "exit" {
+            exit = true;
+        } else if let Some(raw_cidr) = sel.strip_prefix("cidr:") {
+            if let Ok(cidr) = raw_cidr.parse::<Ipv4Cidr>() {
+                cidrs.push(cidr);
+            }
+        } else if sel == "*" {
+            devices.extend(all_ids.iter().copied());
+        } else if let Some(name) = sel.strip_prefix("device:") {
+            if let Some(&id) = by_name.get(name) {
+                devices.insert(id);
+            }
+        } else if let Some(tag) = sel.strip_prefix("tag:")
+            && let Some(ids) = by_tag.get(tag)
+        {
+            devices.extend(ids.iter().copied());
+        }
     }
+    (devices, cidrs, exit)
+}
+
+fn proto_and_port_match(rule: &CompiledRule, proto: IpProto, dst_port: Option<u16>) -> bool {
     match (rule.proto, proto) {
         (PolicyProto::Any, _) => true,
         (PolicyProto::Icmp, IpProto::Icmp) => true,
@@ -218,6 +289,8 @@ mod tests {
                     ipv4: "10.77.0.1".parse().unwrap(),
                     tags: vec!["admin".to_owned()],
                     direct_addrs: Vec::new(),
+                    advertise_routes: Vec::new(),
+                    exit_node: false,
                 },
                 BundleDevice {
                     name: "intel".to_owned(),
@@ -225,6 +298,8 @@ mod tests {
                     ipv4: "10.77.0.2".parse().unwrap(),
                     tags: vec!["workstation".to_owned()],
                     direct_addrs: Vec::new(),
+                    advertise_routes: vec!["198.51.100.0/24".parse().unwrap()],
+                    exit_node: true,
                 },
             ],
             policy: PolicySpec { rules },
@@ -286,5 +361,46 @@ mod tests {
         // Outsiders never allowed even with wildcard rules.
         assert!(!policy.allows(outsider, b, IpProto::Icmp, None));
         assert!(!policy.allows(a, outsider, IpProto::Icmp, None));
+    }
+
+    #[test]
+    fn evaluates_cidr_and_exit_route_selectors_deny_by_default() {
+        let a = SecretKey::generate().public();
+        let b = SecretKey::generate().public();
+        let payload = test_bundle(
+            a,
+            b,
+            vec![
+                PolicyRuleSpec {
+                    src: vec!["device:arm".to_owned()],
+                    dst: vec!["cidr:198.51.100.0/24".to_owned()],
+                    proto: PolicyProto::Tcp,
+                    ports: vec![PortRange::Range { start: 80, end: 80 }],
+                },
+                PolicyRuleSpec {
+                    src: vec!["device:arm".to_owned()],
+                    dst: vec!["exit".to_owned()],
+                    proto: PolicyProto::Tcp,
+                    ports: vec![PortRange::Range {
+                        start: 443,
+                        end: 443,
+                    }],
+                },
+            ],
+        );
+        let policy = CompiledPolicy::compile(&payload).unwrap();
+
+        assert!(policy.advertises_ip(&b, "198.51.100.10".parse().unwrap()));
+        assert!(!policy.advertises_ip(&a, "198.51.100.10".parse().unwrap()));
+        assert!(policy.is_exit_node(&b));
+        assert!(!policy.is_exit_node(&a));
+
+        assert!(policy.allows_cidr(a, "198.51.100.10".parse().unwrap(), IpProto::Tcp, Some(80)));
+        assert!(!policy.allows_cidr(a, "198.51.100.10".parse().unwrap(), IpProto::Tcp, Some(22)));
+        assert!(!policy.allows_cidr(b, "198.51.100.10".parse().unwrap(), IpProto::Tcp, Some(80)));
+
+        assert!(policy.allows_exit(a, IpProto::Tcp, Some(443)));
+        assert!(!policy.allows_exit(a, IpProto::Tcp, Some(80)));
+        assert!(!policy.allows_exit(b, IpProto::Tcp, Some(443)));
     }
 }

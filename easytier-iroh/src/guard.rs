@@ -189,13 +189,17 @@ impl MeshGuard {
             .ipv4_of(&remote_id)
             .ok_or(GuardDropReason::NotAMember)?;
 
-        // D5: fail closed if EasyTier encryption, compression, or exit-node marker is set.
-        if hdr.is_encrypted() || hdr.is_compressed() || hdr.is_exit_node() {
+        // D5: fail closed if EasyTier encryption or compression is set.
+        if hdr.is_encrypted() || hdr.is_compressed() {
             return Err(GuardDropReason::ForbiddenFlags);
         }
 
+        let is_exit_flag = hdr.is_exit_node();
         let ptype = hdr.packet_type;
         if is_allowed_control_type(ptype) {
+            if is_exit_flag {
+                return Err(GuardDropReason::ForbiddenFlags);
+            }
             return Ok(false);
         }
         if ptype != PacketType::Data as u8 {
@@ -209,18 +213,32 @@ impl MeshGuard {
         }
 
         let parsed = parse_ipv4_packet(packet.payload())?;
-
-        // D4: cryptokey routing address binding.
-        if is_egress {
-            if parsed.src_ip != local_ip || parsed.dst_ip != remote_ip {
-                return Err(GuardDropReason::AddressSpoof);
-            }
-        } else if parsed.src_ip != remote_ip || parsed.dst_ip != local_ip {
-            return Err(GuardDropReason::AddressSpoof);
-        }
+        let scope = classify_route_scope(
+            &policy,
+            self.local_id,
+            remote_id,
+            local_ip,
+            remote_ip,
+            parsed.src_ip,
+            parsed.dst_ip,
+            is_egress,
+            is_exit_flag,
+        )?;
+        let (ct_local_ip, ct_remote_ip) = if is_egress {
+            (parsed.src_ip, parsed.dst_ip)
+        } else {
+            (parsed.dst_ip, parsed.src_ip)
+        };
 
         self.check_l4(
-            &policy, remote_id, local_ip, remote_ip, parsed.l4, is_egress, now,
+            &policy,
+            remote_id,
+            scope,
+            ct_local_ip,
+            ct_remote_ip,
+            parsed.l4,
+            is_egress,
+            now,
         )?;
         Ok(true)
     }
@@ -230,26 +248,17 @@ impl MeshGuard {
         &self,
         policy: &CompiledPolicy,
         remote_id: EndpointId,
+        scope: RouteScope,
         local_ip: Ipv4Addr,
         remote_ip: Ipv4Addr,
         l4: ParsedL4,
         is_egress: bool,
         now: Instant,
     ) -> Result<(), GuardDropReason> {
-        let (src_id, dst_id, init_dir, reply_dir) = if is_egress {
-            (
-                self.local_id,
-                remote_id,
-                FlowDirection::Outbound,
-                FlowDirection::Inbound,
-            )
+        let (init_dir, reply_dir) = if is_egress {
+            (FlowDirection::Outbound, FlowDirection::Inbound)
         } else {
-            (
-                remote_id,
-                self.local_id,
-                FlowDirection::Inbound,
-                FlowDirection::Outbound,
-            )
+            (FlowDirection::Inbound, FlowDirection::Outbound)
         };
 
         match l4 {
@@ -259,9 +268,8 @@ impl MeshGuard {
                 is_pure_syn,
             } => self.check_port_flow(
                 policy,
-                src_id,
-                dst_id,
                 remote_id,
+                scope,
                 IpProto::Tcp,
                 local_ip,
                 remote_ip,
@@ -275,9 +283,8 @@ impl MeshGuard {
             ),
             ParsedL4::Udp { src_port, dst_port } => self.check_port_flow(
                 policy,
-                src_id,
-                dst_id,
                 remote_id,
+                scope,
                 IpProto::Udp,
                 local_ip,
                 remote_ip,
@@ -290,7 +297,14 @@ impl MeshGuard {
                 now,
             ),
             ParsedL4::IcmpEchoRequest { id } => {
-                if policy.allows(src_id, dst_id, IpProto::Icmp, None) {
+                if self.scope_allows_initiation(
+                    policy,
+                    remote_id,
+                    scope,
+                    IpProto::Icmp,
+                    None,
+                    is_egress,
+                ) {
                     let key = FlowKey {
                         peer: remote_id,
                         proto: IpProto::Icmp,
@@ -323,7 +337,15 @@ impl MeshGuard {
                     .lock()
                     .expect("conntrack lock poisoned")
                     .check_and_refresh(&reply_key, now)
-                    || policy.allows(src_id, dst_id, IpProto::Icmp, None)
+                    || (matches!(scope, RouteScope::MeshDevice)
+                        && self.scope_allows_initiation(
+                            policy,
+                            remote_id,
+                            scope,
+                            IpProto::Icmp,
+                            None,
+                            is_egress,
+                        ))
                 {
                     return Ok(());
                 }
@@ -336,9 +358,8 @@ impl MeshGuard {
     fn check_port_flow(
         &self,
         policy: &CompiledPolicy,
-        src_id: EndpointId,
-        dst_id: EndpointId,
         remote_id: EndpointId,
+        scope: RouteScope,
         proto: IpProto,
         local_ip: Ipv4Addr,
         remote_ip: Ipv4Addr,
@@ -355,7 +376,8 @@ impl MeshGuard {
         } else {
             (dst_port, src_port)
         };
-        if policy.allows(src_id, dst_id, proto, Some(dst_port)) {
+        if self.scope_allows_initiation(policy, remote_id, scope, proto, Some(dst_port), is_egress)
+        {
             let key = FlowKey {
                 peer: remote_id,
                 proto,
@@ -394,6 +416,106 @@ impl MeshGuard {
             Err(GuardDropReason::PolicyDenied)
         }
     }
+
+    fn scope_allows_initiation(
+        &self,
+        policy: &CompiledPolicy,
+        remote_id: EndpointId,
+        scope: RouteScope,
+        proto: IpProto,
+        dst_port: Option<u16>,
+        is_egress: bool,
+    ) -> bool {
+        match scope {
+            RouteScope::MeshDevice => {
+                let (src_id, dst_id) = if is_egress {
+                    (self.local_id, remote_id)
+                } else {
+                    (remote_id, self.local_id)
+                };
+                policy.allows(src_id, dst_id, proto, dst_port)
+            }
+            RouteScope::SubnetRequest { initiator, dst_ip } => {
+                policy.allows_cidr(initiator, dst_ip, proto, dst_port)
+            }
+            RouteScope::ExitRequest { initiator } => policy.allows_exit(initiator, proto, dst_port),
+            RouteScope::SubnetReply | RouteScope::ExitReply => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RouteScope {
+    MeshDevice,
+    SubnetRequest {
+        initiator: EndpointId,
+        dst_ip: Ipv4Addr,
+    },
+    SubnetReply,
+    ExitRequest {
+        initiator: EndpointId,
+    },
+    ExitReply,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_route_scope(
+    policy: &CompiledPolicy,
+    local_id: EndpointId,
+    remote_id: EndpointId,
+    local_ip: Ipv4Addr,
+    remote_ip: Ipv4Addr,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    is_egress: bool,
+    is_exit_flag: bool,
+) -> Result<RouteScope, GuardDropReason> {
+    let subnet = policy.subnet();
+    let (expected_mesh_src, expected_mesh_dst, initiator, gateway) = if is_egress {
+        (local_ip, remote_ip, local_id, remote_id)
+    } else {
+        (remote_ip, local_ip, remote_id, local_id)
+    };
+
+    if src_ip == expected_mesh_src && dst_ip == expected_mesh_dst {
+        return if is_exit_flag {
+            Err(GuardDropReason::ForbiddenFlags)
+        } else {
+            Ok(RouteScope::MeshDevice)
+        };
+    }
+
+    // Forward direction: mesh device -> external subnet or exit node.
+    if src_ip == expected_mesh_src && !subnet.contains(&dst_ip) {
+        if is_exit_flag {
+            return if policy.is_exit_node(&gateway) {
+                Ok(RouteScope::ExitRequest { initiator })
+            } else {
+                Err(GuardDropReason::ForbiddenFlags)
+            };
+        }
+        return if policy.advertises_ip(&gateway, dst_ip) {
+            Ok(RouteScope::SubnetRequest { initiator, dst_ip })
+        } else {
+            Err(GuardDropReason::AddressSpoof)
+        };
+    }
+
+    // Return direction: external host (via authorized router/exit) -> mesh device.
+    let reply_origin = if is_egress { local_id } else { remote_id };
+    if !subnet.contains(&src_ip) && dst_ip == expected_mesh_dst {
+        if is_exit_flag {
+            return Err(GuardDropReason::ForbiddenFlags);
+        }
+        if policy.advertises_ip(&reply_origin, src_ip) {
+            return Ok(RouteScope::SubnetReply);
+        }
+        if policy.is_exit_node(&reply_origin) {
+            return Ok(RouteScope::ExitReply);
+        }
+    }
+
+    Err(GuardDropReason::AddressSpoof)
 }
 
 fn is_allowed_control_type(packet_type: u8) -> bool {

@@ -13,7 +13,7 @@ async-trait.workspace = true
 bytes.workspace = true
 cidr = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive", "env"] }
-easytier = { workspace = true, features = ["tun", "logging", "icmp-proxy"] }
+easytier = { workspace = true, features = ["tun", "logging", "icmp-proxy", "smoltcp", "proxy-cidr-monitor"] }
 easytier-core.workspace = true
 easytier-proto = { workspace = true, features = ["core"] }
 futures = { workspace = true, features = ["std", "async-await"] }

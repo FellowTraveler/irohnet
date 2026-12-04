@@ -53,6 +53,9 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         exclude_cidrs: Vec::new(),
         dns_listen_addr: None,
         dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "node-b".to_owned(),
             endpoint_id: id_b,
@@ -82,6 +85,9 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         exclude_cidrs: Vec::new(),
         dns_listen_addr: None,
         dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "node-a".to_owned(),
             endpoint_id: id_a,
@@ -217,6 +223,8 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
                 ipv4: "10.77.2.1".parse().unwrap(),
                 tags: Vec::new(),
                 direct_addrs: addr_a.into_iter().collect(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
             },
             BundleDevice {
                 name: "node-b".to_owned(),
@@ -224,6 +232,8 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
                 ipv4: "10.77.2.2".parse().unwrap(),
                 tags: Vec::new(),
                 direct_addrs: addr_b.into_iter().collect(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
             },
         ];
         if include_c {
@@ -233,6 +243,8 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
                 ipv4: "10.77.2.3".parse().unwrap(),
                 tags: Vec::new(),
                 direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
             });
         }
         let payload = BundlePayload {
@@ -281,6 +293,9 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
         exclude_cidrs: Vec::new(),
         dns_listen_addr: None,
         dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
         peers: Vec::new(),
     };
     let cfg_b = NodeConfig {
@@ -461,6 +476,9 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         exclude_cidrs: Vec::new(),
         dns_listen_addr: None,
         dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "relay-b".to_owned(),
             endpoint_id: id_b,
@@ -488,6 +506,9 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         exclude_cidrs: Vec::new(),
         dns_listen_addr: None,
         dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "relay-a".to_owned(),
             endpoint_id: id_a,

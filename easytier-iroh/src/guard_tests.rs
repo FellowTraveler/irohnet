@@ -71,6 +71,8 @@ fn make_pair_guards() -> (EndpointId, EndpointId, MeshGuard, MeshGuard) {
                 ipv4: "10.77.0.1".parse().unwrap(),
                 tags: Vec::new(),
                 direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
             },
             BundleDevice {
                 name: "b".to_owned(),
@@ -78,6 +80,8 @@ fn make_pair_guards() -> (EndpointId, EndpointId, MeshGuard, MeshGuard) {
                 ipv4: "10.77.0.2".parse().unwrap(),
                 tags: Vec::new(),
                 direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
             },
         ],
         policy: PolicySpec {
@@ -316,4 +320,172 @@ fn parsers_never_panic_on_adversarial_byte_inputs() {
             let _ = toml::from_str::<PolicySpec>(text);
         }
     }
+}
+
+#[test]
+fn enforces_signed_subnet_routes_and_exit_node_grants_fail_closed() {
+    let id_client = SecretKey::generate().public();
+    let id_router = SecretKey::generate().public();
+    let ip_client: Ipv4Addr = "10.77.0.1".parse().unwrap();
+    let ip_lan: Ipv4Addr = "198.51.100.10".parse().unwrap();
+    let ip_wan: Ipv4Addr = "203.0.113.10".parse().unwrap();
+
+    let bundle = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "irohnet".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![
+            BundleDevice {
+                name: "client".to_owned(),
+                endpoint_id: id_client,
+                ipv4: ip_client,
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "router".to_owned(),
+                endpoint_id: id_router,
+                ipv4: "10.77.0.2".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: vec!["198.51.100.0/24".parse().unwrap()],
+                exit_node: true,
+            },
+        ],
+        policy: PolicySpec {
+            rules: vec![
+                PolicyRuleSpec {
+                    src: vec!["device:client".to_owned()],
+                    dst: vec!["cidr:198.51.100.0/24".to_owned()],
+                    proto: PolicyProto::Tcp,
+                    ports: vec![PortRange::Range { start: 80, end: 80 }],
+                },
+                PolicyRuleSpec {
+                    src: vec!["device:client".to_owned()],
+                    dst: vec!["exit".to_owned()],
+                    proto: PolicyProto::Tcp,
+                    ports: vec![PortRange::Range {
+                        start: 443,
+                        end: 443,
+                    }],
+                },
+            ],
+        },
+    };
+    let compiled = Arc::new(CompiledPolicy::compile(&bundle).unwrap());
+    let g_client = MeshGuard::new(id_client, compiled.clone());
+    let g_router = MeshGuard::new(id_router, compiled);
+
+    // 1. Authorized subnet route (client -> 198.51.100.10:80) + stateful SYN-ACK reply.
+    let lan_syn = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_client, ip_lan, 50001, 80, TCP_FLAG_SYN, 0),
+    );
+    let lan_reply = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_lan, ip_client, 80, 50001, TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+    );
+    // Unsolicited LAN reply before client initiates must fail closed.
+    assert_eq!(
+        g_client.check_ingress(id_router, &lan_reply),
+        GuardDecision::Deny(GuardDropReason::PolicyDenied)
+    );
+    assert_eq!(
+        g_client.check_egress(id_router, &lan_syn),
+        GuardDecision::Allow
+    );
+    assert_eq!(
+        g_router.check_ingress(id_client, &lan_syn),
+        GuardDecision::Allow
+    );
+    assert_eq!(
+        g_router.check_egress(id_client, &lan_reply),
+        GuardDecision::Allow
+    );
+    assert_eq!(
+        g_client.check_ingress(id_router, &lan_reply),
+        GuardDecision::Allow
+    );
+
+    // Denied port on advertised subnet (22) blocked.
+    let lan_ssh = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_client, ip_lan, 50002, 22, TCP_FLAG_SYN, 0),
+    );
+    assert_eq!(
+        g_client.check_egress(id_router, &lan_ssh),
+        GuardDecision::Deny(GuardDropReason::PolicyDenied)
+    );
+
+    // Unadvertised CIDR without EXIT_NODE flag blocked as AddressSpoof.
+    let wan_no_exit = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_client, ip_wan, 50003, 443, TCP_FLAG_SYN, 0),
+    );
+    assert_eq!(
+        g_client.check_egress(id_router, &wan_no_exit),
+        GuardDecision::Deny(GuardDropReason::AddressSpoof)
+    );
+
+    // 2. Authorized exit-node traffic (EXIT_NODE flag + router.exit_node == true) + reply.
+    let mut wan_syn = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_client, ip_wan, 50004, 443, TCP_FLAG_SYN, 0),
+    );
+    wan_syn
+        .mut_peer_manager_header()
+        .unwrap()
+        .set_exit_node(true);
+    let wan_reply = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(
+            ip_wan,
+            ip_client,
+            443,
+            50004,
+            TCP_FLAG_SYN | TCP_FLAG_ACK,
+            0,
+        ),
+    );
+    assert_eq!(
+        g_client.check_egress(id_router, &wan_syn),
+        GuardDecision::Allow
+    );
+    assert_eq!(
+        g_router.check_ingress(id_client, &wan_syn),
+        GuardDecision::Allow
+    );
+    assert_eq!(
+        g_router.check_egress(id_client, &wan_reply),
+        GuardDecision::Allow
+    );
+    assert_eq!(
+        g_client.check_ingress(id_router, &wan_reply),
+        GuardDecision::Allow
+    );
+
+    // Router trying to send EXIT_NODE traffic to non-exit client must be rejected!
+    let mut bogus_exit = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(
+            "10.77.0.2".parse().unwrap(),
+            ip_wan,
+            50005,
+            443,
+            TCP_FLAG_SYN,
+            0,
+        ),
+    );
+    bogus_exit
+        .mut_peer_manager_header()
+        .unwrap()
+        .set_exit_node(true);
+    assert_eq!(
+        g_client.check_ingress(id_router, &bogus_exit),
+        GuardDecision::Deny(GuardDropReason::ForbiddenFlags)
+    );
 }

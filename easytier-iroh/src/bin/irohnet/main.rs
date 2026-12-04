@@ -126,6 +126,16 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
             print_relays(&resolved.relay_urls);
             println!("peers:        {}", resolved.peers.len());
             println!("policy_rules: {}", bundle.payload().policy.rules.len());
+            if !resolved.advertise_routes.is_empty() {
+                println!("adv_routes:   {:?}", resolved.advertise_routes);
+            }
+            if !resolved.peer_routes.is_empty() {
+                println!("peer_routes:  {:?}", resolved.peer_routes);
+            }
+            println!("exit_node:    {}", resolved.enable_exit_node);
+            if let Some(exit_ip) = resolved.exit_node_ip {
+                println!("using_exit:   {exit_ip}");
+            }
         } else {
             println!("mode:         static (no signed bundle/guard)");
             println!("hostname:     {}", cfg.hostname);
