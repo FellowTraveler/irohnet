@@ -11,6 +11,7 @@ pub mod admission;
 pub mod endpoint;
 pub mod framing;
 pub mod key_store;
+pub mod tunnel;
 
 /// URL scheme and `TunnelInfo.tunnel_type` used by the iroh transport.
 pub const SCHEME: &str = "iroh";
