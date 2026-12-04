@@ -3,14 +3,20 @@
 //! Plugs into EasyTier via M1's [`NativeExternalTransport`] seam using scheme
 //! `iroh://<endpoint-id>`.
 
+use std::sync::Arc;
+
 use anyhow::{Context as _, bail, ensure};
+use easytier::instance::external_transport::NativeExternalTransport;
+use easytier_core::peers::tunnel_admission::AllowedTunnelTypes;
 use iroh::EndpointId;
 use url::Url;
 
 pub mod admission;
+pub mod connector;
 pub mod endpoint;
 pub mod framing;
 pub mod key_store;
+pub mod listener;
 pub mod tunnel;
 
 /// URL scheme and `TunnelInfo.tunnel_type` used by the iroh transport.
@@ -18,6 +24,17 @@ pub const SCHEME: &str = "iroh";
 
 /// ALPN negotiated for EasyTier peer tunnels over iroh QUIC connections.
 pub const PEER_ALPN: &[u8] = b"irohnet/peer/1";
+
+/// Builds the [`NativeExternalTransport`] that wires an [`endpoint::IrohEndpoint`]
+/// into EasyTier's `NativeInstanceFactory::with_external_transport`, with an
+/// `AllowedTunnelTypes::new(["iroh"])` admission gate (design decision D6).
+pub fn build_external_transport(iroh: &endpoint::IrohEndpoint) -> NativeExternalTransport {
+    NativeExternalTransport {
+        listener_factory: Arc::new(listener::IrohListenerFactory::new(iroh.endpoint().clone())),
+        connector: Arc::new(connector::IrohConnector::new(iroh.endpoint().clone())),
+        admission: Some(Arc::new(AllowedTunnelTypes::new([SCHEME]))),
+    }
+}
 
 /// Formats an endpoint ID as its canonical `iroh://<endpoint-id>` URL.
 pub fn endpoint_url(id: EndpointId) -> Url {
