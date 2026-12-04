@@ -240,7 +240,7 @@ fn configure_runtime_core_host_adapters(
         adapters.wrapped_transports = runtime_wrapped_transport_engines(&host_config);
     }
     adapters.protocol = Some(runtime_client_protocol_upgrader(global_ctx.clone()));
-    adapters.external_listener_factory = Some(Arc::new(RuntimeExternalListenerFactory));
+    adapters.external_listener_factory = Some(Arc::new(RuntimeExternalListenerFactory::default()));
     adapters.server_protocol = Some(runtime_server_protocol_upgrader(global_ctx.clone()));
     #[cfg(feature = "upnp")]
     if host_config.upnp_enabled {
