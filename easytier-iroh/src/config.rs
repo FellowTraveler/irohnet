@@ -1,8 +1,10 @@
 //! Mesh-mode configuration (`node.toml`) and locked-down EasyTier [`TomlConfig`]
 //! generation (design spec §5).
 //!
-//! All EasyTier transport/security flags are derived here rather than left to
-//! manual CLI flags, keeping mesh mode fail-closed.
+//! Supports both M2/M3 static peer lists and M4 admin-signed bundles
+//! (`admin_pubkey` + `bundle_path`). In bundle mode, membership, static
+//! virtual IPv4, relay URLs, and policy come authoritatively from the verified
+//! signed bundle.
 
 use std::{
     collections::BTreeSet,
@@ -14,10 +16,12 @@ use anyhow::{Context as _, ensure};
 use cidr::{Ipv4Cidr, Ipv4Inet};
 use easytier_core::config::toml::{ConfigLoader as _, NetworkIdentity, PeerConfig, TomlConfig};
 use easytier_proto::common::CompressionAlgoPb;
-use iroh::{EndpointId, RelayUrl, SecretKey};
+use iroh::{EndpointId, PublicKey, RelayUrl, SecretKey};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    BUNDLE_ALPN,
+    bundle::SignedBundle,
     endpoint::{IrohEndpointConfig, PeerHint},
     endpoint_url,
 };
@@ -31,31 +35,39 @@ const MIN_MESH_MTU: u32 = 576;
 /// Maximum allowed virtual interface MTU (leaves headroom below `MAX_FRAME_BYTES`).
 const MAX_MESH_MTU: u32 = 4000;
 
-/// Default EasyTier logical network name when omitted from `node.toml`.
+/// Default EasyTier logical network name when omitted from static `node.toml`.
 pub const DEFAULT_NETWORK_NAME: &str = "irohnet";
 
-/// One peer entry in `node.toml`.
+/// One peer entry in static (non-bundle) `node.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NodePeerConfig {
-    /// Human-readable device name (for logs and operator clarity).
     pub name: String,
-    /// Peer's Ed25519 iroh [`EndpointId`] (64-char hex or z32).
     pub endpoint_id: EndpointId,
-    /// Optional direct UDP socket addresses (useful on LANs or fixed IPs).
     #[serde(default)]
     pub direct_addrs: Vec<SocketAddr>,
 }
 
-/// Top-level `node.toml` configuration for an irohnet node in M2.
+/// Top-level `node.toml` configuration for an `irohnet` node.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct NodeConfig {
-    /// Device hostname inside the mesh.
+    /// Device hostname inside the mesh (derived from the signed bundle in M4 mode).
+    #[serde(default)]
     pub hostname: String,
-    /// Static virtual IPv4 address and prefix length (for example `10.77.0.1/16`).
-    pub virtual_ipv4: Ipv4Inet,
+    /// Static virtual IPv4 address and prefix length (derived from the bundle in M4 mode).
+    #[serde(default)]
+    pub virtual_ipv4: Option<Ipv4Inet>,
     /// Path to the persistent `0600` device secret key file.
     pub key_path: PathBuf,
-    /// Logical EasyTier network name (all nodes in the same mesh must match).
+    /// Pinned Ed25519 admin public key for verifying signed bundles (M4).
+    #[serde(default)]
+    pub admin_pubkey: Option<PublicKey>,
+    /// Path to the signed membership + policy bundle file on disk (M4).
+    #[serde(default)]
+    pub bundle_path: Option<PathBuf>,
+    /// Optional path for the persisted monotonic bundle serial (defaults to `<bundle_path>.serial`).
+    #[serde(default)]
+    pub serial_state_path: Option<PathBuf>,
+    /// Logical EasyTier network name (derived from the bundle in M4 mode).
     #[serde(default = "default_network_name")]
     pub network_name: String,
     /// Virtual interface MTU (defaults to 1280, design decision D12).
@@ -70,25 +82,30 @@ pub struct NodeConfig {
     /// Optional fixed UDP bind address for the iroh endpoint (default: ephemeral port 0).
     #[serde(default)]
     pub bind_addr: Option<SocketAddr>,
-    /// Mesh relay URLs. Empty selects `RelayMode::Disabled`; non-empty selects
-    /// `RelayMode::Custom`. Default n0 relays are never enabled.
+    /// Mesh relay URLs in static mode (overridden by bundle in M4 mode).
     #[serde(default)]
     pub relay_urls: Vec<RelayUrl>,
-    /// Disable direct IP/UDP sockets and communicate exclusively via configured
-    /// `relay_urls` (useful for testing and strict relay-only deployments).
+    /// Disable direct IP/UDP sockets and communicate exclusively via `relay_urls`.
     #[serde(default)]
     pub relay_only: bool,
-    /// Require iroh relay protocol v3 (`iroh-relay` 1.6.0+ with `relay_urls`),
-    /// preventing a malicious relay from replaying handshake signatures.
+    /// Require iroh relay protocol v3 (`iroh-relay` 1.6.0+ with `relay_urls`).
     #[serde(default)]
     pub require_relay_v3: bool,
-    /// Additional IPv4 CIDRs excluded from iroh direct underlay path selection
-    /// (the mesh's own `virtual_ipv4` subnet is always excluded automatically;
-    /// add e.g. `100.64.0.0/10` to avoid piggybacking on Tailscale's `utun`).
+    /// Additional IPv4 CIDRs excluded from iroh direct underlay path selection.
     #[serde(default)]
     pub exclude_cidrs: Vec<Ipv4Cidr>,
-    /// Allowed mesh peers.
+    /// Allowed mesh peers in static mode (ignored in M4 bundle mode).
     #[serde(default)]
+    pub peers: Vec<NodePeerConfig>,
+}
+
+/// Effective runtime configuration resolved from a verified [`SignedBundle`].
+#[derive(Debug, Clone)]
+pub struct ResolvedBundleConfig {
+    pub hostname: String,
+    pub virtual_ipv4: Ipv4Inet,
+    pub network_name: String,
+    pub relay_urls: Vec<RelayUrl>,
     pub peers: Vec<NodePeerConfig>,
 }
 
@@ -116,15 +133,16 @@ impl NodeConfig {
         Ok(cfg)
     }
 
+    /// Returns `true` when this node is configured for M4 signed-bundle mode.
+    pub fn is_bundle_mode(&self) -> bool {
+        self.admin_pubkey.is_some() && self.bundle_path.is_some()
+    }
+
     /// Checks configuration invariants before starting the daemon.
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
-            !self.hostname.trim().is_empty(),
-            "hostname must not be empty"
-        );
-        ensure!(
-            !self.network_name.trim().is_empty(),
-            "network_name must not be empty"
+            self.admin_pubkey.is_some() == self.bundle_path.is_some(),
+            "admin_pubkey and bundle_path must both be set (or both omitted)"
         );
         ensure!(
             (MIN_MESH_MTU..=MAX_MESH_MTU).contains(&self.mtu),
@@ -136,24 +154,120 @@ impl NodeConfig {
             "key_path must not be empty"
         );
         ensure!(
-            !self.relay_only || !self.relay_urls.is_empty(),
-            "relay_only = true requires at least one entry in relay_urls"
-        );
-        ensure!(
             !self.relay_only || self.bind_addr.is_none(),
             "bind_addr cannot be combined with relay_only = true"
         );
-        ensure!(
-            !self.require_relay_v3 || !self.relay_urls.is_empty(),
-            "require_relay_v3 = true requires at least one entry in relay_urls"
-        );
+
+        if !self.is_bundle_mode() {
+            ensure!(
+                !self.hostname.trim().is_empty(),
+                "hostname must not be empty"
+            );
+            ensure!(
+                self.virtual_ipv4.is_some(),
+                "virtual_ipv4 is required when not using a signed bundle"
+            );
+            ensure!(
+                !self.network_name.trim().is_empty(),
+                "network_name must not be empty"
+            );
+            ensure!(
+                !self.relay_only || !self.relay_urls.is_empty(),
+                "relay_only = true requires at least one entry in relay_urls"
+            );
+            ensure!(
+                !self.require_relay_v3 || !self.relay_urls.is_empty(),
+                "require_relay_v3 = true requires at least one entry in relay_urls"
+            );
+        }
         Ok(())
     }
 
-    /// Builds the [`IrohEndpointConfig`] for this node.
+    /// Resolves authoritative hostname, virtual IPv4, relay URLs, and peer list
+    /// from a verified [`SignedBundle`], refusing to start if `local_id` is not
+    /// enrolled in the bundle.
+    pub fn resolve_with_bundle(
+        &self,
+        local_id: EndpointId,
+        bundle: &SignedBundle,
+    ) -> anyhow::Result<ResolvedBundleConfig> {
+        let payload = bundle.payload();
+        let Some(local_dev) = payload.device_by_id(&local_id) else {
+            anyhow::bail!(
+                "local endpoint ID {local_id} is not enrolled in signed bundle serial {}",
+                bundle.serial()
+            );
+        };
+        ensure!(
+            !self.relay_only || !payload.relay_urls.is_empty(),
+            "relay_only = true requires at least one relay_url in the signed bundle"
+        );
+        ensure!(
+            !self.require_relay_v3 || !payload.relay_urls.is_empty(),
+            "require_relay_v3 = true requires at least one relay_url in the signed bundle"
+        );
+
+        let virtual_ipv4 = Ipv4Inet::new(local_dev.ipv4, payload.subnet.network_length())
+            .context("failed to build virtual_ipv4 from bundle")?;
+        let peers = payload
+            .devices
+            .iter()
+            .filter(|dev| dev.endpoint_id != local_id)
+            .map(|dev| NodePeerConfig {
+                name: dev.name.clone(),
+                endpoint_id: dev.endpoint_id,
+                direct_addrs: dev.direct_addrs.clone(),
+            })
+            .collect();
+
+        Ok(ResolvedBundleConfig {
+            hostname: local_dev.name.clone(),
+            virtual_ipv4,
+            network_name: payload.network_name.clone(),
+            relay_urls: payload.relay_urls.clone(),
+            peers,
+        })
+    }
+
+    /// Builds [`IrohEndpointConfig`] for static (M2/M3) mode.
     pub fn to_endpoint_config(&self, secret_key: SecretKey) -> IrohEndpointConfig {
+        let virtual_ipv4 = self
+            .virtual_ipv4
+            .expect("validated static NodeConfig always has virtual_ipv4");
+        self.build_endpoint_config(
+            secret_key,
+            virtual_ipv4.network(),
+            &self.relay_urls,
+            &self.peers,
+            Vec::new(),
+        )
+    }
+
+    /// Builds [`IrohEndpointConfig`] for M4 signed-bundle mode (registers [`BUNDLE_ALPN`]).
+    pub fn to_bundle_endpoint_config(
+        &self,
+        secret_key: SecretKey,
+        resolved: &ResolvedBundleConfig,
+    ) -> IrohEndpointConfig {
+        self.build_endpoint_config(
+            secret_key,
+            resolved.virtual_ipv4.network(),
+            &resolved.relay_urls,
+            &resolved.peers,
+            vec![BUNDLE_ALPN.to_vec()],
+        )
+    }
+
+    fn build_endpoint_config(
+        &self,
+        secret_key: SecretKey,
+        virtual_subnet: Ipv4Cidr,
+        relay_urls: &[RelayUrl],
+        peers: &[NodePeerConfig],
+        extra_alpns: Vec<Vec<u8>>,
+    ) -> IrohEndpointConfig {
         let mut excluded = Vec::with_capacity(1 + self.exclude_cidrs.len());
-        excluded.push(self.virtual_ipv4.network());
+        excluded.push(virtual_subnet);
         for cidr in &self.exclude_cidrs {
             if !excluded.contains(cidr) {
                 excluded.push(*cidr);
@@ -161,9 +275,8 @@ impl NodeConfig {
         }
         IrohEndpointConfig {
             secret_key,
-            relay_urls: self.relay_urls.clone(),
-            peers: self
-                .peers
+            relay_urls: relay_urls.to_vec(),
+            peers: peers
                 .iter()
                 .map(|peer| PeerHint {
                     id: peer.endpoint_id,
@@ -174,31 +287,61 @@ impl NodeConfig {
             disable_ip_transports: self.relay_only,
             require_relay_v3: self.require_relay_v3,
             excluded_ipv4_cidrs: excluded,
-            extra_alpns: Vec::new(),
+            extra_alpns,
         }
     }
 
-    /// Generates the locked-down EasyTier [`TomlConfig`] for mesh mode
-    /// (design spec §5).
+    /// Generates the locked-down EasyTier [`TomlConfig`] for static (M2/M3) mode.
     pub fn to_easytier_config(&self, local_id: EndpointId) -> TomlConfig {
+        let virtual_ipv4 = self
+            .virtual_ipv4
+            .expect("validated static NodeConfig always has virtual_ipv4");
+        self.build_easytier_config(
+            local_id,
+            &self.hostname,
+            virtual_ipv4,
+            &self.network_name,
+            &self.peers,
+        )
+    }
+
+    /// Generates the locked-down EasyTier [`TomlConfig`] for M4 signed-bundle mode.
+    pub fn to_bundle_easytier_config(
+        &self,
+        local_id: EndpointId,
+        resolved: &ResolvedBundleConfig,
+    ) -> TomlConfig {
+        self.build_easytier_config(
+            local_id,
+            &resolved.hostname,
+            resolved.virtual_ipv4,
+            &resolved.network_name,
+            &resolved.peers,
+        )
+    }
+
+    fn build_easytier_config(
+        &self,
+        local_id: EndpointId,
+        hostname: &str,
+        virtual_ipv4: Ipv4Inet,
+        network_name: &str,
+        peers_list: &[NodePeerConfig],
+    ) -> TomlConfig {
         let config = TomlConfig::default();
-        config.set_inst_name(self.hostname.clone());
-        config.set_hostname(Some(self.hostname.clone()));
-        config.set_ipv4(Some(self.virtual_ipv4));
+        config.set_inst_name(hostname.to_owned());
+        config.set_hostname(Some(hostname.to_owned()));
+        config.set_ipv4(Some(virtual_ipv4));
         config.set_dhcp(false);
         config.set_dhcpv6(false);
         config.set_listeners(vec![endpoint_url(local_id)]);
         config.set_stun_servers(Some(Vec::new()));
         config.set_stun_servers_v6(Some(Vec::new()));
         config.set_tcp_stun_servers(Some(Vec::new()));
-        config.set_network_identity(NetworkIdentity::new(
-            self.network_name.clone(),
-            String::new(),
-        ));
+        config.set_network_identity(NetworkIdentity::new(network_name.to_owned(), String::new()));
 
         let mut seen = BTreeSet::new();
-        let peers = self
-            .peers
+        let peers = peers_list
             .iter()
             .filter(|peer| peer.endpoint_id != local_id && seen.insert(peer.endpoint_id))
             .map(|peer| PeerConfig {
@@ -234,142 +377,5 @@ impl NodeConfig {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parses_node_toml_and_generates_locked_down_easytier_config() {
-        let local_id = SecretKey::generate().public();
-        let peer_id = SecretKey::generate().public();
-        let toml_str = format!(
-            r#"
-hostname = "mini"
-virtual_ipv4 = "10.77.0.1/16"
-key_path = "/tmp/irohnet-test/device.key"
-relay_urls = ["https://relay.example.invalid"]
-exclude_cidrs = ["100.64.0.0/10"]
-
-[[peers]]
-name = "self-entry"
-endpoint_id = "{local_id}"
-
-[[peers]]
-name = "laptop"
-endpoint_id = "{peer_id}"
-direct_addrs = ["127.0.0.1:41641"]
-
-[[peers]]
-name = "laptop-dup"
-endpoint_id = "{peer_id}"
-"#
-        );
-
-        let node = NodeConfig::from_toml_str(&toml_str).unwrap();
-        assert_eq!(node.mtu, DEFAULT_MESH_MTU);
-        assert_eq!(node.network_name, DEFAULT_NETWORK_NAME);
-        assert_eq!(node.relay_urls.len(), 1);
-        let ep_cfg = node.to_endpoint_config(SecretKey::generate());
-        assert_eq!(
-            ep_cfg.excluded_ipv4_cidrs,
-            vec![
-                "10.77.0.0/16".parse::<Ipv4Cidr>().unwrap(),
-                "100.64.0.0/10".parse::<Ipv4Cidr>().unwrap(),
-            ]
-        );
-
-        let et = node.to_easytier_config(local_id);
-        assert_eq!(et.get_listeners(), Some(vec![endpoint_url(local_id)]));
-        assert_eq!(
-            et.get_peers(),
-            vec![PeerConfig {
-                uri: endpoint_url(peer_id),
-                peer_public_key: None,
-            }]
-        );
-        assert_eq!(et.get_ipv4(), Some("10.77.0.1/16".parse().unwrap()));
-        assert!(!et.get_dhcp());
-        assert_eq!(et.get_stun_servers(), Some(Vec::new()));
-        assert_eq!(et.get_stun_servers_v6(), Some(Vec::new()));
-        assert_eq!(et.get_tcp_stun_servers(), Some(Vec::new()));
-
-        let flags = et.get_flags();
-        assert_eq!(flags.mtu, 1280);
-        assert!(!flags.enable_encryption);
-        assert_eq!(flags.data_compress_algo, CompressionAlgoPb::None as i32);
-        assert!(!flags.enable_ipv6);
-        assert!(flags.disable_p2p);
-        assert!(flags.disable_udp_hole_punching);
-        assert!(flags.disable_tcp_hole_punching);
-        assert!(flags.disable_upnp);
-        assert!(flags.p2p_only);
-        assert!(flags.disable_relay_data);
-        assert!(!flags.enable_kcp_proxy);
-        assert!(flags.disable_kcp_input);
-        assert!(!flags.enable_quic_proxy);
-        assert!(flags.disable_quic_input);
-    }
-
-    #[test]
-    fn rejects_invalid_mtu_and_empty_hostname() {
-        let bad_mtu = r#"
-hostname = "mini"
-virtual_ipv4 = "10.77.0.1/16"
-key_path = "/tmp/device.key"
-mtu = 5000
-"#;
-        assert!(NodeConfig::from_toml_str(bad_mtu).is_err());
-
-        let empty_host = r#"
-hostname = "   "
-virtual_ipv4 = "10.77.0.1/16"
-key_path = "/tmp/device.key"
-"#;
-        assert!(NodeConfig::from_toml_str(empty_host).is_err());
-    }
-
-    #[test]
-    fn validates_relay_only_and_require_relay_v3_options() {
-        // relay_only without relay_urls must fail.
-        let no_relays = r#"
-hostname = "mini"
-virtual_ipv4 = "10.77.0.1/16"
-key_path = "/tmp/device.key"
-relay_only = true
-"#;
-        assert!(NodeConfig::from_toml_str(no_relays).is_err());
-
-        // relay_only with bind_addr must fail.
-        let with_bind = r#"
-hostname = "mini"
-virtual_ipv4 = "10.77.0.1/16"
-key_path = "/tmp/device.key"
-relay_only = true
-bind_addr = "0.0.0.0:41641"
-relay_urls = ["https://relay.example.invalid"]
-"#;
-        assert!(NodeConfig::from_toml_str(with_bind).is_err());
-
-        // require_relay_v3 without relay_urls must fail.
-        let v3_no_relays = r#"
-hostname = "mini"
-virtual_ipv4 = "10.77.0.1/16"
-key_path = "/tmp/device.key"
-require_relay_v3 = true
-"#;
-        assert!(NodeConfig::from_toml_str(v3_no_relays).is_err());
-
-        // Valid relay_only + require_relay_v3 propagates to IrohEndpointConfig.
-        let ok = r#"
-hostname = "mini"
-virtual_ipv4 = "10.77.0.1/16"
-key_path = "/tmp/device.key"
-relay_only = true
-require_relay_v3 = true
-relay_urls = ["https://relay.example.invalid"]
-"#;
-        let cfg = NodeConfig::from_toml_str(ok).unwrap();
-        let ep_cfg = cfg.to_endpoint_config(SecretKey::generate());
-        assert!(ep_cfg.disable_ip_transports);
-        assert!(ep_cfg.require_relay_v3);
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

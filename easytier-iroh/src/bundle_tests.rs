@@ -1,0 +1,177 @@
+use std::fs;
+
+use super::*;
+
+fn sample_payload(serial: u64, id_a: EndpointId, id_b: EndpointId) -> BundlePayload {
+    BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial,
+        network_name: "irohnet".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: vec!["https://relay.example.invalid/".parse().unwrap()],
+        devices: vec![
+            BundleDevice {
+                name: "mac-arm".to_owned(),
+                endpoint_id: id_a,
+                ipv4: "10.77.0.1".parse().unwrap(),
+                tags: vec!["workstations".to_owned()],
+                direct_addrs: Vec::new(),
+            },
+            BundleDevice {
+                name: "mac-intel".to_owned(),
+                endpoint_id: id_b,
+                ipv4: "10.77.0.2".parse().unwrap(),
+                tags: vec!["workstations".to_owned()],
+                direct_addrs: vec!["127.0.0.1:41641".parse().unwrap()],
+            },
+        ],
+        policy: PolicySpec {
+            rules: vec![
+                PolicyRuleSpec {
+                    src: vec!["tag:workstations".to_owned()],
+                    dst: vec!["device:mac-intel".to_owned()],
+                    proto: PolicyProto::Tcp,
+                    ports: vec![
+                        PortRange::Range { start: 22, end: 22 },
+                        PortRange::Range {
+                            start: 5900,
+                            end: 5901,
+                        },
+                    ],
+                },
+                PolicyRuleSpec {
+                    src: vec!["*".to_owned()],
+                    dst: vec!["*".to_owned()],
+                    proto: PolicyProto::Icmp,
+                    ports: Vec::new(),
+                },
+            ],
+        },
+    }
+}
+
+#[test]
+fn sign_and_verify_round_trips_and_rejects_tampering_or_wrong_key() {
+    let admin = SecretKey::generate();
+    let other_admin = SecretKey::generate();
+    let id_a = SecretKey::generate().public();
+    let id_b = SecretKey::generate().public();
+
+    let payload = sample_payload(1, id_a, id_b);
+    let signed = SignedBundle::sign(&payload, &admin).unwrap();
+
+    let verified = SignedBundle::verify_bytes(signed.raw_bytes(), &admin.public()).unwrap();
+    assert_eq!(verified.payload(), &payload);
+    assert_eq!(verified.serial(), 1);
+
+    // Wrong admin key must fail.
+    assert!(SignedBundle::verify_bytes(signed.raw_bytes(), &other_admin.public()).is_err());
+
+    // Tampering with payload text must fail signature verification.
+    let mut tampered = String::from_utf8(signed.raw_bytes().to_vec()).unwrap();
+    tampered = tampered.replace("mac-intel", "mac-evil");
+    assert!(SignedBundle::verify_bytes(tampered.as_bytes(), &admin.public()).is_err());
+
+    // Signature without domain separation must not verify.
+    let mut raw_sig_envelope: SignedBundleEnvelope =
+        toml::from_str(std::str::from_utf8(signed.raw_bytes()).unwrap()).unwrap();
+    let undomained = admin.sign(raw_sig_envelope.payload.as_bytes());
+    raw_sig_envelope.signature = encode_hex(&undomained.to_bytes());
+    let bad_bytes = toml::to_string(&raw_sig_envelope).unwrap().into_bytes();
+    assert!(SignedBundle::verify_bytes(&bad_bytes, &admin.public()).is_err());
+}
+
+#[test]
+fn rejects_oversized_and_invalid_payloads() {
+    let admin = SecretKey::generate();
+    let oversized = vec![b'a'; MAX_BUNDLE_BYTES + 1];
+    assert!(SignedBundle::verify_bytes(&oversized, &admin.public()).is_err());
+
+    let id_a = SecretKey::generate().public();
+    let id_b = SecretKey::generate().public();
+
+    // Duplicate IPv4.
+    let mut dup_ip = sample_payload(1, id_a, id_b);
+    dup_ip.devices[1].ipv4 = dup_ip.devices[0].ipv4;
+    assert!(dup_ip.validate().is_err());
+
+    // IPv4 outside subnet.
+    let mut outside_ip = sample_payload(1, id_a, id_b);
+    outside_ip.devices[0].ipv4 = "10.78.0.1".parse().unwrap();
+    assert!(outside_ip.validate().is_err());
+
+    // Network/broadcast address rejected.
+    let mut net_ip = sample_payload(1, id_a, id_b);
+    net_ip.devices[0].ipv4 = "10.77.0.0".parse().unwrap();
+    assert!(net_ip.validate().is_err());
+
+    // Serial 0 rejected.
+    let zero_serial = sample_payload(0, id_a, id_b);
+    assert!(zero_serial.validate().is_err());
+
+    // TCP rule with empty ports rejected.
+    let mut empty_ports = sample_payload(1, id_a, id_b);
+    empty_ports.policy.rules[0].ports.clear();
+    assert!(empty_ports.validate().is_err());
+
+    // ICMP rule with ports rejected.
+    let mut icmp_ports = sample_payload(1, id_a, id_b);
+    icmp_ports.policy.rules[1].ports.push(PortRange::Any);
+    assert!(icmp_ports.validate().is_err());
+
+    // Unknown selector prefix rejected.
+    let mut bad_sel = sample_payload(1, id_a, id_b);
+    bad_sel.policy.rules[0].src = vec!["user:alice".to_owned()];
+    assert!(bad_sel.validate().is_err());
+}
+
+#[test]
+fn bundle_store_enforces_monotonic_serial_across_updates_and_restarts() {
+    let dir = tempfile::tempdir().unwrap();
+    let bundle_path = dir.path().join("bundle.signed");
+    let admin = SecretKey::generate();
+    let id_a = SecretKey::generate().public();
+    let id_b = SecretKey::generate().public();
+
+    let b1 = SignedBundle::sign(&sample_payload(1, id_a, id_b), &admin).unwrap();
+    let b2 = SignedBundle::sign(&sample_payload(2, id_a, id_b), &admin).unwrap();
+    fs::write(&bundle_path, b1.raw_bytes()).unwrap();
+
+    let store = BundleStore::load(admin.public(), bundle_path.clone(), None).unwrap();
+    assert_eq!(store.current().serial(), 1);
+
+    // Same serial is a no-op.
+    assert!(matches!(
+        store.apply_network_bundle(b1.raw_bytes()).unwrap(),
+        ApplyOutcome::AlreadyCurrent { serial: 1 }
+    ));
+
+    // Higher serial applies and persists.
+    assert!(matches!(
+        store.apply_network_bundle(b2.raw_bytes()).unwrap(),
+        ApplyOutcome::Applied(ref b) if b.serial() == 2
+    ));
+    assert_eq!(store.current().serial(), 2);
+
+    // Replaying serial 1 at runtime is rejected as rollback.
+    assert!(matches!(
+        store.apply_network_bundle(b1.raw_bytes()).unwrap(),
+        ApplyOutcome::RejectedRollback {
+            current: 2,
+            offered: 1
+        }
+    ));
+
+    // Overwriting bundle.signed on disk with older valid serial 1 and restarting must fail!
+    drop(store);
+    fs::write(&bundle_path, b1.raw_bytes()).unwrap();
+    let err = BundleStore::load(admin.public(), bundle_path.clone(), None)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("rollback"), "{err}");
+
+    // Restoring serial 2 allows clean restart.
+    fs::write(&bundle_path, b2.raw_bytes()).unwrap();
+    let reloaded = BundleStore::load(admin.public(), bundle_path, None).unwrap();
+    assert_eq!(reloaded.current().serial(), 2);
+}

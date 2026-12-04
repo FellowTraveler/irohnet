@@ -34,6 +34,7 @@ use crate::{
         CODE_FRAME_VIOLATION, decode_zc_packet, encode_zc_packet, read_stream_frame,
         write_stream_frame,
     },
+    guard::{GuardDecision, MeshGuard},
 };
 
 /// Bounded outbound and inbound packet queue depth per connection (spec §6).
@@ -75,6 +76,18 @@ impl IrohTunnel {
     /// `remote_url` MUST be the exact dialled `iroh://<endpoint-id>` URL so
     /// EasyTier's connector manager sees the connector as alive.
     pub fn new(conn: Connection, local_id: EndpointId, remote_url: Url) -> Self {
+        Self::new_with_guard(conn, local_id, remote_url, None)
+    }
+
+    /// Wraps an established iroh [`Connection`] with an optional fail-closed
+    /// [`MeshGuard`] enforcing packet-type, D4 address binding, D5 flags, and
+    /// policy + conntrack checks on both directions.
+    pub fn new_with_guard(
+        conn: Connection,
+        local_id: EndpointId,
+        remote_url: Url,
+        mesh_guard: Option<Arc<MeshGuard>>,
+    ) -> Self {
         let local_url = endpoint_url(local_id);
         let info = TunnelInfo {
             tunnel_type: SCHEME.to_owned(),
@@ -92,13 +105,24 @@ impl IrohTunnel {
         let (send_tx, send_rx) = mpsc::channel(QUEUE_CAPACITY);
         let (recv_tx, recv_rx) = mpsc::channel(QUEUE_CAPACITY);
 
-        tokio::spawn(writer_loop(conn.clone(), send_rx, cancel.clone()));
+        tokio::spawn(writer_loop(
+            conn.clone(),
+            send_rx,
+            mesh_guard.clone(),
+            cancel.clone(),
+        ));
         tokio::spawn(datagram_reader_loop(
             conn.clone(),
             recv_tx.clone(),
+            mesh_guard.clone(),
             cancel.clone(),
         ));
-        tokio::spawn(stream_reader_loop(conn.clone(), recv_tx, cancel.clone()));
+        tokio::spawn(stream_reader_loop(
+            conn.clone(),
+            recv_tx,
+            mesh_guard,
+            cancel.clone(),
+        ));
         tokio::spawn(path_logger_loop(conn, cancel));
 
         Self {
@@ -183,6 +207,7 @@ impl Sink<SinkItem> for IrohTunnelSink {
 async fn writer_loop(
     conn: Connection,
     mut send_rx: mpsc::Receiver<SinkItem>,
+    mesh_guard: Option<Arc<MeshGuard>>,
     cancel: CancellationToken,
 ) {
     let remote = conn.remote_id();
@@ -197,6 +222,13 @@ async fn writer_loop(
                 None => break,
             },
         };
+
+        if let Some(ref mg) = mesh_guard
+            && let GuardDecision::Deny(reason) = mg.check_egress(remote, &packet)
+        {
+            tracing::debug!(remote = %remote.fmt_short(), ?reason, "mesh guard dropped outbound packet");
+            continue;
+        }
 
         let wire = match encode_zc_packet(packet) {
             Ok(wire) => wire,
@@ -255,6 +287,7 @@ async fn writer_loop(
 async fn datagram_reader_loop(
     conn: Connection,
     recv_tx: mpsc::Sender<StreamItem>,
+    mesh_guard: Option<Arc<MeshGuard>>,
     cancel: CancellationToken,
 ) {
     let remote = conn.remote_id();
@@ -267,6 +300,12 @@ async fn datagram_reader_loop(
         match datagram {
             Ok(bytes) => match decode_zc_packet(bytes) {
                 Ok(packet) => {
+                    if let Some(ref mg) = mesh_guard
+                        && let GuardDecision::Deny(reason) = mg.check_ingress(remote, &packet)
+                    {
+                        tracing::debug!(remote = %remote.fmt_short(), ?reason, "mesh guard dropped inbound datagram");
+                        continue;
+                    }
                     // Bounded queue: drop inbound datagrams on overflow (spec §6).
                     if recv_tx.try_send(Ok(packet)).is_err() {
                         tracing::trace!(
@@ -296,6 +335,7 @@ async fn datagram_reader_loop(
 async fn stream_reader_loop(
     conn: Connection,
     recv_tx: mpsc::Sender<StreamItem>,
+    mesh_guard: Option<Arc<MeshGuard>>,
     cancel: CancellationToken,
 ) {
     let remote = conn.remote_id();
@@ -318,6 +358,12 @@ async fn stream_reader_loop(
             match frame {
                 Ok(Some(buf)) => {
                     let packet = ZCPacket::new_from_buf(buf, ZCPacketType::DummyTunnel);
+                    if let Some(ref mg) = mesh_guard
+                        && let GuardDecision::Deny(reason) = mg.check_ingress(remote, &packet)
+                    {
+                        tracing::debug!(remote = %remote.fmt_short(), ?reason, "mesh guard dropped inbound stream packet");
+                        continue;
+                    }
                     if recv_tx.send(Ok(packet)).await.is_err() {
                         return;
                     }

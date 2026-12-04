@@ -12,13 +12,21 @@ use iroh::EndpointId;
 use url::Url;
 
 pub mod admission;
+pub mod bundle;
+pub mod bundle_store;
+pub mod bundle_sync;
 pub mod config;
 pub mod connector;
+pub mod conntrack;
 pub mod endpoint;
 pub mod framing;
+pub mod guard;
 pub mod key_store;
 pub mod listener;
+pub mod packet_parse;
 pub mod path_selector;
+pub mod policy;
+pub mod registry;
 pub mod tunnel;
 
 /// URL scheme and `TunnelInfo.tunnel_type` used by the iroh transport.
@@ -27,6 +35,9 @@ pub const SCHEME: &str = "iroh";
 /// ALPN negotiated for EasyTier peer tunnels over iroh QUIC connections.
 pub const PEER_ALPN: &[u8] = b"irohnet/peer/1";
 
+/// ALPN negotiated for peer-to-peer signed bundle sync over iroh QUIC connections.
+pub const BUNDLE_ALPN: &[u8] = b"irohnet/bundle/1";
+
 /// Builds the [`NativeExternalTransport`] that wires an [`endpoint::IrohEndpoint`]
 /// into EasyTier's `NativeInstanceFactory::with_external_transport`, with an
 /// `AllowedTunnelTypes::new(["iroh"])` admission gate (design decision D6).
@@ -34,6 +45,38 @@ pub fn build_external_transport(iroh: &endpoint::IrohEndpoint) -> NativeExternal
     NativeExternalTransport {
         listener_factory: Arc::new(listener::IrohListenerFactory::new(iroh.endpoint().clone())),
         connector: Arc::new(connector::IrohConnector::new(iroh.endpoint().clone())),
+        admission: Some(Arc::new(AllowedTunnelTypes::new([SCHEME]))),
+    }
+}
+
+/// Builds the full M4 [`NativeExternalTransport`] with [`guard::MeshGuard`],
+/// live revocation [`registry::ConnectionRegistry`], and [`BUNDLE_ALPN`]
+/// incoming sync dispatch.
+pub fn build_guarded_external_transport(
+    iroh: &endpoint::IrohEndpoint,
+    runtime: Arc<bundle_sync::BundleRuntime>,
+) -> NativeExternalTransport {
+    let guard = runtime.guard().clone();
+    let registry = runtime.registry().clone();
+    let bundle_handler: listener::BundleConnectionHandler = Arc::new(move |conn| {
+        let rt = runtime.clone();
+        tokio::spawn(async move {
+            rt.handle_incoming(conn).await;
+        });
+    });
+
+    NativeExternalTransport {
+        listener_factory: Arc::new(listener::IrohListenerFactory::with_m4(
+            iroh.endpoint().clone(),
+            guard.clone(),
+            registry.clone(),
+            Some(bundle_handler),
+        )),
+        connector: Arc::new(connector::IrohConnector::with_m4(
+            iroh.endpoint().clone(),
+            guard,
+            registry,
+        )),
         admission: Some(Arc::new(AllowedTunnelTypes::new([SCHEME]))),
     }
 }

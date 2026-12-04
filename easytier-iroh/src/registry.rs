@@ -1,0 +1,201 @@
+//! Live iroh connection registry for immediate peer revocation (design spec §3).
+//!
+//! Tracks every active [`iroh::endpoint::Connection`] by remote [`EndpointId`].
+//! When a newer signed bundle removes a device, [`ConnectionRegistry::retain_allowed`]
+//! immediately closes all live connections to that device with [`CODE_PEER_REVOKED`].
+
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Mutex,
+};
+
+use iroh::{
+    EndpointId,
+    endpoint::{Connection, VarInt},
+};
+
+/// Application close code sent when a live peer is revoked by a newer bundle.
+pub const CODE_PEER_REVOKED: VarInt = VarInt::from_u32(0x1003);
+
+const REASON_PEER_REVOKED: &[u8] = b"peer revoked";
+
+/// Thread-safe tracker of live peer QUIC connections.
+#[derive(Debug, Default)]
+pub struct ConnectionRegistry {
+    conns: Mutex<HashMap<EndpointId, Vec<Connection>>>,
+}
+
+impl ConnectionRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers an established peer connection, pruning any already-closed
+    /// connections for the same peer.
+    pub fn register(&self, conn: Connection) {
+        let remote = conn.remote_id();
+        let mut map = self
+            .conns
+            .lock()
+            .expect("connection registry lock poisoned");
+        let list = map.entry(remote).or_default();
+        list.retain(|existing| existing.close_reason().is_none());
+        list.push(conn);
+    }
+
+    /// Immediately closes all tracked connections belonging to `peer`.
+    pub fn revoke_peer(&self, peer: &EndpointId) -> usize {
+        let removed = self
+            .conns
+            .lock()
+            .expect("connection registry lock poisoned")
+            .remove(peer)
+            .unwrap_or_default();
+        close_connections(removed, REASON_PEER_REVOKED)
+    }
+
+    /// Closes and removes all tracked connections whose remote [`EndpointId`]
+    /// is not in `allowed`. Returns the number of live connections closed.
+    pub fn retain_allowed(&self, allowed: &HashSet<EndpointId>) -> usize {
+        let mut to_close = Vec::new();
+        {
+            let mut map = self
+                .conns
+                .lock()
+                .expect("connection registry lock poisoned");
+            map.retain(|id, conns| {
+                if allowed.contains(id) {
+                    conns.retain(|c| c.close_reason().is_none());
+                    !conns.is_empty()
+                } else {
+                    to_close.append(conns);
+                    false
+                }
+            });
+        }
+        close_connections(to_close, REASON_PEER_REVOKED)
+    }
+
+    /// Closes every tracked connection (used when the local device is revoked).
+    pub fn close_all(&self, reason: &[u8]) -> usize {
+        let drained: Vec<Connection> = {
+            let mut map = self
+                .conns
+                .lock()
+                .expect("connection registry lock poisoned");
+            map.drain().flat_map(|(_, conns)| conns).collect()
+        };
+        close_connections(drained, reason)
+    }
+
+    /// Returns the number of currently open tracked connections.
+    pub fn active_count(&self) -> usize {
+        let mut map = self
+            .conns
+            .lock()
+            .expect("connection registry lock poisoned");
+        map.retain(|_, conns| {
+            conns.retain(|c| c.close_reason().is_none());
+            !conns.is_empty()
+        });
+        map.values().map(Vec::len).sum()
+    }
+}
+
+fn close_connections(conns: Vec<Connection>, reason: &[u8]) -> usize {
+    let mut closed = 0;
+    for conn in conns {
+        if conn.close_reason().is_none() {
+            conn.close(CODE_PEER_REVOKED, reason);
+            closed += 1;
+        }
+    }
+    closed
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use iroh::SecretKey;
+
+    use super::*;
+    use crate::{
+        PEER_ALPN,
+        endpoint::{IrohEndpoint, IrohEndpointConfig, PeerHint},
+    };
+
+    #[tokio::test]
+    async fn retain_allowed_immediately_closes_revoked_peer_connection() {
+        let k_a = SecretKey::generate();
+        let k_b = SecretKey::generate();
+        let server = IrohEndpoint::bind(IrohEndpointConfig {
+            secret_key: k_a,
+            relay_urls: Vec::new(),
+            peers: vec![PeerHint {
+                id: k_b.public(),
+                direct_addrs: Vec::new(),
+            }],
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            disable_ip_transports: false,
+            require_relay_v3: false,
+            excluded_ipv4_cidrs: Vec::new(),
+            extra_alpns: Vec::new(),
+        })
+        .await
+        .unwrap();
+        let server_sock = server.endpoint().addr().ip_addrs().next().copied().unwrap();
+
+        let client = IrohEndpoint::bind(IrohEndpointConfig {
+            secret_key: k_b,
+            relay_urls: Vec::new(),
+            peers: vec![PeerHint {
+                id: server.id(),
+                direct_addrs: vec![server_sock],
+            }],
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            disable_ip_transports: false,
+            require_relay_v3: false,
+            excluded_ipv4_cidrs: Vec::new(),
+            extra_alpns: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        let accept = tokio::spawn({
+            let ep = server.endpoint().clone();
+            async move { ep.accept().await.unwrap().await.unwrap() }
+        });
+
+        let client_conn = client
+            .endpoint()
+            .connect(server.id(), PEER_ALPN)
+            .await
+            .unwrap();
+        let server_conn = accept.await.unwrap();
+
+        let registry = ConnectionRegistry::new();
+        registry.register(server_conn);
+        assert_eq!(registry.active_count(), 1);
+
+        // Revoking client by removing it from allowed set must close the QUIC conn.
+        let closed = registry.retain_allowed(&HashSet::new());
+        assert_eq!(closed, 1);
+        assert_eq!(registry.active_count(), 0);
+
+        let err = tokio::time::timeout(Duration::from_secs(5), client_conn.closed())
+            .await
+            .expect("revoked connection never closed on client");
+        assert!(
+            matches!(
+                err,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref f)
+                    if f.error_code == CODE_PEER_REVOKED
+            ),
+            "unexpected close error: {err:?}"
+        );
+
+        server.close().await;
+        client.close().await;
+    }
+}
