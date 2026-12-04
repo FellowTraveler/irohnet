@@ -18,6 +18,7 @@ pub mod bundle_sync;
 pub mod config;
 pub mod connector;
 pub mod conntrack;
+pub mod dns;
 pub mod endpoint;
 pub mod framing;
 pub mod guard;

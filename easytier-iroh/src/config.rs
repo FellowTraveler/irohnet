@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     BUNDLE_ALPN,
     bundle::SignedBundle,
+    dns::{DEFAULT_DNS_TLD, validate_dns_tld},
     endpoint::{IrohEndpointConfig, PeerHint},
     endpoint_url,
 };
@@ -94,6 +95,13 @@ pub struct NodeConfig {
     /// Additional IPv4 CIDRs excluded from iroh direct underlay path selection.
     #[serde(default)]
     pub exclude_cidrs: Vec<Ipv4Cidr>,
+    /// Optional loopback-only UDP address for the authoritative mesh DNS
+    /// responder (for example `127.0.0.1:10053`, paired with `/etc/resolver/mesh`).
+    #[serde(default)]
+    pub dns_listen_addr: Option<SocketAddr>,
+    /// Authoritative top-level domain served by mesh DNS (defaults to `"mesh"`).
+    #[serde(default = "default_dns_tld")]
+    pub dns_tld: String,
     /// Allowed mesh peers in static mode (ignored in M4 bundle mode).
     #[serde(default)]
     pub peers: Vec<NodePeerConfig>,
@@ -115,6 +123,10 @@ fn default_network_name() -> String {
 
 fn default_mtu() -> u32 {
     DEFAULT_MESH_MTU
+}
+
+fn default_dns_tld() -> String {
+    DEFAULT_DNS_TLD.to_owned()
 }
 
 impl NodeConfig {
@@ -157,6 +169,13 @@ impl NodeConfig {
             !self.relay_only || self.bind_addr.is_none(),
             "bind_addr cannot be combined with relay_only = true"
         );
+        if let Some(dns_addr) = self.dns_listen_addr {
+            ensure!(
+                dns_addr.ip().is_loopback(),
+                "dns_listen_addr {dns_addr} must be a loopback address (e.g. 127.0.0.1:10053)"
+            );
+        }
+        validate_dns_tld(&self.dns_tld)?;
 
         if !self.is_bundle_mode() {
             ensure!(

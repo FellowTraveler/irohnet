@@ -198,3 +198,36 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
         .to_string();
     assert!(err.contains("not enrolled"), "{err}");
 }
+
+#[test]
+fn validates_loopback_dns_listen_addr_and_tld() {
+    let bad_ip = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+dns_listen_addr = "0.0.0.0:10053"
+"#;
+    assert!(NodeConfig::from_toml_str(bad_ip).is_err());
+
+    let bad_tld = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+dns_tld = "bad.tld"
+"#;
+    assert!(NodeConfig::from_toml_str(bad_tld).is_err());
+
+    let ok = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+dns_listen_addr = "127.0.0.1:10053"
+dns_tld = "mesh"
+"#;
+    let cfg = NodeConfig::from_toml_str(ok).unwrap();
+    assert_eq!(
+        cfg.dns_listen_addr,
+        Some("127.0.0.1:10053".parse().unwrap())
+    );
+    assert_eq!(cfg.dns_tld, "mesh");
+}
