@@ -1,0 +1,1068 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-label="irohnet animated technical overview: 60-second setup, live encrypted peer-to-peer mesh operation, fail-closed MeshGuard inspection, and pros and cons">
+  <title>irohnet — Complete Animated Technical Overview</title>
+  <defs>
+    <!-- Canvas & Card Gradients -->
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#060b16"/>
+      <stop offset="55%" stop-color="#050811"/>
+      <stop offset="100%" stop-color="#04070e"/>
+    </linearGradient>
+    <radialGradient id="glowCyanBg" cx="50%" cy="46%" r="55%">
+      <stop offset="0%" stop-color="#22e5ff" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#22e5ff" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowGoldBg" cx="18%" cy="16%" r="45%">
+      <stop offset="0%" stop-color="#f5a642" stop-opacity="0.09"/>
+      <stop offset="100%" stop-color="#f5a642" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="brandCyan" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#9ee8ff"/>
+    </linearGradient>
+    <linearGradient id="brandGold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#fde68a"/>
+      <stop offset="55%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#ea8428"/>
+    </linearGradient>
+    <linearGradient id="progressGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="33%" stop-color="#22e5ff"/>
+      <stop offset="66%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="shieldGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#22e5ff" stop-opacity="0.20"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0.28"/>
+    </linearGradient>
+    <linearGradient id="scanLaser" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#34d399" stop-opacity="0"/>
+      <stop offset="50%" stop-color="#6ee7b7" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#34d399" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="cardDark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0f182a"/>
+      <stop offset="100%" stop-color="#0a101d"/>
+    </linearGradient>
+    <linearGradient id="cardGold" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#1a1612"/>
+      <stop offset="100%" stop-color="#0b101b"/>
+    </linearGradient>
+    <linearGradient id="cardViolet" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#17142b"/>
+      <stop offset="100%" stop-color="#0c1120"/>
+    </linearGradient>
+    <linearGradient id="cardEmerald" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1e1c"/>
+      <stop offset="100%" stop-color="#09111b"/>
+    </linearGradient>
+    <linearGradient id="cardCrimson" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#22101a"/>
+      <stop offset="100%" stop-color="#0d0e19"/>
+    </linearGradient>
+
+    <!-- Subtle Dot Grid Pattern -->
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="0.9" fill="#94a3b8" fill-opacity="0.16"/>
+    </pattern>
+
+    <!-- Glow Filters -->
+    <filter id="glowCyan" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.2" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="glowGold" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="glowEmerald" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <filter id="glowCrimson" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="3.5" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+
+    <!-- Reusable Motion Paths -->
+    <!-- Act 1 connector paths -->
+    <path id="a1-p1" d="M 294 282 L 323 282"/>
+    <path id="a1-p2" d="M 585 282 L 614 282"/>
+    <path id="a1-p3" d="M 876 282 L 905 282"/>
+
+    <!-- Act 2 network paths -->
+    <path id="a2-direct-lr" d="M 356 308 L 844 308"/>
+    <path id="a2-direct-rl" d="M 844 320 L 356 320"/>
+    <path id="a2-relay-l" d="M 404 190 C 260 190, 200 206, 200 248"/>
+    <path id="a2-relay-r" d="M 796 190 C 940 190, 1000 206, 1000 248"/>
+    <path id="a2-gw-l" d="M 248 374 C 248 408, 345 410, 418 424"/>
+    <path id="a2-gw-r" d="M 952 374 C 952 408, 855 410, 782 424"/>
+    <path id="a2-lan" d="M 418 446 L 316 446"/>
+    <path id="a2-exit" d="M 782 446 L 884 446"/>
+
+    <!-- Arrow Markers -->
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 2L8 5L1 8" fill="none" stroke="#22e5ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrCyanS" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M9 2L2 5L9 8" fill="none" stroke="#22e5ff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M1 2L8 5L1 8" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M1 2L8 5L1 8" fill="none" stroke="#a78bfa" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrSlate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M1 2L8 5L1 8" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+    <marker id="arrSlateS" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+      <path d="M9 2L2 5L9 8" fill="none" stroke="#94a3b8" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <style><![CDATA[
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace; }
+
+    /* ===== 28s MASTER 4-ACT STORYBOARD TIMELINE =====
+       Act 1 (Setup):      0.0% – 25.0%  (starts VISIBLE at 0% so frame-0 thumbnails look rich!)
+       Act 2 (Live Mesh): 25.0% – 50.0%
+       Act 3 (MeshGuard): 50.0% – 75.0%
+       Act 4 (Pros/Cons): 75.0% – 100.0%
+    */
+    .act-1 { animation: showAct1 28s ease-in-out infinite; }
+    .act-2 { animation: showAct2 28s ease-in-out infinite; opacity: 0; }
+    .act-3 { animation: showAct3 28s ease-in-out infinite; opacity: 0; }
+    .act-4 { animation: showAct4 28s ease-in-out infinite; opacity: 0; }
+
+    @keyframes showAct1 {
+      0%     { opacity: 1; }
+      23.2%  { opacity: 1; }
+      25.2%  { opacity: 0; }
+      98.0%  { opacity: 0; }
+      100%   { opacity: 1; }
+    }
+    @keyframes showAct2 {
+      0%, 23.8%  { opacity: 0; }
+      25.8%      { opacity: 1; }
+      48.2%      { opacity: 1; }
+      50.2%      { opacity: 0; }
+      100%       { opacity: 0; }
+    }
+    @keyframes showAct3 {
+      0%, 48.8%  { opacity: 0; }
+      50.8%      { opacity: 1; }
+      73.2%      { opacity: 1; }
+      75.2%      { opacity: 0; }
+      100%       { opacity: 0; }
+    }
+    @keyframes showAct4 {
+      0%, 73.8%  { opacity: 0; }
+      75.8%      { opacity: 1; }
+      97.8%      { opacity: 1; }
+      99.8%      { opacity: 0; }
+      100%       { opacity: 0; }
+    }
+
+    /* Synchronized Top Navigation Pill Highlights */
+    .pill-bg-1 { animation: pillGlow1 28s linear infinite; }
+    .pill-bg-2 { animation: pillGlow2 28s linear infinite; }
+    .pill-bg-3 { animation: pillGlow3 28s linear infinite; }
+    .pill-bg-4 { animation: pillGlow4 28s linear infinite; }
+
+    @keyframes pillGlow1 {
+      0%, 23.5%  { fill: rgba(245, 166, 66, 0.20); stroke: #fbbf24; }
+      25%, 98.5% { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.22); }
+      100%       { fill: rgba(245, 166, 66, 0.20); stroke: #fbbf24; }
+    }
+    @keyframes pillGlow2 {
+      0%, 24%    { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.22); }
+      25.5%, 48.5% { fill: rgba(34, 229, 255, 0.18); stroke: #22e5ff; }
+      50%, 100%  { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.22); }
+    }
+    @keyframes pillGlow3 {
+      0%, 49%    { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.22); }
+      50.5%, 73.5% { fill: rgba(52, 211, 153, 0.18); stroke: #34d399; }
+      75%, 100%  { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.22); }
+    }
+    @keyframes pillGlow4 {
+      0%, 74%    { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.22); }
+      75.5%, 98.5% { fill: rgba(167, 139, 250, 0.20); stroke: #a78bfa; }
+      100%       { fill: rgba(15, 23, 42, 0.72); stroke: rgba(148, 163, 184, 0.22); }
+    }
+
+    /* Master Progress Bar */
+    .progress-bar {
+      transform-box: fill-box;
+      transform-origin: left center;
+      animation: sweepProgress 28s linear infinite;
+    }
+    @keyframes sweepProgress {
+      0%   { transform: scaleX(0.02); }
+      100% { transform: scaleX(1); }
+    }
+
+    /* Ambient Micro-Animations */
+    .pulse-beacon {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: beaconPulse 2s ease-in-out infinite;
+    }
+    @keyframes beaconPulse {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50%      { opacity: 0.45; transform: scale(1.35); }
+    }
+
+    .emblem-ring {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: slowSpin 18s linear infinite;
+    }
+    @keyframes slowSpin {
+      from { transform: rotate(0deg); }
+      to   { transform: rotate(360deg); }
+    }
+
+    /* Flowing Dashed Conduits */
+    .dash-flow-fast {
+      stroke-dasharray: 10 8;
+      animation: dashMove 1.1s linear infinite;
+    }
+    .dash-flow-slow {
+      stroke-dasharray: 7 6;
+      animation: dashMove 1.8s linear infinite;
+    }
+    .dash-flow-rev {
+      stroke-dasharray: 8 7;
+      animation: dashMoveRev 1.4s linear infinite;
+    }
+    @keyframes dashMove {
+      from { stroke-dashoffset: 36; }
+      to   { stroke-dashoffset: 0; }
+    }
+    @keyframes dashMoveRev {
+      from { stroke-dashoffset: 0; }
+      to   { stroke-dashoffset: 30; }
+    }
+
+    /* Act 1: QR Scanner Laser & Gossip Ripples & Blinking Cursor */
+    .qr-laser {
+      animation: qrScan 2.2s ease-in-out infinite;
+    }
+    @keyframes qrScan {
+      0%, 100% { transform: translateY(0px); opacity: 0.9; }
+      50%      { transform: translateY(68px); opacity: 1; }
+    }
+    .sig-sweep {
+      animation: sigSweep 2.6s ease-in-out infinite;
+    }
+    @keyframes sigSweep {
+      0%   { transform: translateY(0px); opacity: 0; }
+      20%  { opacity: 0.95; }
+      80%  { opacity: 0.95; }
+      100% { transform: translateY(58px); opacity: 0; }
+    }
+    .gossip-wave {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: rippleOut 2.4s ease-out infinite;
+    }
+    .gossip-wave-2 {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: rippleOut 2.4s ease-out 1.2s infinite;
+    }
+    @keyframes rippleOut {
+      0%   { transform: scale(0.35); opacity: 0.9; }
+      100% { transform: scale(1.75); opacity: 0; }
+    }
+    .cursor-blink {
+      animation: blink 1s step-end infinite;
+    }
+    @keyframes blink {
+      0%, 50%   { opacity: 1; }
+      50.1%, 100% { opacity: 0; }
+    }
+
+    /* Act 2: Trace Step Wave Highlight */
+    .trace-1 { animation: stepGlow 5s ease-in-out 0.0s infinite; }
+    .trace-2 { animation: stepGlow 5s ease-in-out 1.0s infinite; }
+    .trace-3 { animation: stepGlow 5s ease-in-out 2.0s infinite; }
+    .trace-4 { animation: stepGlow 5s ease-in-out 3.0s infinite; }
+    .trace-5 { animation: stepGlow 5s ease-in-out 4.0s infinite; }
+    @keyframes stepGlow {
+      0%, 100% { stroke: rgba(34, 229, 255, 0.25); fill: rgba(15, 24, 38, 0.85); }
+      16%, 24% { stroke: #22e5ff; fill: rgba(34, 229, 255, 0.16); }
+      40%      { stroke: rgba(34, 229, 255, 0.25); fill: rgba(15, 24, 38, 0.85); }
+    }
+
+    /* Act 3: MeshGuard Laser Scanner & Live Packet Collision Physics */
+    .guard-scanner {
+      animation: guardScan 2.4s ease-in-out infinite;
+    }
+    @keyframes guardScan {
+      0%, 100% { transform: translateY(0px); }
+      50%      { transform: translateY(254px); }
+    }
+
+    /* Lane 1: Allowed Packet flies straight through MeshGuard -> delivered */
+    .pkt-allow {
+      animation: flyAllow 3.2s cubic-bezier(0.35, 0, 0.25, 1) infinite;
+    }
+    @keyframes flyAllow {
+      0%   { transform: translateX(0px); opacity: 0; }
+      8%   { opacity: 1; }
+      86%  { transform: translateX(615px); opacity: 1; }
+      100% { transform: translateX(655px); opacity: 0; }
+    }
+    .badge-allow-flash {
+      animation: allowFlash 3.2s ease-in-out infinite;
+    }
+    @keyframes allowFlash {
+      0%, 42%  { stroke: rgba(52, 211, 153, 0.32); fill: rgba(13, 30, 28, 0.9); }
+      52%, 82% { stroke: #34d399; fill: rgba(52, 211, 153, 0.22); }
+      100%     { stroke: rgba(52, 211, 153, 0.32); fill: rgba(13, 30, 28, 0.9); }
+    }
+
+    /* Lane 2: Spoofed / Fragmented Packet hits MeshGuard wall & vaporizes */
+    .pkt-drop {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: flyDrop 3.0s ease-in infinite;
+    }
+    @keyframes flyDrop {
+      0%   { transform: translateX(0px) scale(1); opacity: 0; }
+      10%  { opacity: 1; }
+      54%  { transform: translateX(168px) scale(1); opacity: 1; }
+      62%  { transform: translateX(148px) scale(0.55); opacity: 0.72; }
+      72%, 100% { transform: translateX(136px) scale(0); opacity: 0; }
+    }
+    .burst-drop {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: shockBurst 3.0s ease-out infinite;
+    }
+    @keyframes shockBurst {
+      0%, 52%  { transform: scale(0.2); opacity: 0; }
+      56%      { transform: scale(0.7); opacity: 1; }
+      82%      { transform: scale(2.1); opacity: 0; }
+      100%     { transform: scale(2.1); opacity: 0; }
+    }
+
+    /* Lane 3: Unenrolled / Revoked Host hits wall & gets QUIC close 0x1001/0x1003 */
+    .pkt-revoke {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: flyDrop 3.4s ease-in 0.8s infinite;
+    }
+    .burst-revoke {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: shockBurst 3.4s ease-out 0.8s infinite;
+    }
+
+    /* Act 3: 5-Gate Wave Illumination */
+    .gate-1 { animation: gateWave 5s ease-in-out 0.0s infinite; }
+    .gate-2 { animation: gateWave 5s ease-in-out 1.0s infinite; }
+    .gate-3 { animation: gateWave 5s ease-in-out 2.0s infinite; }
+    .gate-4 { animation: gateWave 5s ease-in-out 3.0s infinite; }
+    .gate-5 { animation: gateWave 5s ease-in-out 4.0s infinite; }
+    @keyframes gateWave {
+      0%, 100% { stroke: rgba(52, 211, 153, 0.28); fill: rgba(12, 22, 34, 0.92); }
+      16%, 24% { stroke: #34d399; fill: rgba(52, 211, 153, 0.16); }
+      40%      { stroke: rgba(52, 211, 153, 0.28); fill: rgba(12, 22, 34, 0.92); }
+    }
+
+    /* Act 4: Gentle card breathing accent */
+    .card-breath-cyan { animation: breathC 4s ease-in-out infinite; }
+    .card-breath-em   { animation: breathE 4s ease-in-out 1.3s infinite; }
+    .card-breath-am   { animation: breathA 4s ease-in-out 2.6s infinite; }
+    @keyframes breathC {
+      0%, 100% { stroke-opacity: 0.34; }
+      50%      { stroke-opacity: 0.72; }
+    }
+    @keyframes breathE {
+      0%, 100% { stroke-opacity: 0.34; }
+      50%      { stroke-opacity: 0.75; }
+    }
+    @keyframes breathA {
+      0%, 100% { stroke-opacity: 0.34; }
+      50%      { stroke-opacity: 0.72; }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .progress-bar, .pulse-beacon, .emblem-ring, .dash-flow-fast, .dash-flow-slow, .dash-flow-rev,
+      .qr-laser, .sig-sweep, .gossip-wave, .gossip-wave-2, .cursor-blink,
+      .guard-scanner, .pkt-allow, .pkt-drop, .pkt-revoke, .burst-drop, .burst-revoke {
+        animation: none !important;
+      }
+    }
+  ]]></style>
+
+  <!-- ===== BACKGROUND & ARCHITECTURAL FRAME ===== -->
+  <rect width="1200" height="680" rx="18" fill="url(#bgGrad)"/>
+  <rect width="1200" height="680" rx="18" fill="url(#glowCyanBg)"/>
+  <rect width="1200" height="680" rx="18" fill="url(#glowGoldBg)"/>
+  <rect width="1200" height="680" rx="18" fill="url(#dotGrid)"/>
+  <rect x="12" y="12" width="1176" height="656" rx="14" fill="none" stroke="rgba(148,163,184,0.18)" stroke-width="1"/>
+
+  <!-- Precision Corner Accents -->
+  <path d="M 12 30 L 12 26 A 14 14 0 0 1 26 12 L 30 12" fill="none" stroke="#22e5ff" stroke-width="2" opacity="0.7"/>
+  <path d="M 1170 12 L 1174 12 A 14 14 0 0 1 1188 26 L 1188 30" fill="none" stroke="#fbbf24" stroke-width="2" opacity="0.7"/>
+  <path d="M 12 650 L 12 654 A 14 14 0 0 0 26 668 L 30 668" fill="none" stroke="#34d399" stroke-width="2" opacity="0.65"/>
+  <path d="M 1170 668 L 1174 668 A 14 14 0 0 0 1188 654 L 1188 650" fill="none" stroke="#a78bfa" stroke-width="2" opacity="0.7"/>
+
+  <!-- ===== PERSISTENT TOP HEADER & TIMELINE SCRUBBER ===== -->
+  <g id="header">
+    <!-- Animated Hex Emblem -->
+    <g transform="translate(34, 28)">
+      <rect width="42" height="42" rx="11" fill="rgba(34,229,255,0.09)" stroke="rgba(34,229,255,0.38)" stroke-width="1.2"/>
+      <g class="emblem-ring">
+        <polygon points="21,6 34,13.5 34,28.5 21,36 8,28.5 8,13.5" fill="none" stroke="#22e5ff" stroke-width="1.6"/>
+      </g>
+      <line x1="21" y1="9" x2="21" y2="21" stroke="#22e5ff" stroke-width="1.2" opacity="0.75"/>
+      <line x1="31" y1="27" x2="21" y2="21" stroke="#fbbf24" stroke-width="1.4"/>
+      <line x1="11" y1="27" x2="21" y2="21" stroke="#fbbf24" stroke-width="1.4"/>
+      <circle cx="21" cy="21" r="3.6" fill="#060b16" stroke="#fbbf24" stroke-width="2"/>
+    </g>
+
+    <!-- Brand Wordmark -->
+    <text x="88" y="48" class="sans" font-size="25" font-weight="800" letter-spacing="-0.8">
+      <tspan fill="url(#brandCyan)">iroh</tspan><tspan fill="url(#brandGold)">net</tspan>
+    </text>
+    <text x="89" y="65" class="mono" font-size="10" fill="#94a3b8" letter-spacing="1.2">VISUAL ARCHITECTURE WALKTHROUGH</text>
+
+    <!-- 4 Synchronized Act Timeline Pills -->
+    <g transform="translate(340, 32)">
+      <rect class="pill-bg-1" x="0" y="0" width="134" height="32" rx="8" fill="rgba(245, 166, 66, 0.20)" stroke="#fbbf24" stroke-width="1.3"/>
+      <text x="67" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#fef3c7">01 SETUP</text>
+
+      <rect class="pill-bg-2" x="146" y="0" width="144" height="32" rx="8" fill="rgba(15, 23, 42, 0.72)" stroke="rgba(148, 163, 184, 0.28)" stroke-width="1.3"/>
+      <text x="218" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#cffafe">02 LIVE MESH</text>
+
+      <rect class="pill-bg-3" x="302" y="0" width="148" height="32" rx="8" fill="rgba(15, 23, 42, 0.72)" stroke="rgba(148, 163, 184, 0.28)" stroke-width="1.3"/>
+      <text x="376" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#d1fae5">03 MESHGUARD</text>
+
+      <rect class="pill-bg-4" x="462" y="0" width="152" height="32" rx="8" fill="rgba(15, 23, 42, 0.72)" stroke="rgba(148, 163, 184, 0.28)" stroke-width="1.3"/>
+      <text x="538" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#ede9fe">04 PROS &amp; CONS</text>
+    </g>
+
+    <!-- Live Status Beacon -->
+    <g transform="translate(996, 33)">
+      <rect width="170" height="30" rx="15" fill="rgba(16,185,129,0.10)" stroke="rgba(52,211,153,0.38)" stroke-width="1"/>
+      <circle class="pulse-beacon" cx="17" cy="15" r="4" fill="#34d399" filter="url(#glowEmerald)"/>
+      <text x="30" y="19" class="mono" font-size="10.5" font-weight="700" fill="#6ee7b7" letter-spacing="0.6">ZERO-TRUST P2P</text>
+    </g>
+
+    <!-- Animated Master Timeline Progress Rail -->
+    <rect x="34" y="82" width="1132" height="3" rx="1.5" fill="rgba(148,163,184,0.16)"/>
+    <rect class="progress-bar" x="34" y="82" width="1132" height="3" rx="1.5" fill="url(#progressGrad)"/>
+  </g>
+
+
+  <!-- ========================================================================= -->
+  <!-- ACT 1 (0s – 7s): 60-SECOND SETUP, QR ENROLLMENT & P2P GOSSIP              -->
+  <!-- ========================================================================= -->
+  <g class="act-1">
+    <!-- Act Header -->
+    <rect x="34" y="102" width="94" height="24" rx="6" fill="rgba(245,166,66,0.16)" stroke="rgba(245,166,66,0.45)" stroke-width="1"/>
+    <text x="81" y="118" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#fbbf24">ACT 01 / 04</text>
+    <text x="142" y="119" class="sans" font-size="19" font-weight="700" fill="#f8fafc">Bootstrap, Enroll via One-Time QR &amp; Sync in 60 Seconds</text>
+    <text x="1166" y="118" text-anchor="end" class="mono" font-size="11" fill="#94a3b8">No always-online controller · Offline Ed25519 root</text>
+
+    <!-- Animated Connector Beams Between Setup Cards -->
+    <line x1="292" y1="282" x2="323" y2="282" stroke="#fbbf24" stroke-width="2.2" class="dash-flow-slow" marker-end="url(#arrGold)"/>
+    <line x1="583" y1="282" x2="614" y2="282" stroke="#22e5ff" stroke-width="2.2" class="dash-flow-slow" marker-end="url(#arrCyan)"/>
+    <line x1="874" y1="282" x2="905" y2="282" stroke="#fbbf24" stroke-width="2.2" class="dash-flow-slow" marker-end="url(#arrGold)"/>
+
+    <!-- Moving Photonic Pulses on Connectors -->
+    <circle r="4" fill="#fde68a" filter="url(#glowGold)"><animateMotion dur="1.4s" repeatCount="indefinite"><mpath href="#a1-p1"/></animateMotion></circle>
+    <circle r="4" fill="#22e5ff" filter="url(#glowCyan)"><animateMotion dur="1.4s" begin="0.35s" repeatCount="indefinite"><mpath href="#a1-p2"/></animateMotion></circle>
+    <circle r="4" fill="#fde68a" filter="url(#glowGold)"><animateMotion dur="1.4s" begin="0.7s" repeatCount="indefinite"><mpath href="#a1-p3"/></animateMotion></circle>
+
+    <!-- STEP CARD 1: OFFLINE ADMIN KEY -->
+    <g transform="translate(34, 142)">
+      <rect width="258" height="294" rx="13" fill="url(#cardGold)" stroke="rgba(245,166,66,0.42)" stroke-width="1.3"/>
+      <rect x="14" y="14" width="60" height="22" rx="6" fill="rgba(245,166,66,0.18)"/>
+      <text x="44" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#fbbf24">STEP 01</text>
+      <text x="242" y="29" text-anchor="end" class="mono" font-size="10" fill="#fcd34d">0600 · AIR-GAPPED</text>
+
+      <!-- Animated Key Vault Graphic -->
+      <rect x="18" y="48" width="222" height="96" rx="10" fill="rgba(6,10,19,0.75)" stroke="rgba(245,166,66,0.22)"/>
+      <circle cx="129" cy="96" r="32" fill="rgba(245,166,66,0.08)" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="5 4" class="emblem-ring"/>
+      <g transform="translate(107, 74)">
+        <circle cx="15" cy="28" r="10" fill="none" stroke="#fbbf24" stroke-width="2.6" filter="url(#glowGold)"/>
+        <circle cx="15" cy="28" r="3.5" fill="#fde68a"/>
+        <line x1="22" y1="21" x2="39" y2="4" stroke="#fbbf24" stroke-width="2.8" stroke-linecap="round"/>
+        <line x1="33" y1="10" x2="39" y2="16" stroke="#fbbf24" stroke-width="2.5" stroke-linecap="round"/>
+        <line x1="28" y1="15" x2="33" y2="20" stroke="#fbbf24" stroke-width="2.5" stroke-linecap="round"/>
+      </g>
+
+      <text x="18" y="170" class="sans" font-size="16" font-weight="700" fill="#ffffff">Create Offline Admin Key</text>
+      <text x="18" y="191" class="sans" font-size="12" fill="#cbd5e1">Generates an Ed25519 root keypair</text>
+      <text x="18" y="208" class="sans" font-size="12" fill="#cbd5e1">on your admin workstation.</text>
+      <text x="18" y="229" class="sans" font-size="11.5" fill="#fcd34d">• Private key never touches mesh nodes</text>
+      <text x="18" y="246" class="sans" font-size="11.5" fill="#94a3b8">• Nodes pin only admin.pub</text>
+
+      <rect x="14" y="258" width="230" height="24" rx="6" fill="rgba(15,23,42,0.92)" stroke="rgba(245,166,66,0.28)"/>
+      <text x="23" y="274" class="mono" font-size="10.2" fill="#fde68a">$ irohnet bundle keygen -o admin.key</text>
+    </g>
+
+    <!-- STEP CARD 2: AUTHOR & SIGN BUNDLE -->
+    <g transform="translate(325, 142)">
+      <rect width="258" height="294" rx="13" fill="url(#cardDark)" stroke="rgba(245,166,66,0.38)" stroke-width="1.3"/>
+      <rect x="14" y="14" width="60" height="22" rx="6" fill="rgba(245,166,66,0.18)"/>
+      <text x="44" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#fbbf24">STEP 02</text>
+      <text x="242" y="29" text-anchor="end" class="mono" font-size="10" fill="#94a3b8">MONOTONIC SERIAL</text>
+
+      <!-- Animated Signed Bundle Document Graphic -->
+      <rect x="18" y="48" width="222" height="96" rx="10" fill="rgba(6,10,19,0.75)" stroke="rgba(245,166,66,0.22)"/>
+      <rect x="36" y="58" width="186" height="76" rx="6" fill="#0d1526" stroke="rgba(148,163,184,0.26)"/>
+      <text x="46" y="74" class="mono" font-size="9.5" fill="#fbbf24">serial = 1   subnet = 10.77.0.0/16</text>
+      <text x="46" y="89" class="mono" font-size="9.2" fill="#67e8f9">[[devices]] macbook → 10.77.0.1</text>
+      <text x="46" y="103" class="mono" font-size="9.2" fill="#6ee7b7">[[policy]]  tcp: [22, 5900] + icmp</text>
+      <text x="46" y="118" class="mono" font-size="9" fill="#94a3b8">sig: ed25519(irohnet-bundle-v1\0)</text>
+      <rect class="sig-sweep" x="38" y="62" width="182" height="3" rx="1.5" fill="#fbbf24" filter="url(#glowGold)"/>
+
+      <text x="18" y="170" class="sans" font-size="16" font-weight="700" fill="#ffffff">Sign Membership &amp; Policy</text>
+      <text x="18" y="191" class="sans" font-size="12" fill="#cbd5e1">One human-readable TOML bundle</text>
+      <text x="18" y="208" class="sans" font-size="12" fill="#cbd5e1">defines peers, IPs, ports &amp; routes.</text>
+      <text x="18" y="229" class="sans" font-size="11.5" fill="#6ee7b7">• Strict Ed25519 + deny_unknown_fields</text>
+      <text x="18" y="246" class="sans" font-size="11.5" fill="#94a3b8">• .serial file blocks rollback attacks</text>
+
+      <rect x="14" y="258" width="230" height="24" rx="6" fill="rgba(15,23,42,0.92)" stroke="rgba(245,166,66,0.28)"/>
+      <text x="23" y="274" class="mono" font-size="10.2" fill="#fde68a">$ irohnet bundle sign -i bundle.toml</text>
+    </g>
+
+    <!-- STEP CARD 3: ONE-TIME QR INVITE -->
+    <g transform="translate(616, 142)">
+      <rect width="258" height="294" rx="13" fill="url(#cardDark)" stroke="rgba(34,229,255,0.44)" stroke-width="1.3"/>
+      <rect x="14" y="14" width="60" height="22" rx="6" fill="rgba(34,229,255,0.16)"/>
+      <text x="44" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#22e5ff">STEP 03</text>
+      <text x="242" y="29" text-anchor="end" class="mono" font-size="10" fill="#67e8f9">irohnet/enroll/1</text>
+
+      <!-- Animated QR Code with Scanning Laser -->
+      <rect x="18" y="48" width="222" height="96" rx="10" fill="rgba(6,10,19,0.75)" stroke="rgba(34,229,255,0.26)"/>
+      <g transform="translate(88, 56)">
+        <rect width="80" height="80" rx="6" fill="#0b1324" stroke="rgba(34,229,255,0.35)"/>
+        <!-- QR Finder Squares -->
+        <rect x="8" y="8" width="18" height="18" rx="2" fill="none" stroke="#e0f7ff" stroke-width="2.5"/>
+        <rect x="13" y="13" width="8" height="8" fill="#22e5ff"/>
+        <rect x="54" y="8" width="18" height="18" rx="2" fill="none" stroke="#e0f7ff" stroke-width="2.5"/>
+        <rect x="59" y="13" width="8" height="8" fill="#22e5ff"/>
+        <rect x="8" y="54" width="18" height="18" rx="2" fill="none" stroke="#e0f7ff" stroke-width="2.5"/>
+        <rect x="13" y="59" width="8" height="8" fill="#fbbf24"/>
+        <!-- QR Data Modules -->
+        <rect x="33" y="10" width="6" height="6" fill="#cbd5e1"/>
+        <rect x="42" y="10" width="6" height="6" fill="#22e5ff"/>
+        <rect x="33" y="20" width="6" height="6" fill="#fbbf24"/>
+        <rect x="33" y="33" width="14" height="14" rx="2" fill="#22e5ff" opacity="0.85"/>
+        <rect x="10" y="34" width="7" height="7" fill="#cbd5e1"/>
+        <rect x="21" y="34" width="7" height="7" fill="#cbd5e1"/>
+        <rect x="54" y="34" width="7" height="7" fill="#cbd5e1"/>
+        <rect x="65" y="34" width="7" height="7" fill="#fbbf24"/>
+        <rect x="34" y="54" width="7" height="7" fill="#cbd5e1"/>
+        <rect x="45" y="54" width="7" height="7" fill="#22e5ff"/>
+        <rect x="56" y="54" width="16" height="6" fill="#cbd5e1"/>
+        <rect x="34" y="65" width="16" height="6" fill="#cbd5e1"/>
+        <rect x="56" y="65" width="7" height="7" fill="#fbbf24"/>
+        <rect x="66" y="65" width="6" height="7" fill="#22e5ff"/>
+        <!-- Animated Cyan Scanline -->
+        <rect class="qr-laser" x="4" y="6" width="72" height="3" rx="1.5" fill="#22e5ff" filter="url(#glowCyan)"/>
+      </g>
+
+      <text x="18" y="170" class="sans" font-size="16" font-weight="700" fill="#ffffff">One-Time QR Enrollment</text>
+      <text x="18" y="191" class="sans" font-size="12" fill="#cbd5e1">Opens an ephemeral QUIC invite</text>
+      <text x="18" y="208" class="sans" font-size="12" fill="#cbd5e1">with a 128-bit secret &amp; 10m TTL.</text>
+      <text x="18" y="229" class="sans" font-size="11.5" fill="#67e8f9">• Joiner proves device.key via TLS 1.3</text>
+      <text x="18" y="246" class="sans" font-size="11.5" fill="#94a3b8">• Admin approves [y/N]; key stays offline</text>
+
+      <rect x="14" y="258" width="230" height="24" rx="6" fill="rgba(15,23,42,0.92)" stroke="rgba(34,229,255,0.32)"/>
+      <text x="23" y="274" class="mono" font-size="10.2" fill="#67e8f9">$ irohnet invite --name macbook-air</text>
+    </g>
+
+    <!-- STEP CARD 4: START DAEMON & GOSSIP -->
+    <g transform="translate(907, 142)">
+      <rect width="259" height="294" rx="13" fill="url(#cardEmerald)" stroke="rgba(52,211,153,0.44)" stroke-width="1.3"/>
+      <rect x="14" y="14" width="60" height="22" rx="6" fill="rgba(52,211,153,0.18)"/>
+      <text x="44" y="29" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#34d399">STEP 04</text>
+      <text x="243" y="29" text-anchor="end" class="mono" font-size="10" fill="#6ee7b7">irohnet/bundle/1</text>
+
+      <!-- Animated P2P Gossip Wave Graphic -->
+      <rect x="18" y="48" width="223" height="96" rx="10" fill="rgba(6,10,19,0.75)" stroke="rgba(52,211,153,0.24)"/>
+      <circle class="gossip-wave" cx="129" cy="96" r="24" fill="none" stroke="#34d399" stroke-width="1.8"/>
+      <circle class="gossip-wave-2" cx="129" cy="96" r="24" fill="none" stroke="#22e5ff" stroke-width="1.5"/>
+      <line x1="129" y1="96" x2="64" y2="76" stroke="#22e5ff" stroke-width="1.5" opacity="0.7"/>
+      <line x1="129" y1="96" x2="194" y2="76" stroke="#22e5ff" stroke-width="1.5" opacity="0.7"/>
+      <line x1="129" y1="96" x2="129" y2="128" stroke="#fbbf24" stroke-width="1.5" opacity="0.8"/>
+      <circle cx="129" cy="96" r="10" fill="#0d1e1c" stroke="#34d399" stroke-width="2.2"/>
+      <circle cx="64" cy="76" r="7" fill="#0d1526" stroke="#22e5ff" stroke-width="1.8"/>
+      <circle cx="194" cy="76" r="7" fill="#0d1526" stroke="#22e5ff" stroke-width="1.8"/>
+      <circle cx="129" cy="128" r="7" fill="#0d1526" stroke="#fbbf24" stroke-width="1.8"/>
+
+      <text x="18" y="170" class="sans" font-size="16" font-weight="700" fill="#ffffff">Run &amp; Auto-Gossip Mesh</text>
+      <text x="18" y="191" class="sans" font-size="12" fill="#cbd5e1">Start the LaunchDaemon / systemd</text>
+      <text x="18" y="208" class="sans" font-size="12" fill="#cbd5e1">unit; peers sync newer bundles P2P.</text>
+      <text x="18" y="229" class="sans" font-size="11.5" fill="#6ee7b7">• Seed 1 peer → spreads across mesh</text>
+      <text x="18" y="246" class="sans" font-size="11.5" fill="#94a3b8">• Inspect live via meshctl status</text>
+
+      <rect x="14" y="258" width="231" height="24" rx="6" fill="rgba(15,23,42,0.92)" stroke="rgba(52,211,153,0.32)"/>
+      <text x="23" y="274" class="mono" font-size="10.2" fill="#6ee7b7">$ sudo irohnet up -c node.toml</text>
+    </g>
+
+    <!-- Bottom Terminal Quickstart Card -->
+    <g transform="translate(34, 456)">
+      <rect width="1132" height="154" rx="12" fill="#080d18" stroke="rgba(148,163,184,0.24)" stroke-width="1.2"/>
+      <rect width="1132" height="28" rx="12" fill="rgba(30,41,59,0.55)"/>
+      <circle cx="20" cy="14" r="4.5" fill="#fb7185" opacity="0.8"/>
+      <circle cx="35" cy="14" r="4.5" fill="#fbbf24" opacity="0.8"/>
+      <circle cx="50" cy="14" r="4.5" fill="#34d399" opacity="0.8"/>
+      <text x="70" y="18" class="mono" font-size="11" fill="#94a3b8">quickstart — zero-copy onboarding &amp; live non-root inspection</text>
+      <text x="1114" y="18" text-anchor="end" class="mono" font-size="10.5" fill="#67e8f9">macOS LaunchDaemon · Linux systemd</text>
+
+      <text x="22" y="54" class="mono" font-size="12.2" fill="#fbbf24"># 1. On offline admin machine — invite a new laptop with terminal QR:</text>
+      <text x="22" y="74" class="mono" font-size="12.2" fill="#e2e8f0">$ irohnet invite --admin-key ~/.config/irohnet-admin/admin.key --bundle-toml bundle.toml --name macbook-air --tag workstations</text>
+      <text x="22" y="99" class="mono" font-size="12.2" fill="#22e5ff"># 2. On the new device — prove key, verify admin signature &amp; write /etc/irohnet/{device.key,bundle.signed,node.toml}:</text>
+      <text x="22" y="119" class="mono" font-size="12.2" fill="#e2e8f0">$ sudo irohnet join 'irohnet://invite/...'  &amp;&amp;  sudo irohnet up --config /etc/irohnet/node.toml</text>
+      <text x="22" y="142" class="mono" font-size="12.2" fill="#34d399">$ meshctl status</text>
+      <text x="150" y="142" class="mono" font-size="11.8" fill="#94a3b8">→ signed-bundle (serial 4) · path="direct" · dgram=1288B · guard dropped=0</text>
+      <rect class="cursor-blink" x="642" y="131" width="7" height="13" rx="1" fill="#34d399"/>
+    </g>
+  </g>
+
+
+  <!-- ========================================================================= -->
+  <!-- ACT 2 (7s – 14s): HOW IT WORKS LIVE — UNDERLAY KEYS ↔ OVERLAY IPV4        -->
+  <!-- ========================================================================= -->
+  <g class="act-2">
+    <!-- Act Header -->
+    <rect x="34" y="102" width="94" height="24" rx="6" fill="rgba(34,229,255,0.16)" stroke="rgba(34,229,255,0.45)" stroke-width="1"/>
+    <text x="81" y="118" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#22e5ff">ACT 02 / 04</text>
+    <text x="142" y="119" class="sans" font-size="19" font-weight="700" fill="#f8fafc">How It Works Live: Ed25519 Keys on Wire, Virtual IPv4 Inside</text>
+    <text x="1166" y="118" text-anchor="end" class="mono" font-size="11" fill="#94a3b8">Direct UDP hole punch preferred · Private relay fallback</text>
+
+    <!-- Animated Network Conduits (Under Layer) -->
+    <!-- Direct P2P QUIC Twin Conduit -->
+    <line x1="354" y1="308" x2="846" y2="308" stroke="#22e5ff" stroke-width="6" opacity="0.14" filter="url(#glowCyan)"/>
+    <line x1="356" y1="308" x2="844" y2="308" stroke="#22e5ff" stroke-width="2.2" class="dash-flow-fast" marker-end="url(#arrCyan)"/>
+    <line x1="844" y1="320" x2="356" y2="320" stroke="#38bdf8" stroke-width="1.8" class="dash-flow-rev" opacity="0.78" marker-end="url(#arrCyan)"/>
+
+    <!-- Violet Dashed Relay Fallback Curves -->
+    <path d="M 404 190 C 260 190, 200 206, 200 246" fill="none" stroke="#a78bfa" stroke-width="2" class="dash-flow-slow" marker-end="url(#arrViolet)"/>
+    <path d="M 796 190 C 940 190, 1000 206, 1000 246" fill="none" stroke="#a78bfa" stroke-width="2" class="dash-flow-slow" marker-end="url(#arrViolet)"/>
+
+    <!-- Cyan Curved P2P Links to Gateway -->
+    <path d="M 248 374 C 248 408, 345 410, 416 424" fill="none" stroke="#22e5ff" stroke-width="2.2" class="dash-flow-fast" marker-end="url(#arrCyan)"/>
+    <path d="M 952 374 C 952 408, 855 410, 784 424" fill="none" stroke="#22e5ff" stroke-width="2.2" class="dash-flow-fast" marker-end="url(#arrCyan)"/>
+
+    <!-- Slate External Routed Links -->
+    <line x1="418" y1="446" x2="318" y2="446" stroke="#94a3b8" stroke-width="2" marker-start="url(#arrSlateS)" marker-end="url(#arrSlate)"/>
+    <line x1="782" y1="446" x2="882" y2="446" stroke="#94a3b8" stroke-width="2" marker-start="url(#arrSlateS)" marker-end="url(#arrSlate)"/>
+
+    <!-- Live Flying Packet Orbs (<animateMotion>) -->
+    <circle r="5" fill="#22e5ff" filter="url(#glowCyan)"><animateMotion dur="1.8s" repeatCount="indefinite"><mpath href="#a2-direct-lr"/></animateMotion></circle>
+    <circle r="4" fill="#e0f7ff" filter="url(#glowCyan)"><animateMotion dur="1.8s" begin="0.9s" repeatCount="indefinite"><mpath href="#a2-direct-lr"/></animateMotion></circle>
+    <circle r="4.5" fill="#34d399" filter="url(#glowEmerald)"><animateMotion dur="2.1s" begin="0.4s" repeatCount="indefinite"><mpath href="#a2-direct-rl"/></animateMotion></circle>
+
+    <circle r="4" fill="#c4b5fd"><animateMotion dur="2.6s" repeatCount="indefinite"><mpath href="#a2-relay-l"/></animateMotion></circle>
+    <circle r="4" fill="#c4b5fd"><animateMotion dur="2.6s" begin="1.3s" repeatCount="indefinite"><mpath href="#a2-relay-r"/></animateMotion></circle>
+
+    <circle r="4.2" fill="#22e5ff" filter="url(#glowCyan)"><animateMotion dur="2.2s" repeatCount="indefinite"><mpath href="#a2-gw-l"/></animateMotion></circle>
+    <circle r="4.2" fill="#22e5ff" filter="url(#glowCyan)"><animateMotion dur="2.2s" begin="1.1s" repeatCount="indefinite"><mpath href="#a2-gw-r"/></animateMotion></circle>
+    <circle r="3.5" fill="#cbd5e1"><animateMotion dur="2.0s" repeatCount="indefinite"><mpath href="#a2-lan"/></animateMotion></circle>
+    <circle r="3.5" fill="#cbd5e1"><animateMotion dur="2.0s" begin="0.7s" repeatCount="indefinite"><mpath href="#a2-exit"/></animateMotion></circle>
+
+    <!-- SELF-HOSTED RELAY CARD (TOP-CENTER) -->
+    <g transform="translate(405, 148)">
+      <rect width="390" height="78" rx="11" fill="url(#cardViolet)" stroke="rgba(167,139,250,0.52)" stroke-width="1.3"/>
+      <text x="16" y="25" class="sans" font-size="14.5" font-weight="700" fill="#ffffff">Self-Hosted iroh-relay 1.6.0</text>
+      <rect x="256" y="10" width="120" height="20" rx="5" fill="rgba(167,139,250,0.20)" stroke="rgba(167,139,250,0.45)"/>
+      <text x="316" y="24" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#ddd6fe">UNTRUSTED RELAY</text>
+      <text x="16" y="45" class="mono" font-size="10.8" fill="#c4b5fd">TCP 443 · UDP 7842 (QAD) · iroh-relay-v3 + [access] allowlist</text>
+      <text x="16" y="64" class="sans" font-size="11.2" fill="#cbd5e1">Rendezvous &amp; symmetric-NAT fallback — sees only TLS 1.3 ciphertext</text>
+    </g>
+
+    <!-- CENTER DIRECT QUIC TUNNEL BADGE -->
+    <g transform="translate(415, 250)">
+      <rect width="370" height="50" rx="9" fill="rgba(5,12,24,0.94)" stroke="rgba(34,229,255,0.48)" stroke-width="1.2"/>
+      <text x="185" y="20" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#22e5ff">DIRECT QUIC · UDP HOLE PUNCH (irohnet/peer/1)</text>
+      <text x="185" y="38" text-anchor="middle" class="mono" font-size="10" fill="#cbd5e1">TLS 1.3 Ed25519 · Datagrams (≤MTU) + u16 Uni-Stream (≤4096 B)</text>
+    </g>
+    <text x="600" y="341" text-anchor="middle" class="mono" font-size="10" fill="#67e8f9">MeshPathSelector prefers direct &gt; relay · blocks 10.77.0.0/16 TUN loops</text>
+
+    <!-- PEER 1: macbook.mesh (MID-LEFT) -->
+    <g transform="translate(34, 248)">
+      <rect width="320" height="126" rx="12" fill="url(#cardDark)" stroke="rgba(34,229,255,0.48)" stroke-width="1.4"/>
+      <rect x="0" y="14" width="3.5" height="98" rx="1.5" fill="#22e5ff"/>
+      <text x="16" y="27" class="sans" font-size="16" font-weight="700" fill="#ffffff">macbook.mesh</text>
+      <rect x="222" y="11" width="84" height="22" rx="6" fill="rgba(34,229,255,0.14)" stroke="rgba(34,229,255,0.42)"/>
+      <text x="264" y="26" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#22e5ff">10.77.0.1</text>
+      <text x="16" y="45" class="mono" font-size="10.2" fill="#94a3b8">macOS arm64 · Wi-Fi/CGNAT · iroh://ed25519_a…</text>
+
+      <!-- Mini Internal Stack -->
+      <rect x="16" y="57" width="60" height="22" rx="4" fill="#172338" stroke="rgba(148,163,184,0.28)"/>
+      <text x="46" y="72" text-anchor="middle" class="mono" font-size="9.2" fill="#cbd5e1">.mesh DNS</text>
+      <rect x="82" y="57" width="46" height="22" rx="4" fill="#172338" stroke="rgba(148,163,184,0.28)"/>
+      <text x="105" y="72" text-anchor="middle" class="mono" font-size="9.2" fill="#cbd5e1">utun0</text>
+      <rect x="134" y="57" width="80" height="22" rx="4" fill="rgba(52,211,153,0.18)" stroke="#34d399"/>
+      <text x="174" y="72" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">MeshGuard</text>
+      <rect x="220" y="57" width="84" height="22" rx="4" fill="rgba(34,229,255,0.15)" stroke="#22e5ff"/>
+      <text x="262" y="72" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#67e8f9">iroh QUIC</text>
+
+      <line x1="16" y1="91" x2="304" y2="91" stroke="rgba(148,163,184,0.15)"/>
+      <text x="16" y="109" class="mono" font-size="10" fill="#94a3b8">Tailscale-safe: 100.64.0.0/10 excluded · :10053</text>
+    </g>
+
+    <!-- PEER 2: server.mesh (MID-RIGHT) -->
+    <g transform="translate(846, 248)">
+      <rect width="320" height="126" rx="12" fill="url(#cardDark)" stroke="rgba(34,229,255,0.48)" stroke-width="1.4"/>
+      <rect x="0" y="14" width="3.5" height="98" rx="1.5" fill="#22e5ff"/>
+      <text x="16" y="27" class="sans" font-size="16" font-weight="700" fill="#ffffff">server.mesh</text>
+      <rect x="222" y="11" width="84" height="22" rx="6" fill="rgba(34,229,255,0.14)" stroke="rgba(34,229,255,0.42)"/>
+      <text x="264" y="26" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#22e5ff">10.77.0.2</text>
+      <text x="16" y="45" class="mono" font-size="10.2" fill="#94a3b8">Linux / Cloud NAT · iroh://ed25519_b…</text>
+
+      <rect x="16" y="57" width="60" height="22" rx="4" fill="#172338" stroke="rgba(148,163,184,0.28)"/>
+      <text x="46" y="72" text-anchor="middle" class="mono" font-size="9.2" fill="#cbd5e1">SSH / VNC</text>
+      <rect x="82" y="57" width="46" height="22" rx="4" fill="#172338" stroke="rgba(148,163,184,0.28)"/>
+      <text x="105" y="72" text-anchor="middle" class="mono" font-size="9.2" fill="#cbd5e1">tun0</text>
+      <rect x="134" y="57" width="80" height="22" rx="4" fill="rgba(52,211,153,0.18)" stroke="#34d399"/>
+      <text x="174" y="72" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">MeshGuard</text>
+      <rect x="220" y="57" width="84" height="22" rx="4" fill="rgba(34,229,255,0.15)" stroke="#22e5ff"/>
+      <text x="262" y="72" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#67e8f9">iroh QUIC</text>
+
+      <line x1="16" y1="91" x2="304" y2="91" stroke="rgba(148,163,184,0.15)"/>
+      <text x="16" y="109" class="mono" font-size="10" fill="#94a3b8">AllowedTunnelTypes=["iroh"] · EasyTier fwd OFF</text>
+    </g>
+
+    <!-- BOTTOM-CENTER: gateway.mesh -->
+    <g transform="translate(418, 396)">
+      <rect width="364" height="96" rx="12" fill="url(#cardDark)" stroke="rgba(245,166,66,0.48)" stroke-width="1.3"/>
+      <rect x="0" y="14" width="3.5" height="68" rx="1.5" fill="#fbbf24"/>
+      <text x="16" y="26" class="sans" font-size="15.5" font-weight="700" fill="#ffffff">gateway.mesh</text>
+      <rect x="136" y="11" width="96" height="20" rx="5" fill="rgba(245,166,66,0.16)" stroke="rgba(245,166,66,0.42)"/>
+      <text x="184" y="25" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#fbbf24">SUBNET + EXIT</text>
+      <rect x="268" y="11" width="82" height="21" rx="6" fill="rgba(34,229,255,0.14)" stroke="rgba(34,229,255,0.40)"/>
+      <text x="309" y="25" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#22e5ff">10.77.0.3</text>
+      <text x="16" y="51" class="mono" font-size="10.5" fill="#cbd5e1">Signed grants: advertise_routes + exit_node = true</text>
+      <text x="16" y="72" class="sans" font-size="11.5" fill="#94a3b8">EasyTier smoltcp userspace proxy — zero iptables/pf NAT rules</text>
+    </g>
+
+    <!-- BOTTOM-LEFT: PRIVATE LAN -->
+    <g transform="translate(34, 408)">
+      <rect width="280" height="76" rx="11" fill="rgba(14,20,33,0.92)" stroke="rgba(148,163,184,0.34)"/>
+      <text x="14" y="25" class="sans" font-size="14.5" font-weight="700" fill="#e2e8f0">Private Home / Office LAN</text>
+      <text x="14" y="45" class="mono" font-size="11.2" font-weight="700" fill="#94a3b8">192.168.50.0/24</text>
+      <text x="14" y="64" class="sans" font-size="11" fill="#94a3b8">Requires dst = ["cidr:..."] allow rule</text>
+    </g>
+
+    <!-- BOTTOM-RIGHT: INTERNET EXIT -->
+    <g transform="translate(886, 408)">
+      <rect width="280" height="76" rx="11" fill="rgba(14,20,33,0.92)" stroke="rgba(148,163,184,0.34)"/>
+      <text x="14" y="25" class="sans" font-size="14.5" font-weight="700" fill="#e2e8f0">Public Internet (Exit)</text>
+      <text x="14" y="45" class="mono" font-size="11.2" font-weight="700" fill="#94a3b8">0.0.0.0/1 + 128.0.0.0/1</text>
+      <text x="14" y="64" class="sans" font-size="11" fill="#94a3b8">Client opt-in + dst = ["exit"] policy</text>
+    </g>
+
+    <!-- Bottom Live Request Trace Bar -->
+    <g transform="translate(34, 512)">
+      <rect width="1132" height="98" rx="12" fill="rgba(9,15,28,0.92)" stroke="rgba(34,229,255,0.28)" stroke-width="1.2"/>
+      <text x="18" y="25" class="mono" font-size="11.5" font-weight="700" fill="#22e5ff">LIVE PACKET WALKTHROUGH:  $ ssh server.mesh  (TCP/22 permitted)</text>
+      <text x="1114" y="25" text-anchor="end" class="mono" font-size="10.5" fill="#94a3b8">Overlay IPv4 mapped strictly to remote Ed25519 key</text>
+
+      <rect class="trace-1" x="18" y="38" width="206" height="46" rx="8" stroke-width="1.3"/>
+      <text x="30" y="57" class="mono" font-size="10.8" font-weight="700" fill="#67e8f9">1. Loopback .mesh DNS</text>
+      <text x="30" y="74" class="mono" font-size="10" fill="#cbd5e1">server.mesh → 10.77.0.2</text>
+
+      <text x="233" y="66" text-anchor="middle" class="mono" font-size="14" fill="#22e5ff">→</text>
+
+      <rect class="trace-2" x="242" y="38" width="206" height="46" rx="8" stroke-width="1.3"/>
+      <text x="254" y="57" class="mono" font-size="10.8" font-weight="700" fill="#67e8f9">2. OS Virtual Interface</text>
+      <text x="254" y="74" class="mono" font-size="10" fill="#cbd5e1">utun0 (10.77/16, MTU 1280)</text>
+
+      <text x="457" y="66" text-anchor="middle" class="mono" font-size="14" fill="#22e5ff">→</text>
+
+      <rect class="trace-3" x="466" y="38" width="206" height="46" rx="8" stroke-width="1.3"/>
+      <text x="478" y="57" class="mono" font-size="10.8" font-weight="700" fill="#6ee7b7">3. MeshGuard Egress</text>
+      <text x="478" y="74" class="mono" font-size="10" fill="#cbd5e1">Rule match + Conntrack ✓</text>
+
+      <text x="681" y="66" text-anchor="middle" class="mono" font-size="14" fill="#22e5ff">→</text>
+
+      <rect class="trace-4" x="690" y="38" width="206" height="46" rx="8" stroke-width="1.3"/>
+      <text x="702" y="57" class="mono" font-size="10.8" font-weight="700" fill="#67e8f9">4. iroh QUIC Wire</text>
+      <text x="702" y="74" class="mono" font-size="10" fill="#cbd5e1">TLS 1.3 to Ed25519 key</text>
+
+      <text x="905" y="66" text-anchor="middle" class="mono" font-size="14" fill="#22e5ff">→</text>
+
+      <rect class="trace-5" x="914" y="38" width="200" height="46" rx="8" stroke-width="1.3"/>
+      <text x="926" y="57" class="mono" font-size="10.8" font-weight="700" fill="#6ee7b7">5. Remote Guard &amp; Deliver</text>
+      <text x="926" y="74" class="mono" font-size="10" fill="#cbd5e1">Key owns IP → sshd :22</text>
+    </g>
+  </g>
+
+
+  <!-- ========================================================================= -->
+  <!-- ACT 3 (14s – 21s): FAIL-CLOSED MESHGUARD & LIVE REVOCATION THEATER        -->
+  <!-- ========================================================================= -->
+  <g class="act-3">
+    <!-- Act Header -->
+    <rect x="34" y="102" width="94" height="24" rx="6" fill="rgba(52,211,153,0.16)" stroke="rgba(52,211,153,0.48)" stroke-width="1"/>
+    <text x="81" y="118" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#34d399">ACT 03 / 04</text>
+    <text x="142" y="119" class="sans" font-size="19" font-weight="700" fill="#f8fafc">Fail-Closed MeshGuard Inspection &amp; Live Peer Revocation</text>
+    <text x="1166" y="118" text-anchor="end" class="mono" font-size="11" fill="#94a3b8">EasyTier peer layer is NOT trusted · Every packet verified</text>
+
+    <!-- Inspection Theater Outer Panel -->
+    <rect x="34" y="142" width="1132" height="310" rx="14" fill="rgba(8,14,26,0.88)" stroke="rgba(52,211,153,0.32)" stroke-width="1.2"/>
+
+    <!-- Lane Guide Tracks -->
+    <line x1="296" y1="204" x2="900" y2="204" stroke="rgba(52,211,153,0.32)" stroke-width="2" stroke-dasharray="6 6"/>
+    <line x1="296" y1="298" x2="532" y2="298" stroke="rgba(251,113,133,0.38)" stroke-width="2" stroke-dasharray="6 5"/>
+    <line x1="296" y1="392" x2="532" y2="392" stroke="rgba(251,113,133,0.38)" stroke-width="2" stroke-dasharray="6 5"/>
+
+    <!-- LANE 1 SOURCE: LEGITIMATE SSH -->
+    <g transform="translate(52, 170)">
+      <rect width="244" height="68" rx="10" fill="url(#cardEmerald)" stroke="rgba(52,211,153,0.45)"/>
+      <text x="14" y="25" class="sans" font-size="13.5" font-weight="700" fill="#ecfdf5">Enrolled Peer Traffic</text>
+      <text x="14" y="43" class="mono" font-size="10.8" fill="#6ee7b7">10.77.0.1 → 10.77.0.2:22</text>
+      <text x="14" y="59" class="mono" font-size="9.8" fill="#94a3b8">Valid Ed25519 key · TCP rule OK</text>
+    </g>
+
+    <!-- LANE 2 SOURCE: SPOOF / FRAG / DENIED PORT -->
+    <g transform="translate(52, 264)">
+      <rect width="244" height="68" rx="10" fill="url(#cardCrimson)" stroke="rgba(251,113,133,0.45)"/>
+      <text x="14" y="25" class="sans" font-size="13.5" font-weight="700" fill="#ffe4e6">Spoofed / Denied Packet</text>
+      <text x="14" y="43" class="mono" font-size="10.8" fill="#fda4af">Fake src IP · :8080 · IPv4 Frag</text>
+      <text x="14" y="59" class="mono" font-size="9.8" fill="#94a3b8">Or ENCRYPTED / fwd &gt; 2 / IPv6</text>
+    </g>
+
+    <!-- LANE 3 SOURCE: UNENROLLED OR REVOKED PEER -->
+    <g transform="translate(52, 358)">
+      <rect width="244" height="68" rx="10" fill="url(#cardCrimson)" stroke="rgba(251,113,133,0.45)"/>
+      <text x="14" y="25" class="sans" font-size="13.5" font-weight="700" fill="#ffe4e6">Unenrolled / Revoked Peer</text>
+      <text x="14" y="43" class="mono" font-size="10.8" fill="#fda4af">Unknown key or Serial +1 cut</text>
+      <text x="14" y="59" class="mono" font-size="9.8" fill="#94a3b8">EndpointHooks + ConnectionRegistry</text>
+    </g>
+
+    <!-- CENTER VERTICAL MESHGUARD LASER SHIELD PILLAR -->
+    <g transform="translate(526, 156)">
+      <rect width="108" height="282" rx="14" fill="url(#shieldGrad)" stroke="#34d399" stroke-width="2" filter="url(#glowEmerald)"/>
+      <!-- Animated Vertical Laser Scanner Bar -->
+      <rect class="guard-scanner" x="6" y="10" width="96" height="10" rx="5" fill="url(#scanLaser)"/>
+      <text x="54" y="138" text-anchor="middle" class="sans" font-size="14" font-weight="800" fill="#ffffff">MeshGuard</text>
+      <text x="54" y="156" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#6ee7b7">FAIL-CLOSED</text>
+      <text x="54" y="172" text-anchor="middle" class="mono" font-size="9" fill="#cbd5e1">INGRESS</text>
+      <text x="54" y="185" text-anchor="middle" class="mono" font-size="9" fill="#cbd5e1">&amp; EGRESS</text>
+    </g>
+
+    <!-- ANIMATED PACKETS & COLLISION EFFECTS -->
+    <!-- Allowed Emerald Packet -->
+    <g class="pkt-allow">
+      <rect x="304" y="191" width="54" height="26" rx="13" fill="#0d2e26" stroke="#34d399" stroke-width="2" filter="url(#glowEmerald)"/>
+      <text x="331" y="208" text-anchor="middle" class="mono" font-size="10" font-weight="700" fill="#6ee7b7">TCP:22</text>
+    </g>
+
+    <!-- Dropped Crimson Packet (Lane 2) -->
+    <g class="pkt-drop">
+      <rect x="304" y="285" width="54" height="26" rx="13" fill="#320f1c" stroke="#fb7185" stroke-width="2" filter="url(#glowCrimson)"/>
+      <text x="331" y="302" text-anchor="middle" class="mono" font-size="9.8" font-weight="700" fill="#fda4af">SPOOF</text>
+    </g>
+    <!-- Crimson Shockwave Burst at Shield (Lane 2) -->
+    <circle class="burst-drop" cx="526" cy="298" r="14" fill="none" stroke="#fb7185" stroke-width="2.5" filter="url(#glowCrimson)"/>
+
+    <!-- Revoked Packet (Lane 3) -->
+    <g class="pkt-revoke">
+      <rect x="304" y="379" width="54" height="26" rx="13" fill="#320f1c" stroke="#fb7185" stroke-width="2" filter="url(#glowCrimson)"/>
+      <text x="331" y="396" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#fda4af">ROGUE</text>
+    </g>
+    <!-- Crimson Shockwave Burst at Shield (Lane 3) -->
+    <circle class="burst-revoke" cx="526" cy="392" r="14" fill="none" stroke="#fb7185" stroke-width="2.5" filter="url(#glowCrimson)"/>
+
+    <!-- RIGHT OUTCOME CARDS -->
+    <!-- Outcome 1: DELIVERED -->
+    <g transform="translate(690, 170)">
+      <rect class="badge-allow-flash" width="456" height="68" rx="10" stroke-width="1.5"/>
+      <circle cx="28" cy="34" r="13" fill="rgba(52,211,153,0.22)" stroke="#34d399" stroke-width="2"/>
+      <path d="M 22 34 L 26.5 38.5 L 34.5 29.5" fill="none" stroke="#6ee7b7" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+      <text x="52" y="27" class="sans" font-size="14" font-weight="700" fill="#ecfdf5">VERIFIED &amp; DELIVERED → tun0 → sshd :22</text>
+      <text x="52" y="47" class="mono" font-size="10.6" fill="#6ee7b7">Ed25519 key owns 10.77.0.1 · Bounded Conntrack records reply flow</text>
+    </g>
+
+    <!-- Outcome 2: SILENT FAIL-CLOSED DROP -->
+    <g transform="translate(690, 264)">
+      <rect width="456" height="68" rx="10" fill="rgba(34,14,24,0.88)" stroke="rgba(251,113,133,0.48)" stroke-width="1.3"/>
+      <circle cx="28" cy="34" r="13" fill="rgba(251,113,133,0.18)" stroke="#fb7185" stroke-width="2"/>
+      <path d="M 23 29 L 33 39 M 33 29 L 23 39" stroke="#fda4af" stroke-width="2.2" stroke-linecap="round"/>
+      <text x="52" y="27" class="sans" font-size="14" font-weight="700" fill="#ffe4e6">DROPPED FAIL-CLOSED + ATOMIC COUNTER</text>
+      <text x="52" y="47" class="mono" font-size="10.6" fill="#fda4af">address_spoof · fragmented_ip · policy_denied · forbidden_flags</text>
+    </g>
+
+    <!-- Outcome 3: LIVE QUIC TEARDOWN -->
+    <g transform="translate(690, 358)">
+      <rect width="456" height="68" rx="10" fill="rgba(34,14,24,0.88)" stroke="rgba(251,113,133,0.48)" stroke-width="1.3"/>
+      <circle cx="28" cy="34" r="13" fill="rgba(251,113,133,0.18)" stroke="#fb7185" stroke-width="2"/>
+      <path d="M 23 29 L 33 39 M 33 29 L 23 39" stroke="#fda4af" stroke-width="2.2" stroke-linecap="round"/>
+      <text x="52" y="27" class="sans" font-size="14" font-weight="700" fill="#ffe4e6">CONNECTION TERMINATED IMMEDIATELY</text>
+      <text x="52" y="47" class="mono" font-size="10.2" fill="#fda4af">Unlisted: close 0x1001 · Revoked live: 0x1003 + flush Conntrack</text>
+    </g>
+
+    <!-- Bottom 5-Gate Verification Strip -->
+    <g transform="translate(34, 468)">
+      <rect class="gate-1" x="0" y="0" width="214" height="142" rx="11" stroke-width="1.3"/>
+      <text x="14" y="26" class="mono" font-size="11" font-weight="700" fill="#34d399">GATE 01</text>
+      <text x="14" y="49" class="sans" font-size="14.5" font-weight="700" fill="#ffffff">Bundle Membership</text>
+      <text x="14" y="72" class="sans" font-size="11.5" fill="#cbd5e1">Both local &amp; remote</text>
+      <text x="14" y="89" class="sans" font-size="11.5" fill="#cbd5e1">Ed25519 keys must be</text>
+      <text x="14" y="106" class="sans" font-size="11.5" fill="#cbd5e1">in the signed bundle.</text>
+      <text x="14" y="129" class="mono" font-size="9.8" fill="#6ee7b7">NotAMember → Drop</text>
+
+      <rect class="gate-2" x="229" y="0" width="214" height="142" rx="11" stroke-width="1.3"/>
+      <text x="243" y="26" class="mono" font-size="11" font-weight="700" fill="#34d399">GATE 02</text>
+      <text x="243" y="49" class="sans" font-size="14.5" font-weight="700" fill="#ffffff">D5 Flags &amp; Types</text>
+      <text x="243" y="72" class="sans" font-size="11.5" fill="#cbd5e1">Drops ENCRYPTED /</text>
+      <text x="243" y="89" class="sans" font-size="11.5" fill="#cbd5e1">COMPRESSED flags,</text>
+      <text x="243" y="106" class="sans" font-size="11.5" fill="#cbd5e1">proxies, and fwd &gt; 2.</text>
+      <text x="243" y="129" class="mono" font-size="9.8" fill="#6ee7b7">No hidden proxy escape</text>
+
+      <rect class="gate-3" x="458" y="0" width="214" height="142" rx="11" stroke-width="1.3"/>
+      <text x="472" y="26" class="mono" font-size="11" font-weight="700" fill="#34d399">GATE 03</text>
+      <text x="472" y="49" class="sans" font-size="14.5" font-weight="700" fill="#ffffff">Strict IPv4 / L4</text>
+      <text x="472" y="72" class="sans" font-size="11.5" fill="#cbd5e1">Parses TCP, UDP &amp;</text>
+      <text x="472" y="89" class="sans" font-size="11.5" fill="#cbd5e1">ICMP Echo only. Drops</text>
+      <text x="472" y="106" class="sans" font-size="11.5" fill="#cbd5e1">all IPv4 fragments.</text>
+      <text x="472" y="129" class="mono" font-size="9.8" fill="#6ee7b7">Fuzzed via cargo-fuzz</text>
+
+      <rect class="gate-4" x="687" y="0" width="214" height="142" rx="11" stroke-width="1.3"/>
+      <text x="701" y="26" class="mono" font-size="11" font-weight="700" fill="#34d399">GATE 04</text>
+      <text x="701" y="49" class="sans" font-size="14.5" font-weight="700" fill="#ffffff">Cryptokey Binding</text>
+      <text x="701" y="72" class="sans" font-size="11.5" fill="#cbd5e1">WireGuard-style D4:</text>
+      <text x="701" y="89" class="sans" font-size="11.5" fill="#cbd5e1">src &amp; dst IP pinned</text>
+      <text x="701" y="106" class="sans" font-size="11.5" fill="#cbd5e1">to proven peer key.</text>
+      <text x="701" y="129" class="mono" font-size="9.8" fill="#6ee7b7">Anti-spoofing enforced</text>
+
+      <rect class="gate-5" x="916" y="0" width="216" height="142" rx="11" stroke-width="1.3"/>
+      <text x="930" y="26" class="mono" font-size="11" font-weight="700" fill="#34d399">GATE 05</text>
+      <text x="930" y="49" class="sans" font-size="14.5" font-weight="700" fill="#ffffff">Policy + Conntrack</text>
+      <text x="930" y="72" class="sans" font-size="11.5" fill="#cbd5e1">Deny-by-default rules</text>
+      <text x="930" y="89" class="sans" font-size="11.5" fill="#cbd5e1">+ 4096-flow reply table</text>
+      <text x="930" y="106" class="sans" font-size="11.5" fill="#cbd5e1">(TCP SYN never reply).</text>
+      <text x="930" y="129" class="mono" font-size="9.8" fill="#6ee7b7">Flushed on every update</text>
+    </g>
+  </g>
+
+
+  <!-- ========================================================================= -->
+  <!-- ACT 4 (21s – 28s): BENEFITS, PROS & HONEST TRADE-OFFS / CONS              -->
+  <!-- ========================================================================= -->
+  <g class="act-4">
+    <!-- Act Header -->
+    <rect x="34" y="102" width="94" height="24" rx="6" fill="rgba(167,139,250,0.18)" stroke="rgba(167,139,250,0.5)" stroke-width="1"/>
+    <text x="81" y="118" text-anchor="middle" class="mono" font-size="11" font-weight="700" fill="#c4b5fd">ACT 04 / 04</text>
+    <text x="142" y="119" class="sans" font-size="19" font-weight="700" fill="#f8fafc">Benefits, Technical Pros &amp; Honest Trade-Offs</text>
+    <text x="1166" y="118" text-anchor="end" class="mono" font-size="11" fill="#94a3b8">Verified against SECURITY.md &amp; source implementation</text>
+
+    <!-- COLUMN 1: CORE BENEFITS (CYAN) -->
+    <g transform="translate(34, 142)">
+      <rect class="card-breath-cyan" width="352" height="398" rx="13" fill="url(#cardDark)" stroke="#22e5ff" stroke-width="1.4"/>
+      <rect x="0" y="0" width="352" height="44" rx="13" fill="rgba(34,229,255,0.10)"/>
+      <text x="18" y="28" class="mono" font-size="12.5" font-weight="700" fill="#22e5ff" letter-spacing="0.8">◆  CORE BENEFITS</text>
+
+      <text x="18" y="72" class="sans" font-size="14" font-weight="700" fill="#ffffff">True Network Sovereignty</text>
+      <text x="18" y="90" class="sans" font-size="12" fill="#cbd5e1">No SaaS coordination server, no vendor login,</text>
+      <text x="18" y="106" class="sans" font-size="12" fill="#cbd5e1">no external control plane that can lock you out.</text>
+
+      <line x1="18" y1="122" x2="334" y2="122" stroke="rgba(148,163,184,0.14)"/>
+
+      <text x="18" y="146" class="sans" font-size="14" font-weight="700" fill="#ffffff">Zero Third-Party Metadata Leaks</text>
+      <text x="18" y="164" class="sans" font-size="12" fill="#cbd5e1">iroh presets::Minimal completely disables n0</text>
+      <text x="18" y="180" class="sans" font-size="12" fill="#cbd5e1">public relays and public DNS/pkarr discovery.</text>
+
+      <line x1="18" y1="196" x2="334" y2="196" stroke="rgba(148,163,184,0.14)"/>
+
+      <text x="18" y="220" class="sans" font-size="14" font-weight="700" fill="#ffffff">Compact, Auditable Rust Surface</text>
+      <text x="18" y="238" class="sans" font-size="12" fill="#cbd5e1">Self-contained easytier-iroh crate with minimal</text>
+      <text x="18" y="254" class="sans" font-size="12" fill="#cbd5e1">upstream seam + 5 cargo-fuzz parser targets.</text>
+
+      <line x1="18" y1="270" x2="334" y2="270" stroke="rgba(148,163,184,0.14)"/>
+
+      <text x="18" y="294" class="sans" font-size="14" font-weight="700" fill="#ffffff">Seamless Daily Operations</text>
+      <text x="18" y="312" class="sans" font-size="12" fill="#cbd5e1">macOS LaunchDaemon, Linux systemd, log</text>
+      <text x="18" y="328" class="sans" font-size="12" fill="#cbd5e1">rotation &amp; non-root meshctl status Unix IPC.</text>
+
+      <rect x="16" y="348" width="320" height="34" rx="8" fill="rgba(34,229,255,0.10)" stroke="rgba(34,229,255,0.32)"/>
+      <text x="176" y="369" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#67e8f9">Centrally authorized · Operationally P2P</text>
+    </g>
+
+    <!-- COLUMN 2: TECHNICAL PROS (EMERALD) -->
+    <g transform="translate(402, 142)">
+      <rect class="card-breath-em" width="388" height="398" rx="13" fill="url(#cardEmerald)" stroke="#34d399" stroke-width="1.4"/>
+      <rect x="0" y="0" width="388" height="44" rx="13" fill="rgba(52,211,153,0.12)"/>
+      <text x="18" y="28" class="mono" font-size="12.5" font-weight="700" fill="#34d399" letter-spacing="0.8">✓  KEY PROS</text>
+
+      <text x="18" y="70" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">✓ Offline Ed25519 Trust + Anti-Rollback</text>
+      <text x="32" y="87" class="sans" font-size="11.6" fill="#cbd5e1">Monotonic .serial prevents replaying old bundles.</text>
+
+      <text x="18" y="116" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">✓ Fail-Closed MeshGuard &amp; Cryptokey Routing</text>
+      <text x="32" y="133" class="sans" font-size="11.6" fill="#cbd5e1">Blocks IP spoofing, fragments &amp; unapproved ports.</text>
+
+      <text x="18" y="162" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">✓ Direct NAT Hole Punch + Private Relay v3</text>
+      <text x="32" y="179" class="sans" font-size="11.6" fill="#cbd5e1">Works across CGNAT/symmetric NAT; relay sees ciphertext.</text>
+
+      <text x="18" y="208" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">✓ One-Time QR Invite Onboarding</text>
+      <text x="32" y="225" class="sans" font-size="11.6" fill="#cbd5e1">No manual pubkey copying; 128-bit token + 10m TTL.</text>
+
+      <text x="18" y="254" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">✓ Clean Tailscale Coexistence &amp; .mesh DNS</text>
+      <text x="32" y="271" class="sans" font-size="11.6" fill="#cbd5e1">Excludes 100.64/10; loopback DNS on 127.0.0.1:10053.</text>
+
+      <text x="18" y="300" class="sans" font-size="13" font-weight="700" fill="#6ee7b7">✓ Zero-NAT Subnet Routers &amp; Exit Nodes</text>
+      <text x="32" y="317" class="sans" font-size="11.6" fill="#cbd5e1">Signed grants + smoltcp userspace proxy (no pf/iptables).</text>
+
+      <rect x="16" y="348" width="356" height="34" rx="8" fill="rgba(52,211,153,0.12)" stroke="rgba(52,211,153,0.36)"/>
+      <text x="194" y="369" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#6ee7b7">2089 upstream tests + 64 irohnet tests passing</text>
+    </g>
+
+    <!-- COLUMN 3: HONEST CONS & LIMITS (AMBER) -->
+    <g transform="translate(806, 142)">
+      <rect class="card-breath-am" width="360" height="398" rx="13" fill="url(#cardGold)" stroke="#f5a642" stroke-width="1.4"/>
+      <rect x="0" y="0" width="360" height="44" rx="13" fill="rgba(245,166,66,0.12)"/>
+      <text x="18" y="28" class="mono" font-size="12.5" font-weight="700" fill="#fbbf24" letter-spacing="0.8">▲  HONEST CONS &amp; LIMITS</text>
+
+      <text x="18" y="70" class="sans" font-size="13" font-weight="700" fill="#fde68a">▲ IPv4 Overlay Data Plane Only</text>
+      <text x="32" y="87" class="sans" font-size="11.6" fill="#cbd5e1">IPv6 overlay packets dropped (IPv6 underlay OK).</text>
+
+      <text x="18" y="116" class="sans" font-size="13" font-weight="700" fill="#fde68a">▲ macOS &amp; Linux Only Today</text>
+      <text x="32" y="133" class="sans" font-size="11.6" fill="#cbd5e1">No Windows, iOS, or Android daemon built yet.</text>
+
+      <text x="18" y="162" class="sans" font-size="13" font-weight="700" fill="#fde68a">▲ Self-Hosted VPS Needed for Hard NAT</text>
+      <text x="32" y="179" class="sans" font-size="11.6" fill="#cbd5e1">Symmetric NAT needs your own small relay VPS.</text>
+
+      <text x="18" y="208" class="sans" font-size="13" font-weight="700" fill="#fde68a">▲ Local-On-Arrival Revocation</text>
+      <text x="32" y="225" class="sans" font-size="11.6" fill="#cbd5e1">Offline peers apply revocations upon gossip sync.</text>
+
+      <text x="18" y="254" class="sans" font-size="13" font-weight="700" fill="#fde68a">▲ Restart for Local IP / Route Edits</text>
+      <text x="32" y="271" class="sans" font-size="11.6" fill="#cbd5e1">Policy &amp; DNS hot-swap; TUN/OS routes may restart.</text>
+
+      <text x="18" y="300" class="sans" font-size="13" font-weight="700" fill="#fde68a">▲ Classical X25519 KEX by Default</text>
+      <text x="32" y="317" class="sans" font-size="11.6" fill="#cbd5e1">Post-quantum aws-lc-rs KEX is planned / opt-in.</text>
+
+      <rect x="16" y="348" width="328" height="34" rx="8" fill="rgba(245,166,66,0.12)" stroke="rgba(245,166,66,0.36)"/>
+      <text x="180" y="369" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#fcd34d">Built for private sovereignty — not anonymity</text>
+    </g>
+
+    <!-- Bottom Build / Repo Strip -->
+    <g transform="translate(34, 554)">
+      <rect width="1132" height="56" rx="11" fill="rgba(11,17,31,0.94)" stroke="rgba(148,163,184,0.24)" stroke-width="1.2"/>
+      <text x="20" y="33" class="mono" font-size="12.5" font-weight="700" fill="#22e5ff">github.com/FellowTraveler/irohnet</text>
+      <text x="330" y="33" class="mono" font-size="11.5" fill="#94a3b8">|</text>
+      <text x="352" y="33" class="mono" font-size="12" fill="#e2e8f0">$ cargo build --release -p easytier-iroh --bin irohnet</text>
+      <rect x="944" y="14" width="170" height="28" rx="7" fill="rgba(245,166,66,0.15)" stroke="rgba(245,166,66,0.45)"/>
+      <text x="1029" y="32" text-anchor="middle" class="mono" font-size="10.8" font-weight="700" fill="#fde68a">YOUR KEYS · YOUR RULES</text>
+    </g>
+  </g>
+
+
+  <!-- ===== PERSISTENT FOOTER ===== -->
+  <line x1="34" y1="628" x2="1166" y2="628" stroke="rgba(148,163,184,0.16)" stroke-width="1"/>
+  <text x="34" y="650" class="mono" font-size="10.8" fill="#94a3b8">28s 4-Act Looping Architecture Explainer · 100% Pure SVG (CSS + SMIL, Zero JS — GitHub README Native)</text>
+  <text x="1166" y="650" text-anchor="end" class="mono" font-size="10.8" fill="#64748b">RUST 1.95 · IROH 1.6.0 × EASYTIER 2.7.1 · MTU 1280</text>
+</svg>

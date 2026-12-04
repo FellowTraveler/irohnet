@@ -1,6 +1,6 @@
 # irohnet
 
-![IrohNet — Your network. Your keys. Your rules. 基于 iroh QUIC 的私有 Mesh VPN。](docs/images/irohnet-banner.png)
+![irohnet — Your network. Your keys. Your rules. 基于 iroh QUIC 与 EasyTier 的私有零信任 Mesh VPN。](docs/images/irohnet-banner.jpg)
 
 [English](README.md) | [简体中文](README_CN.md)
 
@@ -16,7 +16,13 @@
 
 ## 架构概览
 
-![签名 Bundle 模式下的 IrohNet 拓扑架构：离线管理员签名、端到端加密节点直连、可选自建中继、签名授权的子网与出口路由以及每节点 MeshGuard 守卫。](docs/images/irohnet-topology.png)
+![irohnet 网络拓扑与零信任架构：离线 Ed25519 控制面、一次性二维码入网、P2P Bundle 同步、加密 QUIC 底层传输、签名授权子网与出口路由以及 Fail-Closed MeshGuard。](docs/images/irohnet-architecture.jpg)
+
+### 交互式动画图解指南
+
+![irohnet 14 章节动画指南 18 秒预览](docs/animation/irohnet-readme-preview.gif)
+
+[14 章节交互式离线播放器（下载后用浏览器打开）](docs/animation/irohnet-walkthrough.html) · [14 章节动画 SVG](docs/animation/irohnet-explainer.svg) · [四幕总览动画 SVG](docs/images/irohnet-overview.svg) · [章节缩略图总览](docs/animation/irohnet-chapter-contact-sheet.png) · [文字脚本](docs/animation/CHAPTERS.md) · [快速参考](docs/animation/SETUP-REFERENCE.md)
 
 ### 公钥与虚拟 IP 如何协同工作
 

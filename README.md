@@ -1,6 +1,6 @@
 # irohnet
 
-![IrohNet — Your network. Your keys. Your rules. Private mesh VPN over iroh QUIC.](docs/images/irohnet-banner.png)
+![irohnet — Your network. Your keys. Your rules. Private zero-trust mesh VPN over iroh QUIC & EasyTier.](docs/images/irohnet-banner.jpg)
 
 [English](README.md) | [简体中文](README_CN.md)
 
@@ -33,7 +33,13 @@ routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
 
 ## Architecture
 
-![Signed-bundle IrohNet topology: offline admin signing, encrypted peer connections, optional self-hosted relay, authorized subnet and exit routing, and MeshGuard at each endpoint.](docs/images/irohnet-topology.png)
+![irohnet Network Topology & Zero-Trust Architecture: offline Ed25519 control plane, one-time QR enrollment, peer-to-peer bundle gossip, encrypted QUIC underlay, authorized subnet/exit routing, and fail-closed MeshGuard.](docs/images/irohnet-architecture.jpg)
+
+### Interactive Animated Field Guide
+
+![18-second animated preview of the 14-chapter irohnet field guide](docs/animation/irohnet-readme-preview.gif)
+
+[Interactive 14-chapter walkthrough (download & open in browser)](docs/animation/irohnet-walkthrough.html) · [14-chapter animated SVG](docs/animation/irohnet-explainer.svg) · [4-act overview SVG](docs/images/irohnet-overview.svg) · [Chapter contact sheet](docs/animation/irohnet-chapter-contact-sheet.png) · [Transcript](docs/animation/CHAPTERS.md) · [Quick-start reference](docs/animation/SETUP-REFERENCE.md)
 
 ### How Public Keys and Virtual IPs Work Together
 

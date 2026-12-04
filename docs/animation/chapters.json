@@ -1,0 +1,114 @@
+[
+  {
+    "num": "01",
+    "title": "The private mesh",
+    "headline": "Your network. Your keys. Your rules.",
+    "duration": 9,
+    "start": 0,
+    "narration": "A private, administrator-governed IPv4 mesh VPN for macOS and Linux. EasyTier provides virtual interfaces and routing; iroh provides endpoint-key-addressed QUIC transport. The signed bundle is the authority, not a relay or a central server."
+  },
+  {
+    "num": "02",
+    "title": "Architecture",
+    "headline": "Three planes. One trust boundary at every peer.",
+    "duration": 13,
+    "start": 9,
+    "narration": "The offline administrator signs a policy bundle. Every enrolled device verifies it using a pinned public key. Direct QUIC connections carry encrypted data; a self-hosted relay provides rendezvous and fallback. No default public discovery or public relays are enabled."
+  },
+  {
+    "num": "03",
+    "title": "Build & initialize",
+    "headline": "Start with two independent device identities.",
+    "duration": 15,
+    "start": 22,
+    "narration": "Install Rust 1.95, clone and build the repository. Run the admin key generator on a trusted admin machine, and initialize a persistent key on every device. Copy only the public endpoint IDs to the admin. Never distribute admin.key or the device secret keys."
+  },
+  {
+    "num": "04",
+    "title": "Authorize & sign",
+    "headline": "The signed bundle is your network constitution.",
+    "duration": 20,
+    "start": 37,
+    "narration": "Author bundle.toml with membership, unique virtual IPv4 addresses, names, relay URLs and explicit policy. Sign it with the admin key and verify with the pinned admin public key. The monotonic serial is persisted to prevent rollback. Copy the signed bundle and admin public key to both enrolled devices."
+  },
+  {
+    "num": "05",
+    "title": "Configure & start",
+    "headline": "Install the bundle on each macOS or Linux node.",
+    "duration": 19,
+    "start": 57,
+    "narration": "Put device.key, bundle.signed and node.toml in /etc/irohnet. Set admin_pubkey and bundle_path, then start the daemon with root privileges for TUN/utun. The optional loopback DNS responder uses signed .mesh records; configure the OS resolver separately. For persistent operation use the launchd or systemd packaging."
+  },
+  {
+    "num": "06",
+    "title": "Enroll new peers",
+    "headline": "One-time invitation. Explicit admin approval.",
+    "duration": 15,
+    "start": 76,
+    "narration": "Once bootstrapped, the admin runs irohnet invite with the admin key, bundle TOML and a device name. The joining device runs the generated sudo irohnet join command and proves its endpoint-key ownership in an ephemeral QUIC session. The admin approves and signs a bumped serial. The joiner verifies the bundle; seed the updated bundle to an existing online peer using --push-bundle or an atomic copy. The token defaults to ten minutes. The admin signing key never leaves the admin machine. A strictly allowlisted relay may not accept the fresh ephemeral inviter ID or the not-yet-enrolled joining ID. Arrange a reachable direct/LAN enrollment path or appropriately authorized enrollment relay access; remote enrollment is not guaranteed merely by creating an invite."
+  },
+  {
+    "num": "07",
+    "title": "Open an SSH session",
+    "headline": "A name becomes a virtual IP, then a proven key.",
+    "duration": 15,
+    "start": 91,
+    "narration": "With mesh DNS and OS split-DNS configured, ssh server.mesh resolves locally to 10.77.0.2. The OS sends an IPv4 packet into TUN/utun. EasyTier selects the peer tunnel; MeshGuard checks source/destination binding and policy before iroh sends encrypted QUIC. The receiver verifies the proven remote key and checks policy again before EasyTier delivers the packet to SSH. The DNS query itself is local, not forwarded over the mesh."
+  },
+  {
+    "num": "08",
+    "title": "Direct vs. relay",
+    "headline": "One encrypted session. Two possible underlay paths.",
+    "duration": 15,
+    "start": 106,
+    "narration": "iroh prefers direct UDP after NAT traversal. If a direct path is unavailable, a configured private relay can forward encrypted QUIC packets without decrypting them. The relay is not the trust authority. Without a relay, peers need usable direct reachability/address hints. The minimal endpoint preset disables n0 DNS/pkarr discovery and default relays. MeshPathSelector rejects underlay paths through the virtual subnet and configured exclusions."
+  },
+  {
+    "num": "09",
+    "title": "Run your private relay",
+    "headline": "Rendezvous and fallback without public relay dependency.",
+    "duration": 15,
+    "start": 121,
+    "narration": "For a private relay, install iroh-relay v1.6.0 on a public VPS. Configure TLS, min_protocol_version=iroh-relay-v3, endpoint allowlist and rate limits. Add its HTTPS URL to the signed bundle; configure require_relay_v3 on each node. Update the relay allowlist when membership changes. Relay setup and direct connectivity are deployment-dependent."
+  },
+  {
+    "num": "10",
+    "title": "MeshGuard",
+    "headline": "Allowed traffic passes. Everything else is denied.",
+    "duration": 14,
+    "start": 136,
+    "narration": "MeshGuard applies both inbound and outbound checks. It binds the virtual address to the proven Ed25519 key, validates packet types and IPv4/L4 structure, rejects fragments, and applies explicit TCP/UDP/ICMP rules. Bounded connection tracking allows replies for permitted flows without opening the reverse direction. The example allows SSH on TCP/22 but blocks an ungranted port and spoofed source addresses."
+  },
+  {
+    "num": "11",
+    "title": "Change policy & revoke",
+    "headline": "One new signature propagates through reachable peers.",
+    "duration": 14,
+    "start": 150,
+    "narration": "Increment the serial, sign the changed bundle, and seed it to one online node. Peer gossip over irohnet/bundle/1 propagates the new signed policy. Each receiving node verifies the signature and persisted serial, updates allowlist/policy/DNS, flushes conntrack and closes revoked connections. Disconnected peers update only after they receive the bundle; some address/route changes may need restart."
+  },
+  {
+    "num": "12",
+    "title": "Subnet & exit routes",
+    "headline": "Extend the mesh only with explicit grants.",
+    "duration": 14,
+    "start": 164,
+    "narration": "A signed gateway may advertise a LAN subnet or be an exit node. A policy rule must separately grant access to the destination CIDR or exit. Clients accept subnet routes by default, can opt out, and explicitly opt in to an exit node with use_exit_node. EasyTier uses smoltcp userspace proxying. Traffic outside the gateway is no longer protected by the mesh tunnel itself."
+  },
+  {
+    "num": "13",
+    "title": "Benefits & trade-offs",
+    "headline": "Control comes with responsibility.",
+    "duration": 18,
+    "start": 178,
+    "narration": "Benefits: self-controlled trust, direct connectivity, private relay, stable names and IPs, explicit per-service policy, no always-online controller, coexistence with Tailscale through scoped DNS and path exclusions. Trade-offs: manage the admin key, signed bundles and relay availability; IPv4-only overlay; no default public discovery; revocations depend on propagation; static mode lacks the signed-bundle guard; this is not an anonymity service or a security audit. Default key exchange is classical, not post-quantum."
+  },
+  {
+    "num": "14",
+    "title": "Verify & operate",
+    "headline": "Your mesh is ready when the checks pass.",
+    "duration": 12,
+    "start": 196,
+    "narration": "Check meshctl status or irohnet status, confirm signed-bundle mode and serial, test .mesh resolution, ping if ICMP is allowed, SSH on the authorized port, and inspect direct/relayed path and guard counters. Keep the admin key off normal nodes, maintain relay and bundle configuration, and review the security and operations guides. The repo documents testing, but this explainer does not independently execute the VPN."
+  }
+]
