@@ -67,3 +67,6 @@ SCRATCH.md
 
 # Local reference checkouts of upstream projects (recon only)
 /ref/
+
+# Private planning notes (separate private repo: irohnet-notes)
+/notes/
