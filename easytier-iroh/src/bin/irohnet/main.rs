@@ -1,0 +1,281 @@
+//! `irohnet` daemon, key inspection, and signed-bundle CLI.
+
+mod bundle_cli;
+
+use std::{path::PathBuf, sync::Arc};
+
+use anyhow::{Context as _, bail};
+use clap::{Parser, Subcommand};
+use easytier::instance::factory::NativeInstanceFactory;
+use easytier_core::{instance::manager::InstanceFactory as _, process_runtime::CoreProcessRuntime};
+use easytier_iroh::{
+    build_external_transport, build_guarded_external_transport,
+    bundle::BundleStore,
+    bundle_sync::BundleRuntime,
+    config::NodeConfig,
+    endpoint::IrohEndpoint,
+    endpoint_url,
+    guard::MeshGuard,
+    key_store::{init_key, load_or_create_and_lock, read_endpoint_id},
+    policy::CompiledPolicy,
+    registry::ConnectionRegistry,
+};
+use tokio_util::sync::CancellationToken;
+use tracing_subscriber::EnvFilter;
+
+use crate::bundle_cli::{BundleCommand, run_bundle_command};
+
+#[derive(Parser, Debug)]
+#[command(name = "irohnet", about = "Private mesh VPN over iroh (EasyTier fork)")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Generate a persistent 0600 device key (idempotent if already present)
+    /// and print its iroh endpoint ID.
+    Init {
+        #[arg(long, conflicts_with = "key")]
+        config: Option<PathBuf>,
+        #[arg(long, conflicts_with = "config")]
+        key: Option<PathBuf>,
+    },
+    /// Print this device's iroh endpoint ID and config/bundle summary without
+    /// binding an endpoint.
+    Info {
+        #[arg(long, conflicts_with = "key")]
+        config: Option<PathBuf>,
+        #[arg(long, conflicts_with = "config")]
+        key: Option<PathBuf>,
+    },
+    /// Start the irohnet node daemon.
+    Up {
+        #[arg(long, short = 'c')]
+        config: PathBuf,
+    },
+    /// Offline admin keygen, signing, verification, and inspection for signed bundles.
+    Bundle {
+        #[command(subcommand)]
+        action: BundleCommand,
+    },
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn main() -> anyhow::Result<()> {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,easytier_iroh=info"));
+    tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    let cli = Cli::parse();
+    match cli.command {
+        Command::Init { config, key } => cmd_init(config, key),
+        Command::Info { config, key } => cmd_info(config, key),
+        Command::Up { config } => cmd_up(config).await,
+        Command::Bundle { action } => run_bundle_command(action),
+    }
+}
+
+fn cmd_init(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()> {
+    let key_path = resolve_key_path(config.as_deref(), key)?;
+    let id = init_key(&key_path)?;
+    println!("endpoint_id: {id}");
+    println!("listen_url:  {}", endpoint_url(id));
+    println!("key_path:    {}", key_path.display());
+    Ok(())
+}
+
+fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()> {
+    if let Some(cfg_path) = config {
+        let cfg = NodeConfig::from_file(&cfg_path)?;
+        let id = read_endpoint_id(&cfg.key_path)?;
+        println!("endpoint_id:  {id}");
+        println!("listen_url:   {}", endpoint_url(id));
+        println!("key_path:     {}", cfg.key_path.display());
+        println!("mtu:          {}", cfg.mtu);
+        println!("relay_only:   {}", cfg.relay_only);
+        println!("relay_v3:     {}", cfg.require_relay_v3);
+
+        if cfg.is_bundle_mode() {
+            let store = BundleStore::load(
+                cfg.admin_pubkey.expect("bundle mode"),
+                cfg.bundle_path.clone().expect("bundle mode"),
+                cfg.serial_state_path.clone(),
+            )?;
+            let bundle = store.current();
+            let resolved = cfg.resolve_with_bundle(id, &bundle)?;
+            println!("mode:         signed-bundle (serial {})", bundle.serial());
+            println!("hostname:     {}", resolved.hostname);
+            println!("virtual_ipv4: {}", resolved.virtual_ipv4);
+            print_relays(&resolved.relay_urls);
+            println!("peers:        {}", resolved.peers.len());
+            println!("policy_rules: {}", bundle.payload().policy.rules.len());
+        } else {
+            println!("mode:         static (no signed bundle/guard)");
+            println!("hostname:     {}", cfg.hostname);
+            println!(
+                "virtual_ipv4: {}",
+                cfg.virtual_ipv4.expect("validated static config")
+            );
+            print_relays(&cfg.relay_urls);
+            println!("peers:        {}", cfg.peers.len());
+        }
+        return Ok(());
+    }
+
+    let key_path = resolve_key_path(None, key)?;
+    let id = read_endpoint_id(&key_path)?;
+    println!("endpoint_id: {id}");
+    println!("listen_url:  {}", endpoint_url(id));
+    Ok(())
+}
+
+fn print_relays(relays: &[iroh::RelayUrl]) {
+    if relays.is_empty() {
+        println!("relays:       disabled");
+    } else {
+        let list: Vec<String> = relays.iter().map(ToString::to_string).collect();
+        println!("relays:       {}", list.join(", "));
+    }
+}
+
+async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
+    let node_cfg = NodeConfig::from_file(&config_path)?;
+    let device_key = load_or_create_and_lock(&node_cfg.key_path)?;
+    let local_id = device_key.endpoint_id();
+
+    let (iroh, et_config, transport, has_relays, bg_cancel) = if node_cfg.is_bundle_mode() {
+        let store = Arc::new(BundleStore::load(
+            node_cfg.admin_pubkey.expect("bundle mode"),
+            node_cfg.bundle_path.clone().expect("bundle mode"),
+            node_cfg.serial_state_path.clone(),
+        )?);
+        let initial_bundle = store.current();
+        let resolved = node_cfg.resolve_with_bundle(local_id, &initial_bundle)?;
+        let compiled = Arc::new(CompiledPolicy::compile(initial_bundle.payload())?);
+        let guard = Arc::new(MeshGuard::new(local_id, compiled));
+        let registry = Arc::new(ConnectionRegistry::new());
+
+        tracing::info!(
+            hostname = %resolved.hostname,
+            endpoint_id = %local_id,
+            virtual_ipv4 = %resolved.virtual_ipv4,
+            mtu = node_cfg.mtu,
+            bundle_serial = initial_bundle.serial(),
+            relays = resolved.relay_urls.len(),
+            peers = resolved.peers.len(),
+            policy_rules = initial_bundle.payload().policy.rules.len(),
+            "starting irohnet (signed-bundle + mesh guard)"
+        );
+
+        let ep_cfg = node_cfg.to_bundle_endpoint_config(device_key.secret_key().clone(), &resolved);
+        let has_relays = !resolved.relay_urls.is_empty();
+        let iroh = IrohEndpoint::bind(ep_cfg)
+            .await
+            .context("failed to start iroh endpoint")?;
+        let runtime = BundleRuntime::new(local_id, iroh.clone(), store, guard, registry);
+        let cancel = CancellationToken::new();
+        runtime.spawn_background_tasks(cancel.clone());
+        let transport = build_guarded_external_transport(&iroh, runtime.clone());
+        let et_config = node_cfg.to_bundle_easytier_config(local_id, &resolved);
+        (
+            iroh,
+            et_config,
+            transport,
+            has_relays,
+            Some((cancel, runtime)),
+        )
+    } else {
+        let virtual_ipv4 = node_cfg.virtual_ipv4.expect("validated static config");
+        tracing::info!(
+            hostname = %node_cfg.hostname,
+            endpoint_id = %local_id,
+            virtual_ipv4 = %virtual_ipv4,
+            mtu = node_cfg.mtu,
+            relays = node_cfg.relay_urls.len(),
+            peers = node_cfg.peers.len(),
+            "starting irohnet (static config; no signed bundle/guard)"
+        );
+        let has_relays = !node_cfg.relay_urls.is_empty();
+        let iroh = IrohEndpoint::bind(node_cfg.to_endpoint_config(device_key.secret_key().clone()))
+            .await
+            .context("failed to start iroh endpoint")?;
+        let transport = build_external_transport(&iroh);
+        let et_config = node_cfg.to_easytier_config(local_id);
+        (iroh, et_config, transport, has_relays, None)
+    };
+
+    if has_relays {
+        tracing::info!("waiting for iroh relay connection...");
+        match tokio::time::timeout(std::time::Duration::from_secs(10), iroh.endpoint().online())
+            .await
+        {
+            Ok(()) => tracing::info!("iroh endpoint online"),
+            Err(_) => {
+                tracing::warn!("timed out waiting for initial relay connection; continuing");
+            }
+        }
+    }
+
+    let instance = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(transport)
+        .create(et_config, ())
+        .context("failed to create EasyTier instance")?;
+
+    instance
+        .start()
+        .await
+        .context("failed to start EasyTier instance")?;
+
+    if let Some((_, ref runtime)) = bg_cancel {
+        runtime.spawn_gossip_to_peers();
+    }
+
+    tracing::info!(
+        listen = %endpoint_url(local_id),
+        "irohnet running; press Ctrl-C to stop"
+    );
+
+    wait_for_shutdown_signal().await?;
+    tracing::info!("shutdown signal received, stopping irohnet...");
+
+    if let Some((cancel, _)) = bg_cancel {
+        cancel.cancel();
+    }
+    instance.stop().await;
+    iroh.close().await;
+    drop(device_key);
+    Ok(())
+}
+
+fn resolve_key_path(
+    config_path: Option<&std::path::Path>,
+    key_path: Option<PathBuf>,
+) -> anyhow::Result<PathBuf> {
+    if let Some(path) = key_path {
+        return Ok(path);
+    }
+    if let Some(cfg_path) = config_path {
+        return Ok(NodeConfig::from_file(cfg_path)?.key_path);
+    }
+    bail!("either --config <node.toml> or --key <key-file> must be specified")
+}
+
+async fn wait_for_shutdown_signal() -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => res?,
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}

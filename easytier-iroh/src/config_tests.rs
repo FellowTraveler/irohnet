@@ -1,0 +1,200 @@
+use super::*;
+use crate::bundle::{BUNDLE_FORMAT_VERSION, BundleDevice, BundlePayload, PolicySpec};
+
+#[test]
+fn parses_node_toml_and_generates_locked_down_easytier_config() {
+    let local_id = SecretKey::generate().public();
+    let peer_id = SecretKey::generate().public();
+    let toml_str = format!(
+        r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/irohnet-test/device.key"
+relay_urls = ["https://relay.example.invalid"]
+exclude_cidrs = ["100.64.0.0/10"]
+
+[[peers]]
+name = "self-entry"
+endpoint_id = "{local_id}"
+
+[[peers]]
+name = "laptop"
+endpoint_id = "{peer_id}"
+direct_addrs = ["127.0.0.1:41641"]
+
+[[peers]]
+name = "laptop-dup"
+endpoint_id = "{peer_id}"
+"#
+    );
+
+    let node = NodeConfig::from_toml_str(&toml_str).unwrap();
+    assert!(!node.is_bundle_mode());
+    assert_eq!(node.mtu, DEFAULT_MESH_MTU);
+    assert_eq!(node.network_name, DEFAULT_NETWORK_NAME);
+    assert_eq!(node.relay_urls.len(), 1);
+    let ep_cfg = node.to_endpoint_config(SecretKey::generate());
+    assert_eq!(
+        ep_cfg.excluded_ipv4_cidrs,
+        vec![
+            "10.77.0.0/16".parse::<Ipv4Cidr>().unwrap(),
+            "100.64.0.0/10".parse::<Ipv4Cidr>().unwrap(),
+        ]
+    );
+
+    let et = node.to_easytier_config(local_id);
+    assert_eq!(et.get_listeners(), Some(vec![endpoint_url(local_id)]));
+    assert_eq!(
+        et.get_peers(),
+        vec![PeerConfig {
+            uri: endpoint_url(peer_id),
+            peer_public_key: None,
+        }]
+    );
+    assert_eq!(et.get_ipv4(), Some("10.77.0.1/16".parse().unwrap()));
+    assert!(!et.get_dhcp());
+    assert_eq!(et.get_stun_servers(), Some(Vec::new()));
+    assert_eq!(et.get_stun_servers_v6(), Some(Vec::new()));
+    assert_eq!(et.get_tcp_stun_servers(), Some(Vec::new()));
+
+    let flags = et.get_flags();
+    assert_eq!(flags.mtu, 1280);
+    assert!(!flags.enable_encryption);
+    assert_eq!(flags.data_compress_algo, CompressionAlgoPb::None as i32);
+    assert!(!flags.enable_ipv6);
+    assert!(flags.disable_p2p);
+    assert!(flags.disable_udp_hole_punching);
+    assert!(flags.disable_tcp_hole_punching);
+    assert!(flags.disable_upnp);
+    assert!(flags.p2p_only);
+    assert!(flags.disable_relay_data);
+    assert!(!flags.enable_kcp_proxy);
+    assert!(flags.disable_kcp_input);
+    assert!(!flags.enable_quic_proxy);
+    assert!(flags.disable_quic_input);
+}
+
+#[test]
+fn rejects_invalid_mtu_and_empty_hostname() {
+    let bad_mtu = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+mtu = 5000
+"#;
+    assert!(NodeConfig::from_toml_str(bad_mtu).is_err());
+
+    let empty_host = r#"
+hostname = "   "
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+"#;
+    assert!(NodeConfig::from_toml_str(empty_host).is_err());
+}
+
+#[test]
+fn validates_relay_only_and_require_relay_v3_options() {
+    let no_relays = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+relay_only = true
+"#;
+    assert!(NodeConfig::from_toml_str(no_relays).is_err());
+
+    let with_bind = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+relay_only = true
+bind_addr = "0.0.0.0:41641"
+relay_urls = ["https://relay.example.invalid"]
+"#;
+    assert!(NodeConfig::from_toml_str(with_bind).is_err());
+
+    let v3_no_relays = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+require_relay_v3 = true
+"#;
+    assert!(NodeConfig::from_toml_str(v3_no_relays).is_err());
+
+    let ok = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+relay_only = true
+require_relay_v3 = true
+relay_urls = ["https://relay.example.invalid"]
+"#;
+    let cfg = NodeConfig::from_toml_str(ok).unwrap();
+    let ep_cfg = cfg.to_endpoint_config(SecretKey::generate());
+    assert!(ep_cfg.disable_ip_transports);
+    assert!(ep_cfg.require_relay_v3);
+}
+
+#[test]
+fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
+    let admin = SecretKey::generate();
+    let local_key = SecretKey::generate();
+    let peer_key = SecretKey::generate();
+    let unlisted_key = SecretKey::generate();
+
+    // Half-configured bundle mode must be rejected.
+    let half = format!(
+        "key_path = \"/tmp/device.key\"\nadmin_pubkey = \"{}\"\n",
+        admin.public()
+    );
+    assert!(NodeConfig::from_toml_str(&half).is_err());
+
+    let raw = format!(
+        "key_path = \"/tmp/device.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/bundle.signed\"\n",
+        admin.public()
+    );
+    let cfg = NodeConfig::from_toml_str(&raw).unwrap();
+    assert!(cfg.is_bundle_mode());
+
+    let payload = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 3,
+        network_name: "private-mesh".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: vec!["https://relay.example.invalid/".parse().unwrap()],
+        devices: vec![
+            BundleDevice {
+                name: "arm".to_owned(),
+                endpoint_id: local_key.public(),
+                ipv4: "10.77.0.1".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+            },
+            BundleDevice {
+                name: "intel".to_owned(),
+                endpoint_id: peer_key.public(),
+                ipv4: "10.77.0.2".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+            },
+        ],
+        policy: PolicySpec::default(),
+    };
+    let signed = SignedBundle::sign(&payload, &admin).unwrap();
+
+    let resolved = cfg
+        .resolve_with_bundle(local_key.public(), &signed)
+        .unwrap();
+    assert_eq!(resolved.hostname, "arm");
+    assert_eq!(resolved.virtual_ipv4, "10.77.0.1/16".parse().unwrap());
+    assert_eq!(resolved.peers.len(), 1);
+
+    let ep_cfg = cfg.to_bundle_endpoint_config(local_key.clone(), &resolved);
+    assert_eq!(ep_cfg.extra_alpns, vec![BUNDLE_ALPN.to_vec()]);
+
+    // Unlisted local device must be refused.
+    let err = cfg
+        .resolve_with_bundle(unlisted_key.public(), &signed)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not enrolled"), "{err}");
+}
