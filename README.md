@@ -1,5 +1,7 @@
 # irohnet
 
+[English](README.md) | [简体中文](README_CN.md)
+
 A private, deny-by-default mesh VPN for macOS and Linux built by pairing
 [EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.1`) for TUN/utun,
 routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
@@ -145,6 +147,7 @@ sudo irohnet up --config /etc/irohnet/node.toml
 - **Self-hosted relay:** [docs/RELAY.md](docs/RELAY.md) and [deploy/relay/](deploy/relay/)
 - **Mesh DNS (`<name>.mesh` via `/etc/resolver/mesh`):** [docs/DNS.md](docs/DNS.md) (`irohnet dns resolver-config --config /etc/irohnet/node.toml`)
 - **Subnet routes & exit nodes:** [docs/ROUTES.md](docs/ROUTES.md)
+- **macOS/Linux install, `meshctl status`, log rotation & upstream sync:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
 - **Security model & fuzzing:** [SECURITY.md](SECURITY.md) and [fuzz/](fuzz/)
 
 ## Testing

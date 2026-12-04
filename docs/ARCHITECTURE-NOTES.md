@@ -542,3 +542,38 @@ boundary, with zero edits to upstream EasyTier crates:
       gossiped via `irohnet/bundle/1`): immediately blocked both `198.51.100.10`
       and `203.0.113.10` while mesh device ping (`10.77.0.1 ↔ 10.77.0.2`)
       continued cleanly (3/3, 1.12 ms avg).
+
+## M7 findings and test evidence (packaging, live status IPC, ops & CI)
+
+Completed operational packaging, live daemon status querying (D11), upstream
+sync tooling, bilingual documentation, and CI/supply-chain checks with zero
+edits to upstream EasyTier crates:
+
+- **Live daemon status IPC (`status.rs`, `irohnet status` / `meshctl status`):**
+  - Read-only Unix domain socket server (`status_socket_path`, default
+    `/var/run/irohnet.sock`) emits a bounded JSON `StatusSnapshot` (version,
+    hostname, endpoint ID, virtual IPv4, uptime, bundle serial, policy rules,
+    DNS listener, granted/peer/exit routes, `MeshGuard` allow/drop counters,
+    and per-peer live iroh path + `max_datagram`) with zero secret material, so
+    non-root users can query a root LaunchDaemon without binding the device key.
+- **macOS & Linux packaging (`deploy/macos/`, `deploy/linux/`):**
+  - macOS LaunchDaemon (`com.irohnet.daemon.plist`), `newsyslog.d` log rotation
+    (`irohnet.newsyslog.conf`, 10 MiB × 5 archives), `node.toml.example`,
+    idempotent `install-macos.sh` (creates `meshctl -> irohnet` symlink) and
+    `uninstall-macos.sh`, plus Linux `deploy/linux/irohnet.service`.
+- **Ops, CI & supply-chain checks:**
+  - Safe dry-run-by-default `scripts/upstream-sync.sh` for auditing upstream
+    EasyTier tags against our minimal M1 seam.
+  - `.github/workflows/irohnet-ci.yml` (Linux fmt/clippy/test, macOS arm64
+    build & test, macOS `x86_64-apple-darwin` cross-build, `cargo-audit` +
+    `cargo-deny`) and root `deny.toml`.
+  - Updated `README.md`, added Simplified Chinese `README_CN.md`, and wrote
+    `docs/OPERATIONS.md`.
+- **Verification:**
+  - `cargo test -p easytier-iroh --offline`: **48/48 passed** (45 unit + 3
+    integration) on both macOS arm64 and Linux aarch64 (`irohgate`).
+  - `cargo clippy -p easytier-iroh --all-targets --no-deps --offline -- -D warnings`,
+    `cargo fmt --all -- --check`, and Intel Mac `cargo check --target x86_64-apple-darwin -p easytier-iroh --bin irohnet`:
+    all clean.
+  - `plutil -lint` passed on both macOS plists; `bash -n` passed on all 4 shell
+    scripts.
