@@ -195,6 +195,7 @@ where
         let endpoint = resolve_manual_endpoint(
             self.endpoint_resolver.as_ref(),
             convert_idn_to_ascii(requested_url.clone())?,
+            |scheme| self.host.supports_external_tunnel(scheme),
         )
         .await?;
         if endpoint.url.scheme() == "ring" {
@@ -632,9 +633,12 @@ fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
             .is_client_url_alive(url)
 }
 
+/// Follows discovery URLs until one names a transport: a built-in one, or a
+/// scheme the host connects as an external tunnel (`is_external`).
 async fn resolve_manual_endpoint(
     resolver: &dyn ManualEndpointResolver,
     requested_url: Url,
+    is_external: impl Fn(&str) -> bool,
 ) -> anyhow::Result<ResolvedManualEndpoint> {
     let mut url = requested_url;
     let mut tunnel_prefixes = Vec::new();
@@ -643,7 +647,7 @@ async fn resolve_manual_endpoint(
         if !visited.insert(url.clone()) {
             anyhow::bail!("manual endpoint resolution cycle detected at {url}");
         }
-        if ManualTransport::from_url(&url).is_ok() {
+        if ManualTransport::from_url(&url).is_ok() || is_external(url.scheme()) {
             return Ok(ResolvedManualEndpoint {
                 url,
                 tunnel_prefixes,
@@ -806,6 +810,7 @@ where
         resolve_manual_endpoint(
             data.endpoint_resolver.as_ref(),
             convert_idn_to_ascii(requested_url.clone())?,
+            |scheme| data.host.supports_external_tunnel(scheme),
         ),
     )
     .await?;
@@ -1107,6 +1112,9 @@ where
 }
 
 #[cfg(test)]
+mod external_tests;
+
+#[cfg(test)]
 mod tests {
     use std::sync::Mutex;
 
@@ -1286,6 +1294,7 @@ mod tests {
         let endpoint = resolve_manual_endpoint(
             &ChainedEndpointResolver,
             "http://discovery.example".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap();
@@ -1302,6 +1311,7 @@ mod tests {
         let endpoint = resolve_manual_endpoint(
             &PlainRedirectChainResolver,
             "https://alias.example/".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap();
@@ -1315,6 +1325,7 @@ mod tests {
         let error = resolve_manual_endpoint(
             &CyclingEndpointResolver,
             "http://discovery.example".parse().unwrap(),
+            |_| false,
         )
         .await
         .unwrap_err();
