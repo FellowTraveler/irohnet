@@ -466,3 +466,35 @@ to upstream EasyTier crates:
       cutting off `m4c` from both `m4a` and `m4b` while `m4a ↔ m4b` stayed
       online (3/3 ping, 1.38 ms avg). Rolling `m4b`'s bundle back to `serial = 1`
       and restarting failed closed with `refusing bundle rollback`.
+
+## M5 findings and test evidence (signed-bundle mesh DNS)
+
+Added an authoritative, loopback-only UDP DNS responder (`easytier-iroh/src/dns.rs`)
+backed strictly by the admin-signed bundle (rather than EasyTier's OSPF-driven
+MagicDNS, avoiding untrusted peer name advertisements and Tailscale `100.100.100.100`
+conflicts):
+
+- **Authoritative resolution & live updates:** Serves `A`, `AAAA` (NODATA), and
+  `PTR` (`in-addr.arpa`) for `<device>.<dns_tld>` (default `.mesh`, TTL 30 s)
+  from an `ArcSwap<DnsCatalog>` updated atomically by `BundleRuntime` on local
+  bundle reload or `irohnet/bundle/1` sync. Returns `NXDOMAIN` for unknown/revoked
+  `.mesh` names and `REFUSED` for any non-mesh domain. Refuses non-loopback
+  `dns_listen_addr`.
+- **macOS `/etc/resolver/mesh` helper & docs:** Added `irohnet dns resolver-config`
+  and `docs/DNS.md` (default loopback port `127.0.0.1:10053` documented in
+  `.env.example`), plus `fuzz/fuzz_targets/dns.rs`.
+- **Verification (macOS arm64 + Linux aarch64 `irohgate` VM):**
+  - `cargo test -p easytier-iroh --offline`: **45/45 passed** (42 unit + 3
+    integration, including live UDP catalog swap and 257-case adversarial DNS
+    parser corpus) on macOS and Linux.
+  - `cargo clippy -p easytier-iroh --all-targets --no-deps --offline -- -D warnings`
+    and `cargo fmt --all -- --check`: clean on macOS and Linux.
+  - Real Linux TUN + OS stub-resolver test (`ref/m5/vm-m5-dns-test.sh`):
+    - `m5a` (`/etc/netns/m5a/resolv.conf -> 127.0.0.1:53`) resolved `m5b.mesh`
+      → `10.77.0.2`, reverse PTR `10.77.0.2` → `m5b.mesh`, and passed `ping -c 3
+      m5b.mesh` (3/3, 1.21 ms avg).
+    - `m5b` on non-standard port `127.0.0.1:10053` answered `m5c.mesh` →
+      `10.77.0.3`, `nobody.mesh` → `NXDOMAIN`, `example.com` → `REFUSED`.
+    - Live bundle sync (`serial = 2`, revoking `m5c` and adding `m5d = 10.77.0.4`)
+      propagated over `irohnet/bundle/1` and updated DNS atomically on both
+      nodes (`m5c.mesh` → `NXDOMAIN`, `m5d.mesh` → `10.77.0.4`).
