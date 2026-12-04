@@ -52,8 +52,10 @@ egress and ingress:
 
 1. **Membership check:** Both local and remote `EndpointId`s must be present in
    the currently active verified bundle.
-2. **D5 marker check:** Packets with `ENCRYPTED`, `COMPRESSED`, or `EXIT_NODE`
-   flags set in `PeerManagerHeader` are dropped.
+2. **D5 marker check:** Packets with `ENCRYPTED` or `COMPRESSED` flags set in
+   `PeerManagerHeader` are dropped. The `EXIT_NODE` flag is permitted only on
+   `Data` packets routed toward a device explicitly granted `exit_node = true`
+   in the signed bundle.
 3. **Packet-type allowlist:** Only `Data`, `HandShake`, `Ping`, `Pong`,
    `RpcReq`, and `RpcResp` are permitted. Proxy/forwarding/legacy types
    (`KcpSrc/Dst`, `QuicSrc/Dst`, `ForeignNetworkPacket`, `NoiseHandshake*`,
@@ -65,8 +67,16 @@ egress and ingress:
    unsupported IP protocols (only TCP, UDP, ICMPv4 Echo Request/Reply are
    allowed), and malformed L4 headers are dropped.
 6. **Cryptokey routing (D4):**
-   - Ingress requires `src_ip == ipv4(remote_id)` and `dst_ip == ipv4(local_id)`.
-   - Egress requires `src_ip == ipv4(local_id)` and `dst_ip == ipv4(remote_id)`.
+   - Device-to-device ingress requires `src_ip == ipv4(remote_id)` and
+     `dst_ip == ipv4(local_id)`; egress requires `src_ip == ipv4(local_id)` and
+     `dst_ip == ipv4(remote_id)`.
+   - Subnet-route traffic is permitted only when the external address falls
+     inside the gateway peer's admin-signed `advertise_routes` and matches a
+     `dst = ["cidr:..."]` policy rule (or a tracked stateful reply).
+   - Exit-node traffic is permitted only when the gateway peer has
+     `exit_node = true` in the signed bundle, `EXIT_NODE` is set on the forward
+     path, and the client matches a `dst = ["exit"]` policy rule (or a tracked
+     stateful reply).
 7. **Deny-by-default policy + bounded stateful replies:** Traffic not matched by
    an explicit rule in `[policy.rules]` is dropped unless it matches a live
    reverse flow in the bounded `Conntrack` table (max 4096 entries; TCP 300 s,
@@ -116,8 +126,9 @@ cargo +nightly fuzz run policy -- -max_total_time=60
 - **Post-quantum key exchange:** Default iroh `ring` crypto uses classical
   X25519 for TLS 1.3 key exchange; opt-in `tls-aws-lc-rs` + `prefer-post-quantum`
   is tracked as a future hardening item.
-- **IPv6 & exit/subnet routes:** IPv6 data packets and exit/subnet routes are
-  intentionally dropped fail-closed in M4; signed route grants are scoped to M6.
+- **IPv6 data plane:** IPv6 data packets are intentionally dropped fail-closed;
+  IPv4 mesh devices, signed IPv4 subnet routes, and signed IPv4 exit nodes are
+  supported.
 
 ## 7. Reporting Vulnerabilities
 
