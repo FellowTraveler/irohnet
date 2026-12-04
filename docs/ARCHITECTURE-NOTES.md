@@ -1,0 +1,244 @@
+# irohnet architecture notes (M0 recon)
+
+Recon of EasyTier's peer transport, and the proposed seam for an iroh
+transport. Every claim cites a file in this repository (EasyTier v2.7.1,
+merged as the fork base) or in iroh v1.6.0.
+
+## Pinned versions
+
+| Project | Version | Notes |
+|---|---|---|
+| EasyTier | `v2.7.1` (commit `0d9c52b1`, 2026-11-16) | Workspace pins Rust 1.95 (`rust-toolchain.toml`). |
+| iroh | `1.6.0` (tag `v1.6.0`, 2026-12-02) | `rust-version = "1.91"`. QUIC engine is `noq` 1.6 (n0's quinn fork). |
+
+A spike adding `iroh = "=1.6.0"` to the `easytier` crate built cleanly on
+macOS arm64 with Rust 1.95, beside EasyTier's own `quinn` 0.11.
+
+## Crate roles
+
+- `easytier-core`: portable policy. Peers, routing (OSPF), connectivity
+  (manual, direct, hole punching, STUN), listeners, packet plane, ACL.
+  It must not open real sockets (`docs/core-architecture.md`, "Crate
+  dependency direction").
+- `easytier`: native composition root. Real sockets, TUN, routes, DNS, and
+  the native protocol engines (WebSocket, QUIC, WireGuard, KCP).
+- `easytier-proto`: generated protobuf and RPC types.
+
+## How a tunnel protocol plugs in
+
+A **Tunnel** is a split packet stream and sink plus metadata
+(`easytier-core/src/tunnel/mod.rs:86-92`):
+
+```rust
+pub type SplitTunnel = (Pin<Box<dyn ZCPacketStream>>, Pin<Box<dyn ZCPacketSink>>);
+pub trait Tunnel: Send { fn split(&self) -> SplitTunnel; fn info(&self) -> Option<TunnelInfo>; }
+```
+
+`TunnelInfo` carries only `tunnel_type`, `local_addr`, `remote_addr` and
+`resolved_remote_addr` (`easytier-proto/proto/common.proto:238-243`). The
+accepted-tunnel handler rejects a tunnel without info
+(`easytier-core/src/peers/admission.rs:37-39`).
+
+There are two seams:
+
+1. **Socket upgraders** (TCP, UDP, QUIC, WireGuard, WebSocket). Core opens a
+   socket to a resolved `IP:port`, then a `ClientProtocolUpgrader` /
+   `ServerProtocolUpgrader` turns it into a Tunnel
+   (`easytier-core/src/connectivity/protocol/mod.rs:66-154`). QUIC uses this
+   seam: `ConnectedTransport::Udp` in
+   `easytier/src/tunnel/protocol/adapters/quic.rs:46`.
+2. **External tunnels** (FakeTCP, Unix, WASI WebSocket). A factory produces a
+   finished Tunnel, so the protocol owns its own sockets:
+   - listen side: `ExternalListenerFactory` →
+     `SocketListener<Accepted = AcceptedTransport>` returning
+     `AcceptedTransport::Tunnel` (`easytier-core/src/listener/mod.rs:28-44`,
+     `easytier-core/src/listener/transport.rs:40-44`, `127-129`);
+   - connect side: `ExternalTunnelConnector`
+     (`easytier-core/src/connectivity/manual/mod.rs:122-127`), reached through
+     `ConnectorRuntime::connect_external_tunnel`
+     (`easytier-core/src/connectivity/composite.rs:105-115`).
+
+**iroh belongs on seam 2.** It dials an endpoint ID, not an `IP:port`, and owns
+its sockets, hole punching and relays. QUIC is the wrong template.
+
+Seam 2 is only half built for native hosts:
+
+- `RuntimeExternalListenerFactory` accepts only `faketcp` and `unix`
+  (`easytier/src/instance/listeners.rs:19-41`).
+- No native type implements `connect_external_tunnel`. The only overrides
+  are the WASI host connector
+  (`easytier-core/src/connectivity/connector_host.rs:195-212`) and the
+  defaults.
+- `validate_manual_url` rejects any scheme that `protocol_transport` does not
+  know before the external branch is tried
+  (`easytier-core/src/connectivity/manual/mod.rs:51-57`).
+
+### Places a new scheme must be registered
+
+Traced from `quic` and `wg`:
+
+- `easytier/src/tunnel/mod.rs:127-156` (`IpScheme`; drives `-l` parsing).
+- `easytier/src/core.rs:539-579` (listener CLI parsing).
+- `easytier-core/src/connectivity/protocol/mod.rs:23-64` (scheme metadata).
+- `easytier-core/src/listener/plan.rs:141-163` (listener kinds).
+- `easytier-core/src/connectivity/manual/mod.rs:46-75` (manual URL validation).
+- `easytier-core/src/connectivity/direct/mod.rs:430-432` (drops listener
+  URLs without host/port).
+- `easytier/src/tunnel/protocol/adapters/mod.rs:17-43` (adapter registry).
+- `easytier/src/instance/listeners.rs:19-41` (native external listeners).
+
+## Call graph
+
+### Inbound
+
+```
+iroh Endpoint::accept ─► (new) iroh SocketListener::accept
+  └─► AcceptedTransport::Tunnel ─► ProtocolAcceptedTransportHandler
+        (easytier-core/src/listener/transport.rs:104-169)
+      └─► PeerAcceptedTunnelHandler::handle_tunnel   (peers/admission.rs:35-77)
+          └─► PeerConnectionAdmission::add_tunnel_as_server_with_origin
+                (peers/peer_manager.rs:2061-2182)
+              ├─ check_resolved_remote_addr_not_from_virtual_network  (:2067, def :786-812)
+              ├─ PeerConn::do_handshake_as_server_ext   (Noise XX or secret digest)
+              └─ add_new_peer_conn   (peers/peer_manager.rs:382-419)
+                 └─ PeerConn::start_recv_loop   (peers/conn/peer_conn.rs:1357-1437)
+                    └─ PeerPacketRouter::handle_packet   (peers/peer_manager.rs:3088-3219)
+                       ├─ to_peer_id != me → forward (≤7 hops)
+                       └─ handle_local_packet → filter pipeline
+                          └─ NicPacketProcessor → TUN   (peers/peer_manager.rs:457-486)
+```
+
+### Outbound
+
+```
+-p iroh://<id> ─► ManualConnectorManager::add_connector ─► validate_manual_url
+  └─► reconnect_with_ip_version (connectivity/manual/mod.rs:780-901)
+      ├─ host.supports_external_tunnel(scheme) → connect_external_tunnel   (new, native)
+      └─► add_client_tunnel_with_peer_id_hint → do_handshake_as_client → add_new_peer_conn
+TUN packet ─► PeerOutboundPacketRouter (ACL outbound, peers/peer_manager.rs:2551-2560)
+  └─► send_msg_internal ─► PeerConn sink ─► Tunnel sink ─► iroh connection
+```
+
+## Discovery, NAT traversal, relaying in EasyTier
+
+- **Direct connector:** asks peers over RPC for their listener URLs and dials
+  them (`easytier-core/src/connectivity/direct/mod.rs:370-473`, `1051-1076`).
+- **Hole punching:** UDP and TCP state machines under
+  `easytier-core/src/connectivity/hole_punch/`, gated by
+  `disable_udp_hole_punching` / `disable_tcp_hole_punching`. STUN, direct and
+  hole-punch modules exist only in `CoreConnectivityMode::Full`
+  (`easytier-core/src/instance/mod.rs:535`, `720-733`).
+- **Relaying:** packets with `to_peer_id != my_peer_id` are forwarded through
+  peers along the OSPF route (`easytier-core/src/peers/peer_manager.rs:3114-3213`).
+  `disable_relay_data` drops forwarded data at the transit node; `p2p_only`
+  refuses to send without a direct connection. Control and RPC traffic is
+  still forwarded.
+
+With iroh, discovery, NAT traversal and relaying move into the transport.
+EasyTier's own direct connector, hole punching, STUN and peer relaying are
+redundant.
+
+## Security findings that shape the design
+
+These are properties of upstream EasyTier, established in the code.
+
+1. **No binding between a packet's source and the connection it came in on.**
+   `start_recv_loop` tags each packet with its ingress connection but never
+   checks `from_peer_id` against it (`easytier-core/src/peers/conn/peer_conn.rs:1366-1424`).
+   `NicPacketProcessor` writes any decoded data packet to the TUN device
+   without checking its source IP (`easytier-core/src/peers/peer_manager.rs:457-486`).
+2. **Virtual IPs are self-asserted.** A node advertises its own `ipv4_addr` and
+   `proxy_cidrs`; receivers accept the advertisement, and conflicts resolve by
+   path length (`easytier-core/src/peers/route/peer_ospf_route.rs:550-617`,
+   `787-796`).
+3. **The ACL fails open.** It passes every non-data packet and any packet it
+   cannot parse ("allow all unknown packets",
+   `easytier-core/src/peers/acl/filter.rs:316-337`). Transit nodes do not run it.
+4. **Peer IDs are random self-chosen `u32`s** (`easytier-core/src/peers/peer_manager.rs:192`).
+5. **Proxy features act on a peer's behalf as root.** KCP and QUIC proxies,
+   SOCKS5 and port forwarding open sockets on the receiving node. Their
+   traffic is not plain IP packets, so a port policy on IP headers cannot see
+   it. This is the "forwarding escapes policy" class from Tailscale's
+   [SSH findings](https://tailscale.com/blog/tailscale-ssh-findings-fixes).
+
+Conclusion: EasyTier's peer layer cannot be the trust boundary. The only
+trustworthy fact at a receiver is "this packet arrived on the iroh connection
+whose remote key is K".
+
+## iroh facts used by the design
+
+- **Admission hook:** `EndpointHooks::after_handshake` runs once the remote
+  endpoint ID is proven and can reject the connection
+  (`iroh/src/endpoint/hooks.rs:87-111`). NAT traversal starts *before* it, so
+  a rejected remote may already know our direct addresses (`hooks.rs:93-95`).
+- **Datagrams:** `send_datagram`, `read_datagram`, `max_datagram_size`
+  (`iroh/src/endpoint/connection.rs:918-1038`). The size is only guaranteed to
+  be "a little over a kilobyte" and changes with path MTU.
+- **Relays:** `RelayMode::{Disabled, Default, Staging, Custom(RelayMap)}`
+  (`iroh/src/endpoint.rs:2051-2063`). `presets::N0` also publishes to and
+  resolves from n0's DNS/pkarr servers (`iroh/src/endpoint/presets.rs:98-136`);
+  `presets::Minimal` sets only the crypto provider.
+- **Path type:** `Connection::paths()` lists direct (`Ip`) and `Relay` paths,
+  for the direct-versus-relayed log.
+
+### Measured datagram budget
+
+Spike: two iroh 1.6.0 endpoints on one Mac, `presets::Minimal`, a local
+`iroh-relay --dev`.
+
+| Path | `max_datagram_size()` | 1 byte more |
+|---|---|---|
+| Direct (loopback UDP) | 1414 | `TooLarge` |
+| Relayed (local relay, HTTP) | 1414 | `TooLarge` |
+
+Real internet paths start lower (iroh's initial QUIC MTU) and grow with path
+MTU discovery. A 1280-byte TUN MTU plus EasyTier's peer header fits a
+settled path; packets that don't fit take the stream fallback.
+
+## Proposed seam
+
+1. **iroh tunnel adapter** (new crate, native side): one `iroh::Endpoint` per
+   instance, registered as an external listener factory and as the native
+   `connect_external_tunnel` for scheme `iroh`. Peer URLs are
+   `iroh://<endpoint-id>`. Each EasyTier packet travels as one QUIC datagram,
+   or on a length-prefixed stream when larger than `max_datagram_size()`.
+   `TunnelInfo.remote_addr` carries the endpoint ID.
+2. **Mesh guard inside the adapter**, where both the proven endpoint ID and
+   the packet are available. It applies cryptokey routing (as in WireGuard):
+   inbound data must come from an address the signed membership list assigns
+   to that endpoint; outbound data may only go to the endpoint that owns the
+   destination address. The policy is checked on both ends, and unknown
+   packet types are dropped. EasyTier encryption is off on this path because
+   iroh's TLS 1.3 already provides it; the guard drops any packet still
+   marked encrypted or compressed, so it fails closed.
+3. **One upstream admission gate** next to
+   `easytier-core/src/peers/peer_manager.rs:2067`: in mesh mode, reject every
+   tunnel that is not `iroh`. This closes all other paths into
+   `add_new_peer_conn` (TCP/UDP listeners, direct connector, hole punching)
+   in one place.
+
+## M0 test evidence
+
+- **Build:** `cargo build -p easytier --bins` on macOS arm64, Rust 1.95: OK
+  (1m45s, upstream warnings only).
+- **Two local nodes (macOS, `--no-tun`):** B peered with A over
+  `tcp://127.0.0.1`, `p2p`, latency 0.25 ms, 0% loss. An SSH session through
+  B's SOCKS5 to A's virtual IP `10.77.0.1:22` completed the SSH handshake
+  (`SSH-2.0-OpenSSH_10.5`, host key exchanged); login was refused only
+  because the test had no authorized key.
+- **TUN ping and the upstream test baseline** need root, so they run in a
+  Linux VM (Colima profile `irohgate`, Ubuntu 24.04 aarch64, Rust 1.95).
+- **Real TUN, two network namespaces joined by a veth pair:** each node got a
+  `tun0` with its virtual IP. `ping 10.77.0.1` from the other namespace:
+  5/5 received, average 0.6 ms. A TCP payload sent to `10.77.0.1:41800`
+  arrived intact.
+- **Upstream test baseline:** `cargo nextest run --profile ci` over
+  `--package easytier --package easytier-core --features full`, as root:
+  **2089 tests run, 2089 passed, 5 skipped** (307 s).
+  The run needs upstream CI's environment from `.github/workflows/test.yml`:
+  `miniupnpd`, `modprobe br_netfilter tun`,
+  `net.bridge.bridge-nf-call-iptables=0` (and `ip6tables`), IPv6 on `lo` with
+  `2001:db8::2/64`, `nofile` 1048576 and
+  `EASYTIER_LINUX_BPF_INTEGRATION=required`. Without the bridge sysctl, 468
+  namespace tests time out, because Docker's `FORWARD DROP` policy filters
+  bridged traffic.
