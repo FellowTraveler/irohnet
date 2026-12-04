@@ -1,0 +1,12 @@
+# Rust build output
+/target/
+
+# Per-machine Claude Code settings (local MCP approvals etc.)
+.claude/settings.local.json
+
+# macOS
+.DS_Store
+
+# Local planning notes (not published)
+KICKOFF.md
+SCRATCH.md

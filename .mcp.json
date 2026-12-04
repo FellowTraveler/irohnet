@@ -1,0 +1,31 @@
+{
+  "mcpServers": {
+    "Context7": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "--prefix",
+        "/Users/au",
+        "-y",
+        "@upstash/context7-mcp@latest"
+      ],
+      "env": {}
+    },
+    "rust-docs": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "/Users/au/src/rust-docs-mcp-server/build/index.js"
+      ],
+      "env": {}
+    },
+    "code-index": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "code-index-mcp"
+      ],
+      "env": {}
+    }
+  }
+}
