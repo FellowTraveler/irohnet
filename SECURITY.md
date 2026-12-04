@@ -1,0 +1,125 @@
+# Security Model (`irohnet`)
+
+`irohnet` is a private mesh VPN built by pairing EasyTier's virtual NIC and
+routing plane with an **iroh 1.6.0** QUIC transport and a fail-closed mesh
+guard. This document describes the trust boundaries, cryptographic guarantees,
+hardening controls, and known limitations.
+
+## 1. Threat Model & Trust Boundaries
+
+| Component | Trust Level | Security Property |
+|---|---|---|
+| **Offline admin signing key** | Fully trusted (kept offline; never stored on mesh nodes) | Root of authority for device membership, virtual IP assignment, relay list, and port policy. |
+| **Pinned `admin_pubkey` + local `device.key`** | Trusted per node | Device identity (`0600` file) and verification anchor for signed bundles. |
+| **`MeshGuard` inside `easytier-iroh`** | **Primary enforcement boundary (D3)** | Sees both the cryptographically proven remote `EndpointId` and the plaintext EasyTier packet. |
+| **EasyTier peer/routing layer** | **Not a trust boundary** | Upstream EasyTier trusts self-asserted virtual IPs and peer IDs, and its ACL fails open on unknown packets. `irohnet` restricts EasyTier to `AllowedTunnelTypes::new(["iroh"])` (D6) and enforces all security invariants in `MeshGuard`. |
+| **Self-hosted `iroh-relay`** | **Untrusted for confidentiality and authorization (D8)** | Sees only encrypted QUIC packets and public `EndpointId`s. A compromised relay can deny service, but cannot read traffic, forge packets, or admit unauthorized devices. |
+| **Enrolled peer devices** | Least-privileged | A compromised member can only communicate using its own assigned IPv4 and only on ports allowed by the signed policy. It cannot spoof another device's IP, forge bundles, or roll back policy. |
+| **Unenrolled / internet hosts** | Hostile | Rejected at both the relay `[access] allowlist` and the node's `PeerAllowlist` (`EndpointHooks::after_handshake`, close code `0x1001`). |
+
+## 2. Cryptographic Primitives & Key Management
+
+- **Device & admin identities:** Ed25519 keys (`iroh::SecretKey` / `PublicKey`).
+  - Device keys and admin keys are stored with mode `0600`; `key_store` checks
+    file permissions via `fstat` and refuses to load any key readable by group
+    or other (`mode & 0o077 != 0`).
+  - Secret key material is held in `zeroize::Zeroizing` buffers during loading
+    and never printed in logs, CLI output, or `Debug` formatting.
+  - Exclusive file locking (`File::try_lock`) prevents two local daemons from
+    binding the same device key simultaneously (D11).
+- **Transport encryption:** TLS 1.3 over QUIC (`iroh` 1.6.0 / `noq`) with
+  mutual Ed25519 peer authentication. EasyTier's own encryption and compression
+  are disabled in mesh mode (D5) so `MeshGuard` can inspect plaintext IP/L4
+  headers; any packet carrying `ENCRYPTED` or `COMPRESSED` flags is dropped
+  fail-closed.
+- **Signed bundles (D10):**
+  - Signed with Ed25519 over domain-separated bytes
+    `b"irohnet-bundle-v1\0" || payload_bytes` and verified using strict Ed25519
+    verification (`ed25519_dalek::VerifyingKey::verify_strict` via
+    `iroh::PublicKey::verify`).
+  - Both envelope and payload TOML reject unknown fields (`deny_unknown_fields`).
+  - **Anti-rollback:** Each bundle carries a strictly positive monotonic
+    `serial`. The highest verified serial is persisted atomically to
+    `<bundle_path>.serial` before updating the bundle file. Replaying an older
+    valid bundle over the network or across a daemon restart is refused.
+- **No third-party discovery (D7):** `IrohEndpoint` uses `presets::Minimal`
+  (n0 DNS/pkarr and default n0 relays are never enabled).
+
+## 3. Fail-Closed Guard Invariants (`easytier-iroh/src/guard.rs`)
+
+Every packet on every `iroh://` tunnel passes through `MeshGuard` on both
+egress and ingress:
+
+1. **Membership check:** Both local and remote `EndpointId`s must be present in
+   the currently active verified bundle.
+2. **D5 marker check:** Packets with `ENCRYPTED`, `COMPRESSED`, or `EXIT_NODE`
+   flags set in `PeerManagerHeader` are dropped.
+3. **Packet-type allowlist:** Only `Data`, `HandShake`, `Ping`, `Pong`,
+   `RpcReq`, and `RpcResp` are permitted. Proxy/forwarding/legacy types
+   (`KcpSrc/Dst`, `QuicSrc/Dst`, `ForeignNetworkPacket`, `NoiseHandshake*`,
+   `RelayHandshake*`, unknown) are dropped.
+4. **No multi-hop data forwarding:** `Data` packets with `forward_counter > 2`
+   are dropped.
+5. **Strict IPv4 + L4 parsing:** Non-IPv4 packets, truncated headers, invalid
+   lengths, **all IPv4 fragments** (MF bit or non-zero fragment offset),
+   unsupported IP protocols (only TCP, UDP, ICMPv4 Echo Request/Reply are
+   allowed), and malformed L4 headers are dropped.
+6. **Cryptokey routing (D4):**
+   - Ingress requires `src_ip == ipv4(remote_id)` and `dst_ip == ipv4(local_id)`.
+   - Egress requires `src_ip == ipv4(local_id)` and `dst_ip == ipv4(remote_id)`.
+7. **Deny-by-default policy + bounded stateful replies:** Traffic not matched by
+   an explicit rule in `[policy.rules]` is dropped unless it matches a live
+   reverse flow in the bounded `Conntrack` table (max 4096 entries; TCP 300 s,
+   UDP 60 s, ICMP 30 s; pure TCP `SYN` packets are never treated as replies).
+   Conntrack is flushed on every bundle update so revoked rules take effect
+   immediately.
+
+## 4. Revocation & Resource Limits
+
+- **Live revocation:** When a newer signed bundle removes a peer (via local
+  file reload or `irohnet/bundle/1` peer gossip), `BundleRuntime` atomically
+  replaces `PeerAllowlist`, swaps `CompiledPolicy`, flushes `Conntrack`, and
+  calls `ConnectionRegistry::retain_allowed` to close all live QUIC connections
+  of removed peers with application code `0x1003` (`peer revoked`).
+- **Bounded inputs & queues:**
+  - Wire frames are length-validated *before* allocation (`16..=4096` bytes);
+    stream framing violations close the connection with code `0x1002`.
+  - Signed bundles are capped at `256 KiB` before reading/parsing.
+  - Per-tunnel queues are bounded (128 items), incoming handshakes are capped
+    (32 concurrent), and QUIC transport limits cap streams at `0` bidi and `2`
+    uni per connection.
+- **Relay hardening:** Production `iroh-relay 1.6.0` configuration enforces
+  `min_protocol_version = "iroh-relay-v3"` (URL-bound handshake signatures),
+  `[access] allowlist`, and token-bucket `[limits]`.
+
+## 5. Fuzzing
+
+`cargo-fuzz` targets under [fuzz/fuzz_targets/](fuzz/fuzz_targets/) exercise
+all untrusted input parsers:
+- `framing` — `decode_zc_packet` and `parse_ipv4_packet`
+- `bundle` — `SignedBundle::verify_bytes`, `parse_unverified`, `BundlePayload::from_toml_str`
+- `policy` — `PolicySpec` TOML parsing, compilation, and evaluation
+
+Run with nightly `cargo-fuzz`:
+```sh
+cargo +nightly fuzz run framing -- -max_total_time=60
+cargo +nightly fuzz run bundle -- -max_total_time=60
+cargo +nightly fuzz run policy -- -max_total_time=60
+```
+
+## 6. Known Limitations & Planned Hardening
+
+- **EasyTier control plane (`RpcReq`/`RpcResp`):** Control packets between
+  enrolled members are permitted for OSPF peer discovery. Data plane security
+  does not rely on OSPF advertisements because D4 address binding uses only the
+  signed bundle.
+- **Post-quantum key exchange:** Default iroh `ring` crypto uses classical
+  X25519 for TLS 1.3 key exchange; opt-in `tls-aws-lc-rs` + `prefer-post-quantum`
+  is tracked as a future hardening item.
+- **IPv6 & exit/subnet routes:** IPv6 data packets and exit/subnet routes are
+  intentionally dropped fail-closed in M4; signed route grants are scoped to M6.
+
+## 7. Reporting Vulnerabilities
+
+Please report security issues privately via GitHub Security Advisories on the
+repository rather than opening a public issue.

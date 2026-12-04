@@ -16,7 +16,7 @@ members = [
     "easytier-contrib/easytier-ohrs/crates/*",
 ]
 default-members = ["easytier", "easytier-web"]
-exclude = []
+exclude = ["fuzz"]
 
 [workspace.package]
 edition = "2024"

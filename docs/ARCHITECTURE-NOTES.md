@@ -412,3 +412,57 @@ Added relay hardening options (`relay_only`, `require_relay_v3` →
 - **Pending manual acceptance (Task 4):** Deploy `iroh-relay` on a cloud VPS
   with Let's Encrypt TLS and verify Apple Silicon ↔ Intel Mac over the VPS
   relay with `require_relay_v3 = true`.
+
+## M4 findings and test evidence (signed bundle, policy, guard, revocation)
+
+Implemented the full M4 trust boundary inside `easytier-iroh/` with zero edits
+to upstream EasyTier crates:
+
+- **Signed bundle + monotonic serial store (`bundle.rs`, `bundle_store.rs`):**
+  - TOML envelope carrying the exact UTF-8 payload text signed with strict
+    Ed25519 (`iroh::PublicKey::verify`) over domain-separated bytes
+    `b"irohnet-bundle-v1\0" || payload_bytes`. Both envelope and payload reject
+    unknown fields (`deny_unknown_fields`), cap bundle size at 256 KiB before
+    parsing, and persist the highest verified serial atomically to
+    `<bundle_path>.serial` before updating the bundle file.
+- **Deny-by-default policy + bounded conntrack (`policy.rs`, `conntrack.rs`):**
+  - Compiles membership + `(src, dst, proto, ports)` rules with `*`,
+    `device:<name>`, and `tag:<tag>` selectors. Bounded conntrack (4096 entries;
+    TCP 300 s, UDP 60 s, ICMP 30 s) allows return packets for unidirectional
+    rules while refusing unsolicited reverse TCP `SYN` packets, and flushes on
+    every bundle update.
+- **Fail-closed mesh guard (`guard.rs`, `packet_parse.rs`, `tunnel.rs`):**
+  - Runs inside `IrohTunnel` on both ingress and egress: enforces membership,
+    D5 marker rejection (`ENCRYPTED`, `COMPRESSED`, `EXIT_NODE`), packet-type
+    allowlist (`Data`, `HandShake`, `Ping`, `Pong`, `RpcReq`, `RpcResp`),
+    `forward_counter <= 2` (EasyTier initializes `forward_counter = 1` in
+    `fill_peer_manager_hdr` and increments once to `2` on direct outbound
+    routing), strict IPv4 + L4 parsing rejecting all IPv4 fragments, D4
+    cryptokey address binding, and policy + conntrack with atomic drop counters.
+- **Live revocation & peer sync (`registry.rs`, `bundle_sync.rs`, `listener.rs`, `connector.rs`):**
+  - `ConnectionRegistry` tracks live peer QUIC connections and immediately
+    closes revoked peers with application code `0x1003` (`CODE_PEER_REVOKED`).
+  - `BundleRuntime` watches local `bundle_path` and gossips newer signed
+    bundles over ALPN `irohnet/bundle/1` using uni streams (preserving
+    `MAX_CONCURRENT_BIDI_STREAMS = 0`).
+- **Fuzz targets & security documentation:** Added `cargo-fuzz` targets under
+  `fuzz/fuzz_targets/` (`framing`, `bundle`, `policy`) and root `SECURITY.md`.
+- **Automated & Linux VM real-TUN verification:**
+  - `cargo test -p easytier-iroh`: **41/41 passed** (38 unit + 3 integration,
+    including live `irohnet/bundle/1` sync, `CODE_PEER_REVOKED` connection
+    teardown, forged/replayed bundle rejection, and 257-case adversarial parser
+    corpus) on both macOS arm64 and Linux aarch64 (`irohgate` VM).
+  - `cargo clippy -p easytier-iroh --all-targets --no-deps --offline -- -D warnings`
+    and `cargo fmt --all -- --check`: clean on macOS and Linux.
+  - Real Linux TUN 3-namespace acceptance (`ref/m4/vm-m4-security-test.sh`):
+    - Startup refused both rogue-signed and byte-tampered bundles.
+    - Allowed unidirectional rule (`m4a → m4b:41822` TCP) + stateful TCP reply
+      passed; denied port (`41880`) and reverse direction (`m4b → m4a:41822`)
+      both blocked by `MeshGuard`.
+    - D4 source-IP spoofing (`m4c` claiming `10.77.0.1` on `tun0` to reach
+      `m4b:41822`) blocked.
+    - Live revocation: writing `serial = 2` (removing `m4c`) to `m4a` synced
+      to `m4b` over `irohnet/bundle/1` and persisted `serial = 2` in <10 s,
+      cutting off `m4c` from both `m4a` and `m4b` while `m4a ↔ m4b` stayed
+      online (3/3 ping, 1.38 ms avg). Rolling `m4b`'s bundle back to `serial = 1`
+      and restarting failed closed with `refusing bundle rollback`.
