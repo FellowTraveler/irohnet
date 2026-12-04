@@ -51,6 +51,8 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         relay_only: false,
         require_relay_v3: false,
         exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
         peers: vec![NodePeerConfig {
             name: "node-b".to_owned(),
             endpoint_id: id_b,
@@ -78,6 +80,8 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         relay_only: false,
         require_relay_v3: false,
         exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
         peers: vec![NodePeerConfig {
             name: "node-a".to_owned(),
             endpoint_id: id_a,
@@ -275,6 +279,8 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
         relay_only: false,
         require_relay_v3: false,
         exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
         peers: Vec::new(),
     };
     let cfg_b = NodeConfig {
@@ -453,6 +459,8 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         relay_only: true,
         require_relay_v3: false,
         exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
         peers: vec![NodePeerConfig {
             name: "relay-b".to_owned(),
             endpoint_id: id_b,
@@ -478,6 +486,8 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         relay_only: true,
         require_relay_v3: false,
         exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: easytier_iroh::dns::DEFAULT_DNS_TLD.to_owned(),
         peers: vec![NodePeerConfig {
             name: "relay-a".to_owned(),
             endpoint_id: id_a,

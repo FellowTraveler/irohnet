@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     BUNDLE_ALPN,
     bundle::{ApplyOutcome, BundleStore, MAX_BUNDLE_BYTES, SignedBundle},
+    dns::{DnsCatalog, DnsCatalogHandle},
     endpoint::{IrohEndpoint, PeerHint},
     guard::MeshGuard,
     policy::CompiledPolicy,
@@ -41,6 +42,7 @@ pub struct BundleRuntime {
     store: Arc<BundleStore>,
     guard: Arc<MeshGuard>,
     registry: Arc<ConnectionRegistry>,
+    dns_catalog: Option<DnsCatalogHandle>,
 }
 
 impl BundleRuntime {
@@ -51,12 +53,24 @@ impl BundleRuntime {
         guard: Arc<MeshGuard>,
         registry: Arc<ConnectionRegistry>,
     ) -> Arc<Self> {
+        Self::with_dns(local_id, iroh, store, guard, registry, None)
+    }
+
+    pub fn with_dns(
+        local_id: EndpointId,
+        iroh: IrohEndpoint,
+        store: Arc<BundleStore>,
+        guard: Arc<MeshGuard>,
+        registry: Arc<ConnectionRegistry>,
+        dns_catalog: Option<DnsCatalogHandle>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             local_id,
             iroh,
             store,
             guard,
             registry,
+            dns_catalog,
         })
     }
 
@@ -82,6 +96,9 @@ impl BundleRuntime {
         if !local_present {
             self.iroh.allowlist().replace(std::iter::empty());
             self.guard.update_policy(compiled);
+            if let Some(ref dns) = self.dns_catalog {
+                dns.update(DnsCatalog::default());
+            }
             let closed = self.registry.close_all(b"local device revoked");
             tracing::warn!(
                 serial = bundle.serial(),
@@ -111,6 +128,9 @@ impl BundleRuntime {
         self.iroh.allowlist().replace(allowed.iter().copied());
         self.iroh.sync_peers(&payload.relay_urls, &peer_hints);
         self.guard.update_policy(compiled);
+        if let Some(ref dns) = self.dns_catalog {
+            dns.update(DnsCatalog::from_bundle(payload));
+        }
         let revoked_conns = self.registry.retain_allowed(&allowed);
 
         tracing::info!(

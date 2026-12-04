@@ -1,6 +1,7 @@
 //! `irohnet` daemon, key inspection, and signed-bundle CLI.
 
 mod bundle_cli;
+mod dns_cli;
 
 use std::{path::PathBuf, sync::Arc};
 
@@ -13,6 +14,7 @@ use easytier_iroh::{
     bundle::BundleStore,
     bundle_sync::BundleRuntime,
     config::NodeConfig,
+    dns::{DnsCatalog, DnsCatalogHandle, MeshDnsServer},
     endpoint::IrohEndpoint,
     endpoint_url,
     guard::MeshGuard,
@@ -23,7 +25,10 @@ use easytier_iroh::{
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 
-use crate::bundle_cli::{BundleCommand, run_bundle_command};
+use crate::{
+    bundle_cli::{BundleCommand, run_bundle_command},
+    dns_cli::{DnsCommand, run_dns_command},
+};
 
 #[derive(Parser, Debug)]
 #[command(name = "irohnet", about = "Private mesh VPN over iroh (EasyTier fork)")]
@@ -60,6 +65,11 @@ enum Command {
         #[command(subcommand)]
         action: BundleCommand,
     },
+    /// Mesh DNS helper commands (macOS /etc/resolver/<tld> configuration).
+    Dns {
+        #[command(subcommand)]
+        action: DnsCommand,
+    },
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -74,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Info { config, key } => cmd_info(config, key),
         Command::Up { config } => cmd_up(config).await,
         Command::Bundle { action } => run_bundle_command(action),
+        Command::Dns { action } => run_dns_command(action),
     }
 }
 
@@ -96,6 +107,10 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
         println!("mtu:          {}", cfg.mtu);
         println!("relay_only:   {}", cfg.relay_only);
         println!("relay_v3:     {}", cfg.require_relay_v3);
+        match cfg.dns_listen_addr {
+            Some(addr) => println!("mesh_dns:     {} (*.{})", addr, cfg.dns_tld),
+            None => println!("mesh_dns:     disabled"),
+        }
 
         if cfg.is_bundle_mode() {
             let store = BundleStore::load(
@@ -145,7 +160,8 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
     let device_key = load_or_create_and_lock(&node_cfg.key_path)?;
     let local_id = device_key.endpoint_id();
 
-    let (iroh, et_config, transport, has_relays, bg_cancel) = if node_cfg.is_bundle_mode() {
+    let bg_cancel = CancellationToken::new();
+    let (iroh, et_config, transport, has_relays, bundle_runtime) = if node_cfg.is_bundle_mode() {
         let store = Arc::new(BundleStore::load(
             node_cfg.admin_pubkey.expect("bundle mode"),
             node_cfg.bundle_path.clone().expect("bundle mode"),
@@ -156,6 +172,21 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         let compiled = Arc::new(CompiledPolicy::compile(initial_bundle.payload())?);
         let guard = Arc::new(MeshGuard::new(local_id, compiled));
         let registry = Arc::new(ConnectionRegistry::new());
+        let dns_catalog = if let Some(dns_addr) = node_cfg.dns_listen_addr {
+            let catalog = DnsCatalogHandle::new(DnsCatalog::from_bundle(initial_bundle.payload()));
+            let dns_server =
+                MeshDnsServer::bind(dns_addr, node_cfg.dns_tld.clone(), catalog.clone()).await?;
+            tracing::info!(
+                listen = %dns_server.local_addr(),
+                tld = %dns_server.tld(),
+                entries = catalog.load().len(),
+                "starting authoritative mesh DNS responder"
+            );
+            dns_server.spawn(bg_cancel.clone());
+            Some(catalog)
+        } else {
+            None
+        };
 
         tracing::info!(
             hostname = %resolved.hostname,
@@ -174,20 +205,28 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         let iroh = IrohEndpoint::bind(ep_cfg)
             .await
             .context("failed to start iroh endpoint")?;
-        let runtime = BundleRuntime::new(local_id, iroh.clone(), store, guard, registry);
-        let cancel = CancellationToken::new();
-        runtime.spawn_background_tasks(cancel.clone());
+        let runtime =
+            BundleRuntime::with_dns(local_id, iroh.clone(), store, guard, registry, dns_catalog);
+        runtime.spawn_background_tasks(bg_cancel.clone());
         let transport = build_guarded_external_transport(&iroh, runtime.clone());
         let et_config = node_cfg.to_bundle_easytier_config(local_id, &resolved);
-        (
-            iroh,
-            et_config,
-            transport,
-            has_relays,
-            Some((cancel, runtime)),
-        )
+        (iroh, et_config, transport, has_relays, Some(runtime))
     } else {
         let virtual_ipv4 = node_cfg.virtual_ipv4.expect("validated static config");
+        if let Some(dns_addr) = node_cfg.dns_listen_addr {
+            let catalog = DnsCatalogHandle::new(DnsCatalog::from_entries([(
+                node_cfg.hostname.clone(),
+                virtual_ipv4.address(),
+            )]));
+            let dns_server =
+                MeshDnsServer::bind(dns_addr, node_cfg.dns_tld.clone(), catalog).await?;
+            tracing::info!(
+                listen = %dns_server.local_addr(),
+                tld = %dns_server.tld(),
+                "starting static-mode mesh DNS responder"
+            );
+            dns_server.spawn(bg_cancel.clone());
+        }
         tracing::info!(
             hostname = %node_cfg.hostname,
             endpoint_id = %local_id,
@@ -228,7 +267,7 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         .await
         .context("failed to start EasyTier instance")?;
 
-    if let Some((_, ref runtime)) = bg_cancel {
+    if let Some(ref runtime) = bundle_runtime {
         runtime.spawn_gossip_to_peers();
     }
 
@@ -240,9 +279,7 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
     wait_for_shutdown_signal().await?;
     tracing::info!("shutdown signal received, stopping irohnet...");
 
-    if let Some((cancel, _)) = bg_cancel {
-        cancel.cancel();
-    }
+    bg_cancel.cancel();
     instance.stop().await;
     iroh.close().await;
     drop(device_key);
