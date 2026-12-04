@@ -1,349 +1,172 @@
-# EasyTier
+# irohnet
 
-[![Github release](https://img.shields.io/github/v/tag/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/releases)
-[![GitHub](https://img.shields.io/github/license/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/blob/main/LICENSE)
-[![GitHub last commit](https://img.shields.io/github/last-commit/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/commits/main)
-[![GitHub issues](https://img.shields.io/github/issues/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/issues)
-[![GitHub Core Actions](https://github.com/EasyTier/EasyTier/actions/workflows/core.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/core.yml)
-[![GitHub GUI Actions](https://github.com/EasyTier/EasyTier/actions/workflows/gui.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/gui.yml)
-[![GitHub Test Actions](https://github.com/EasyTier/EasyTier/actions/workflows/test.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/test.yml)
-[<img src="https://devin.ai/assets/askdeepwiki.png" alt="Ask DeepWiki" height="20"/>](https://deepwiki.com/EasyTier/EasyTier)
+A private, deny-by-default mesh VPN for macOS and Linux built by pairing
+[EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.1`) for TUN/utun,
+routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
+(`v1.6.0`) as a native QUIC peer transport and an admin-signed trust boundary.
 
-[简体中文](/README_CN.md) | [English](/README.md)
+## Why irohnet
 
-> ✨ A simple, secure, decentralized virtual private network solution powered by Rust and Tokio
+- **Deny-by-default identity & policy:** Every device is identified by an
+  Ed25519 iroh endpoint key (`0600` key file). Membership, static virtual IPv4
+  addresses, port policy, subnet routes, and exit-node grants are carried in a
+  single offline-admin-signed bundle with persisted monotonic serial
+  anti-rollback.
+- **Fail-closed mesh guard:** EasyTier's peer layer is not used as a trust
+  boundary. `MeshGuard` inside `easytier-iroh` enforces WireGuard-style
+  cryptokey routing (source/destination IP bound to the proven remote Ed25519
+  key), packet-type allowlisting, fragment rejection, deny-by-default port
+  policy with bounded stateful reply tracking, and immediate live peer
+  revocation (`irohnet/bundle/1` gossip + QUIC close `0x1003`).
+- **Private NAT traversal & relay:** Uses `iroh` `presets::Minimal` — zero n0
+  DNS/pkarr discovery and zero default public relays. Direct UDP hole punching
+  works across NAT/CGNAT, with a self-hosted `iroh-relay 1.6.0` fallback
+  enforcing `iroh-relay-v3`, `[access] allowlist`, and rate limits.
+- **Coexists cleanly with Tailscale:** Uses `10.77.0.0/16` (configurable),
+  excludes Tailscale CIDRs (`100.64.0.0/10`) from iroh underlay path selection,
+  and runs an authoritative loopback `.mesh` DNS responder on port `10053`
+  paired with macOS `/etc/resolver/mesh` without touching `100.100.100.100`.
 
-<p align="center">
-<img src="assets/config-page.png" width="300" alt="config page">
-<img src="assets/running-page.png" width="300" alt="running page">
-</p>
+## Architecture
 
-📚 **[Full Documentation](https://easytier.cn/en/)** | 🖥️ **[Web Console](https://easytier.cn/web)** | 📝 **[Download Releases](https://github.com/EasyTier/EasyTier/releases)** | **[Nightly](https://github.com/EasyTier/EasyTier/releases/tag/nightly)** | 🧩 **[Third Party Tools](https://easytier.cn/en/guide/installation_gui.html#third-party-graphical-interfaces)** | ❤️ **[Sponsor](#sponsor)**
+- **`easytier-core` / `easytier` (minimal upstream seam):** Generic
+  `NativeExternalTransport` listener/connector seam and an
+  `AllowedTunnelTypes` admission gate (`["iroh"]` in mesh mode). Upstream
+  EasyTier behavior is unchanged when no external transport is registered; all
+  2089 upstream tests pass.
+- **`easytier-iroh/` (new workspace crate & `irohnet` binary):**
+  - `key_store` — `0600` device/admin Ed25519 keys with `fstat` checks and
+    exclusive daemon lock.
+  - `endpoint` / `path_selector` / `admission` — `presets::Minimal` iroh
+    endpoint, `MeshPathSelector` (prevents TUN-in-TUN loops and Tailscale
+    piggybacking), and `EndpointHooks` peer allowlist.
+  - `framing` / `tunnel` / `listener` / `connector` — EasyTier `Tunnel` over
+    iroh QUIC datagrams with lazy unidirectional stream fallback for packets
+    above path `max_datagram_size()`.
+  - `bundle` / `bundle_store` / `bundle_sync` / `registry` — strict Ed25519
+    signed bundles, `.serial` anti-rollback persistence, `irohnet/bundle/1`
+    gossip, and live connection revocation.
+  - `policy` / `conntrack` / `packet_parse` / `guard` — deny-by-default
+    evaluator, bounded reply tracker, strict IPv4/L4 parser, and per-tunnel
+    fail-closed guard.
+  - `dns` — signed-bundle authoritative loopback DNS responder (`<name>.mesh`
+    `A`/`AAAA`/`PTR`).
 
-## Features
-
-### Core Features
-
-- 🔒 **Decentralized**: Nodes are equal and independent, no centralized services required  
-- 🚀 **Easy to Use**: Multiple operation methods via web, client, and command line  
-- 🌍 **Cross-Platform**: Supports Win/MacOS/Linux/FreeBSD/Android and X86/ARM/MIPS architectures  
-- 🔐 **Secure**: AES-GCM or WireGuard encryption, prevents man-in-the-middle attacks  
-
-### Advanced Capabilities
-
-- 🔌 **Efficient NAT Traversal**: Supports UDP and IPv6 traversal, works with NAT4-NAT4 networks  
-- 🌐 **Subnet Proxy**: Nodes can share subnets for other nodes to access  
-- 🔄 **Intelligent Routing**: Latency priority and automatic route selection for best network experience  
-- ⚡ **High Performance**: Zero-copy throughout the entire link, supports TCP/UDP/WSS/WG protocols  
-
-### Network Optimization
-
-- 📊 **UDP Loss Resistance**: KCP/QUIC proxy optimizes latency and bandwidth in high packet loss environments  
-- 🔧 **Web Management**: Easy configuration and monitoring through web interface  
-- 🛠️ **Zero Config**: Simple deployment with statically linked executables  
+See [docs/ARCHITECTURE-NOTES.md](docs/ARCHITECTURE-NOTES.md) and
+[SECURITY.md](SECURITY.md) for the full design, call graphs, and threat model.
 
 ## Quick Start
 
-### 📥 Installation
+Requires Rust `1.95` (pinned by [rust-toolchain.toml](rust-toolchain.toml)).
 
-Choose the installation method that best suits your needs:
-
-Linux (Recommended):
-```bash
-curl -fsSL "https://github.com/EasyTier/EasyTier/blob/main/script/install.sh?raw=true" | sudo bash -s install
+```sh
+cargo build --release -p easytier-iroh --bin irohnet
 ```
 
-Homebrew (MacOS/Linux):
-```bash
-brew tap brewforge/chinese
-brew install --cask easytier-gui
+### 1. Create an offline admin key (keep off mesh nodes)
+
+```sh
+irohnet bundle keygen --out admin.key
+# Prints admin_pubkey: <ADMIN_PUBKEY> and writes admin.pub
 ```
 
-Windows (Recommended, run with administrator privileges):
-```powershell
-irm "https://github.com/EasyTier/EasyTier/blob/main/script/install.ps1?raw=true" | iex
+### 2. Initialize each device key
+
+```sh
+sudo irohnet init --key /etc/irohnet/device.key
+# Prints endpoint_id: <DEVICE_ENDPOINT_ID>
 ```
 
-Install via cargo (Latest development version): 
-```bash
-cargo install --git https://github.com/EasyTier/EasyTier.git easytier
+### 3. Author and sign the mesh bundle
+
+Create `bundle.toml`:
+
+```toml
+version = 1
+serial = 1
+network_name = "irohnet"
+subnet = "10.77.0.0/16"
+relay_urls = ["https://relay.example.com/"]
+
+[[devices]]
+name = "mac-arm"
+endpoint_id = "<ARM_ENDPOINT_ID>"
+ipv4 = "10.77.0.1"
+tags = ["workstations"]
+
+[[devices]]
+name = "mac-intel"
+endpoint_id = "<INTEL_ENDPOINT_ID>"
+ipv4 = "10.77.0.2"
+tags = ["workstations"]
+
+[[policy.rules]]
+src = ["tag:workstations"]
+dst = ["tag:workstations"]
+proto = "tcp"
+ports = [22, 5900]
+
+[[policy.rules]]
+src = ["*"]
+dst = ["*"]
+proto = "icmp"
 ```
 
-Install prebuilt CLI tools with [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) (specify an existing release version):
-```bash
-cargo binstall --git https://github.com/EasyTier/EasyTier.git --version 2.6.4 easytier
+Sign and verify offline:
+
+```sh
+irohnet bundle sign --admin-key admin.key --in bundle.toml --out bundle.signed
+irohnet bundle verify --admin-pubkey "$(cat admin.pub)" --in bundle.signed
 ```
 
-This installs `easytier-core` and `easytier-cli` using the repository's metadata, independently of crates.io publication. On Windows, also copy the DLL and driver files from the matching release ZIP beside the installed binaries; binstall only installs executables.
+### 4. Configure and start each node
 
-[Install pre-built binary](https://github.com/EasyTier/EasyTier/releases) (Recommended, All platforms supported)
+Create `/etc/irohnet/node.toml`:
 
-For a smaller executable, try [easytier-mini](https://github.com/EasyTier/easytier-mini), which supports basic TCP/UDP networking. See its documentation for supported features and usage.
-
-[Install via Docker](https://easytier.cn/en/guide/installation.html#installation-methods)
-
-[Install OpenWrt ipk package](https://github.com/EasyTier/luci-app-easytier)
-
-Additional steps:
-
-[One-Click Register Service](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) (Automatically start when the system boots and run in the background)
-
-### 🚀 Basic Usage
-
-#### Quick Networking with Shared Nodes
-
-EasyTier supports quick networking using shared public nodes. When you don't have a public IP, you can use the free shared nodes provided by the EasyTier community. Nodes will automatically attempt NAT traversal and establish P2P connections. When P2P fails, data will be relayed through shared nodes.
-
-When using shared nodes, each node entering the network needs to provide the same `--network-name` and `--network-secret` parameters as the unique identifier of the network.
-
-Taking two nodes as an example (Please use more complex network name to avoid conflicts):
-
-1. Run on Node A:
-
-```bash
-# Run with administrator privileges
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<SharedNodeIP>:11010
+```toml
+key_path = "/etc/irohnet/device.key"
+admin_pubkey = "<ADMIN_PUBKEY>"
+bundle_path = "/etc/irohnet/bundle.signed"
+require_relay_v3 = true
+exclude_cidrs = ["100.64.0.0/10"]
+dns_listen_addr = "127.0.0.1:10053"
+dns_tld = "mesh"
 ```
 
-2. Run on Node B:
+Inspect and run:
 
-```bash
-# Run with administrator privileges
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<SharedNodeIP>:11010
+```sh
+irohnet info --config /etc/irohnet/node.toml
+sudo irohnet up --config /etc/irohnet/node.toml
 ```
 
-After successful execution, you can check the network status using `easytier-cli`:
+### 5. Optional guides
 
-```text
-| ipv4         | hostname       | cost  | lat_ms | loss_rate | rx_bytes | tx_bytes | tunnel_proto | nat_type | id         | version         |
-| ------------ | -------------- | ----- | ------ | --------- | -------- | -------- | ------------ | -------- | ---------- | --------------- |
-| 10.126.126.1 | abc-1          | Local | *      | *         | *        | *        | udp          | FullCone | 439804259  | 2.6.2-70e69a38~ |
-| 10.126.126.2 | abc-2          | p2p   | 3.452  | 0         | 17.33 kB | 20.42 kB | udp          | FullCone | 390879727  | 2.6.2-70e69a38~ |
-|              | PublicServer_a | p2p   | 27.796 | 0.000     | 50.01 kB | 67.46 kB | tcp          | Unknown  | 3771642457 | 2.6.2-70e69a38~ |
+- **Self-hosted relay:** [docs/RELAY.md](docs/RELAY.md) and [deploy/relay/](deploy/relay/)
+- **Mesh DNS (`<name>.mesh` via `/etc/resolver/mesh`):** [docs/DNS.md](docs/DNS.md) (`irohnet dns resolver-config --config /etc/irohnet/node.toml`)
+- **Subnet routes & exit nodes:** [docs/ROUTES.md](docs/ROUTES.md)
+- **Security model & fuzzing:** [SECURITY.md](SECURITY.md) and [fuzz/](fuzz/)
+
+## Testing
+
+```sh
+# Unit + integration tests (macOS and Linux):
+cargo test -p easytier-iroh
+
+# Lint & formatting:
+cargo fmt --all -- --check
+cargo clippy -p easytier-iroh --all-targets --no-deps -- -D warnings
+
+# Fuzzing (requires nightly + cargo-fuzz):
+cargo +nightly fuzz run framing -- -max_total_time=60
+cargo +nightly fuzz run bundle -- -max_total_time=60
+cargo +nightly fuzz run policy -- -max_total_time=60
 ```
 
-You can test connectivity between nodes:
-
-```bash
-# Test connectivity
-ping 10.126.126.1
-ping 10.126.126.2
-```
-
-Note: If you cannot ping through, it may be that the firewall is blocking incoming traffic. Please turn off the firewall or add allow rules.
-
-To improve availability, you can connect to multiple shared nodes simultaneously:
-
-```bash
-# Connect to multiple shared nodes
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<SharedNodeIP1>:11010 -p udp://<SharedNodeIP2>:11010
-```
-
-Once your network is set up successfully, you can easily configure it to start automatically on system boot. Refer to the [One-Click Register Service guide](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) for step-by-step instructions on registering EasyTier as a system service.
-
-#### Decentralized Networking
-
-EasyTier is fundamentally decentralized, with no distinction between server and client. As long as one device can communicate with any node in the virtual network, it can join the virtual network. Here's how to set up a decentralized network:
-
-1. Start First Node (Node A):
-
-```bash
-# Start the first node
-sudo easytier-core -i 10.144.144.1
-```
-
-After startup, this node will listen on the following ports by default:
-- TCP: 11010
-- UDP: 11010
-- WebSocket: 11011
-- WebSocket SSL: 11012
-- WireGuard: 11013
-
-2. Connect Second Node (Node B):
-
-```bash
-# Connect to the first node using its public IP
-sudo easytier-core -i 10.144.144.2 -p udp://FIRST_NODE_PUBLIC_IP:11010
-```
-
-3. Verify Connection:
-
-```bash
-# Test connectivity
-ping 10.144.144.2
-
-# View connected peers
-easytier-cli peer
-
-# View routing information
-easytier-cli route
-
-# View local node information
-easytier-cli node
-```
-
-For more nodes to join the network, they can connect to any existing node in the network using the `-p` parameter:
-
-```bash
-# Connect to any existing node using its public IP
-sudo easytier-core -i 10.144.144.3 -p udp://ANY_EXISTING_NODE_PUBLIC_IP:11010
-```
-
-### 🔍 Advanced Features
-
-#### Subnet Proxy
-
-Assuming the network topology is as follows, Node B wants to share its accessible subnet 10.1.1.0/24 with other nodes:
-
-```mermaid
-flowchart LR
-
-subgraph Node A Public IP 22.1.1.1
-nodea[EasyTier<br/>10.144.144.1]
-end
-
-subgraph Node B
-nodeb[EasyTier<br/>10.144.144.2]
-end
-
-id1[[10.1.1.0/24]]
-
-nodea <--> nodeb <-.-> id1
-```
-
-To share a subnet, add the `-n` parameter when starting EasyTier:
-
-```bash
-# Share subnet 10.1.1.0/24 with other nodes
-sudo easytier-core -i 10.144.144.2 -n 10.1.1.0/24
-```
-
-Subnet proxy information will automatically sync to each node in the virtual network, and each node will automatically configure the corresponding route. You can verify the subnet proxy setup:
-
-1. Check if the routing information has been synchronized (the proxy_cidrs column shows the proxied subnets):
-
-```bash
-# View routing information
-easytier-cli route
-```
-
-![Routing Information](/assets/image-3.png)
-
-2. Test if you can access nodes in the proxied subnet:
-
-```bash
-# Test connectivity to proxied subnet
-ping 10.1.1.2
-```
-
-#### WireGuard Integration
-
-EasyTier can act as a WireGuard server, allowing any device with a WireGuard client (including iOS and Android) to access the EasyTier network. Here's an example setup:
-
-```mermaid
-flowchart LR
-
-ios[[iPhone<br/>WireGuard Installed]]
-
-subgraph Node A Public IP 22.1.1.1
-nodea[EasyTier<br/>10.144.144.1]
-end
-
-subgraph Node B
-nodeb[EasyTier<br/>10.144.144.2]
-end
-
-id1[[10.1.1.0/24]]
-
-ios <-.-> nodea <--> nodeb <-.-> id1
-```
-
-1. Start EasyTier with WireGuard portal enabled:
-
-```bash
-# Register one WireGuard client as virtual peer 10.144.144.3
-sudo easytier-core -i 10.144.144.1 \
-  --network-secret portal-secret \
-  --vpn-portal wg://0.0.0.0:11013 \
-  --vpn-portal-private-key "$(wg genkey)" \
-  --vpn-portal-client phone=10.144.144.3
-```
-
-2. Get WireGuard client configuration:
-
-```bash
-# Get WireGuard client configuration
-easytier-cli vpn-portal
-```
-
-3. In the output configuration, replace a wildcard `Peer.Endpoint` with the
-   public IP/domain of your EasyTier node, then import it. `Interface.Address`
-   is local to that WireGuard client and may be changed to any IPv4 address;
-   EasyTier translates it to the registered virtual-peer address.
-
-#### Self-Hosted Public Shared Node
-
-You can run your own public shared node to help other nodes discover each other. A public shared node is just a regular EasyTier network (with same network name and secret) that other networks can connect to.
-
-To run a public shared node:
-
-```bash
-# No need to specify IPv4 address for public shared nodes
-sudo easytier-core --network-name mysharednode --network-secret mysharednode
-```
-
-## Related Projects
-
-- [ZeroTier](https://www.zerotier.com/): A global virtual network for connecting devices.
-- [TailScale](https://tailscale.com/): A VPN solution aimed at simplifying network configuration.
-
-### Contact Us
-
-- 💬 **[Telegram Group](https://t.me/easytier)**
-- 👥 **[QQ Group]**
-  - No.1 [949700262](https://qm.qq.com/q/wFoTUChqZW)
-  - No.2 [837676408](https://qm.qq.com/q/4V33DrfgHe)
-  - No.3 [957189589](https://qm.qq.com/q/YNyTQjwlai)
-
-## License
-
-EasyTier is released under the [LGPL-3.0](https://github.com/EasyTier/EasyTier/blob/main/LICENSE).
-
-## Responsible Use
-
-Use EasyTier only for lawful purposes and in compliance with applicable laws
-and regulations. You are responsible for ensuring that you are authorized to
-connect to and administer the networks and devices involved.
-
-## Sponsor
-
-CDN acceleration and security protection for this project are sponsored by Tencent EdgeOne.
-
-<p align="center">
-  <a href="https://edgeone.ai/?from=github" target="_blank">
-    <img src="assets/edgeone.png" width="200" alt="EdgeOne Logo">
-  </a>
-</p>
-
-Special thanks to [Langlang Cloud](https://langlangy.cn/?i26c5a5)  and [RainCloud](https://www.rainyun.com/NjM0NzQ1_) for sponsoring our public servers.
-We also thank [Linfeng Cloud (林枫云)](https://www.dkdun.cn/aff/RZGBFYSW) for supporting EasyTier.
-
-<p align="center">
-<a href="https://langlangy.cn/?i26c5a5" target="_blank">
-<img src="assets/langlang.png" width="200">
-</a>
-<a href="https://langlangy.cn/?i26c5a5" target="_blank">
-<img src="assets/raincloud.png" width="200">
-</a>
-<a href="https://www.dkdun.cn/aff/RZGBFYSW" target="_blank">
-<img src="assets/linfengyun.png" width="200" alt="林枫云">
-</a>
-</p>
-
-
-If you find EasyTier helpful, please consider sponsoring us. Software development and maintenance require a lot of time and effort, and your sponsorship will help us better maintain and improve EasyTier.
-
-<p align="center">
-<img src="assets/wechat.png" width="200">
-<img src="assets/alipay.png" width="200">
-</p>
+## Upstream Relationship & License
+
+`irohnet` is forked from [EasyTier](https://github.com/EasyTier/EasyTier)
+`v2.7.1` and licensed under the same terms ([LICENSE](LICENSE)). The generic
+external-transport seam and `AllowedTunnelTypes` gate in `easytier-core` /
+`easytier` are kept dependency-free so they can be proposed upstream cleanly,
+while `easytier-iroh` and mesh policy/relay/DNS tooling live downstream here.
