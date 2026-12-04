@@ -1,0 +1,212 @@
+//! External listener factory and [`SocketListener`] for incoming `iroh://`
+//! peer connections.
+
+use std::sync::Arc;
+
+use anyhow::{bail, ensure};
+use async_trait::async_trait;
+use easytier::instance::external_transport::NativeAcceptedTransport;
+use easytier_core::{
+    listener::{ExternalListenerFactory, ExternalListenerRequest},
+    socket::SocketListener,
+    tunnel::Tunnel,
+};
+use iroh::Endpoint;
+use tokio::sync::{Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use crate::{PEER_ALPN, SCHEME, endpoint_url, parse_endpoint_url, tunnel::IrohTunnel};
+
+/// Maximum concurrent in-flight QUIC handshakes accepted by one listener.
+const MAX_CONCURRENT_HANDSHAKES: usize = 32;
+
+/// Bounded buffer of completed tunnels waiting to be handed to EasyTier.
+const ACCEPTED_QUEUE_CAPACITY: usize = 32;
+
+/// Registers the `iroh` scheme with EasyTier's native external listener seam.
+#[derive(Debug, Clone)]
+pub struct IrohListenerFactory {
+    endpoint: Endpoint,
+}
+
+impl IrohListenerFactory {
+    pub fn new(endpoint: Endpoint) -> Self {
+        Self { endpoint }
+    }
+}
+
+impl ExternalListenerFactory<NativeAcceptedTransport> for IrohListenerFactory {
+    fn supports_scheme(&self, scheme: &str) -> bool {
+        scheme == SCHEME
+    }
+
+    fn create(
+        &self,
+        request: ExternalListenerRequest,
+    ) -> Box<dyn SocketListener<Accepted = NativeAcceptedTransport>> {
+        Box::new(IrohSocketListener {
+            endpoint: self.endpoint.clone(),
+            local_url: request.url,
+            accepted_rx: None,
+            cancel: CancellationToken::new(),
+        })
+    }
+}
+
+#[derive(Debug)]
+struct IrohSocketListener {
+    endpoint: Endpoint,
+    local_url: Url,
+    accepted_rx: Option<mpsc::Receiver<Box<dyn Tunnel>>>,
+    cancel: CancellationToken,
+}
+
+impl Drop for IrohSocketListener {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+#[async_trait]
+impl SocketListener for IrohSocketListener {
+    type Accepted = NativeAcceptedTransport;
+
+    async fn listen(&mut self) -> anyhow::Result<()> {
+        let requested_id = parse_endpoint_url(&self.local_url)?;
+        let actual_id = self.endpoint.id();
+        ensure!(
+            requested_id == actual_id,
+            "iroh listener URL {} does not match local endpoint ID {}",
+            self.local_url,
+            actual_id
+        );
+
+        let (tx, rx) = mpsc::channel(ACCEPTED_QUEUE_CAPACITY);
+        let cancel = self.cancel.clone();
+        let endpoint = self.endpoint.clone();
+        tokio::spawn(accept_loop(endpoint, tx, cancel));
+        self.accepted_rx = Some(rx);
+        Ok(())
+    }
+
+    async fn accept(&mut self) -> anyhow::Result<Self::Accepted> {
+        let Some(rx) = self.accepted_rx.as_mut() else {
+            bail!("iroh listener accept called before listen");
+        };
+        let Some(tunnel) = rx.recv().await else {
+            bail!("iroh listener closed");
+        };
+        Ok(NativeAcceptedTransport::Tunnel {
+            tunnel,
+            local_url: self.local_url.clone(),
+        })
+    }
+
+    fn local_url(&self) -> Url {
+        self.local_url.clone()
+    }
+}
+
+async fn accept_loop(
+    endpoint: Endpoint,
+    tx: mpsc::Sender<Box<dyn Tunnel>>,
+    cancel: CancellationToken,
+) {
+    let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HANDSHAKES));
+    let local_id = endpoint.id();
+
+    loop {
+        let incoming = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
+        };
+
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            tracing::warn!("refusing incoming iroh connection: handshake limit reached");
+            incoming.refuse();
+            continue;
+        };
+
+        let tx = tx.clone();
+        let cancel = cancel.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let conn = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                res = incoming => match res {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        tracing::debug!(%err, "ignoring failed or rejected incoming iroh connection");
+                        return;
+                    }
+                },
+            };
+
+            if conn.alpn() != PEER_ALPN {
+                tracing::debug!(
+                    remote = %conn.remote_id().fmt_short(),
+                    alpn = %String::from_utf8_lossy(conn.alpn()),
+                    "ignoring incoming iroh connection with unexpected ALPN"
+                );
+                return;
+            }
+
+            let remote_url = endpoint_url(conn.remote_id());
+            let tunnel: Box<dyn Tunnel> = Box::new(IrohTunnel::new(conn, local_id, remote_url));
+            let _ = tx.send(tunnel).await;
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iroh::SecretKey;
+
+    use super::*;
+    use crate::endpoint::{IrohEndpoint, IrohEndpointConfig};
+
+    #[tokio::test]
+    async fn factory_supports_only_iroh_scheme_and_checks_local_id() {
+        let ep = IrohEndpoint::bind(IrohEndpointConfig {
+            secret_key: SecretKey::generate(),
+            relay_urls: Vec::new(),
+            peers: Vec::new(),
+            bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+            disable_ip_transports: false,
+            excluded_ipv4_cidrs: Vec::new(),
+            extra_alpns: Vec::new(),
+        })
+        .await
+        .unwrap();
+
+        let factory = IrohListenerFactory::new(ep.endpoint().clone());
+        assert!(factory.supports_scheme(SCHEME));
+        assert!(!factory.supports_scheme("tcp"));
+        assert!(!factory.supports_scheme("quic"));
+
+        // Listening on a different endpoint ID must be rejected.
+        let wrong_id = SecretKey::generate().public();
+        let mut wrong_listener = factory.create(ExternalListenerRequest {
+            url: endpoint_url(wrong_id),
+            socket_context: Default::default(),
+        });
+        assert!(wrong_listener.listen().await.is_err());
+
+        // Listening on own endpoint ID succeeds.
+        let mut ok_listener = factory.create(ExternalListenerRequest {
+            url: endpoint_url(ep.id()),
+            socket_context: Default::default(),
+        });
+        ok_listener.listen().await.unwrap();
+        assert_eq!(ok_listener.local_url(), endpoint_url(ep.id()));
+
+        drop(ok_listener);
+        ep.close().await;
+    }
+}
