@@ -3,11 +3,12 @@
 //!
 //! Uses a single unidirectional QUIC stream per direction (keeping
 //! `MAX_CONCURRENT_BIDI_STREAMS = 0`) carrying a `u32` BE length-prefixed
-//! signed bundle capped at [`MAX_BUNDLE_BYTES`] before allocation.
+//! signed bundle capped at [`MAX_BUNDLE_BYTES`] and read incrementally in
+//! bounded chunks.
 
 use std::{
     collections::HashSet,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, SystemTime},
 };
 
@@ -16,6 +17,7 @@ use iroh::{
     EndpointId,
     endpoint::{Connection, RecvStream, SendStream, VarInt},
 };
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -28,13 +30,18 @@ use crate::{
     registry::ConnectionRegistry,
 };
 
-const SYNC_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const DISK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const PERIODIC_GOSSIP_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_CONCURRENT_INCOMING_SYNCS: usize = 16;
+const MAX_CONCURRENT_OUTBOUND_SYNCS: usize = 8;
+const BUNDLE_READ_CHUNK_BYTES: usize = 16 * 1024;
 const CODE_SYNC_DONE: VarInt = VarInt::from_u32(0);
+const CODE_SYNC_BUSY: VarInt = VarInt::from_u32(0x1004);
 
-/// Coordinates live bundle verification, policy updates, peer allowlist
-/// replacement, connection revocation, and `irohnet/bundle/1` peer gossip.
+/// Coordinates live bundle verification, serialized monotonic policy updates,
+/// peer allowlist replacement, connection revocation, and `irohnet/bundle/1`
+/// peer gossip.
 #[derive(Debug)]
 pub struct BundleRuntime {
     local_id: EndpointId,
@@ -43,6 +50,14 @@ pub struct BundleRuntime {
     guard: Arc<MeshGuard>,
     registry: Arc<ConnectionRegistry>,
     dns_catalog: Option<DnsCatalogHandle>,
+    /// Serializes runtime application and stores the highest applied bundle serial
+    /// so concurrent updates can never roll back allowlist, policy, or DNS state.
+    applied_serial: Mutex<u64>,
+    incoming_sem: Arc<Semaphore>,
+    incoming_peers: Mutex<HashSet<EndpointId>>,
+    outbound_sem: Arc<Semaphore>,
+    outbound_peers: Mutex<HashSet<EndpointId>>,
+    cancel: CancellationToken,
 }
 
 impl BundleRuntime {
@@ -64,6 +79,7 @@ impl BundleRuntime {
         registry: Arc<ConnectionRegistry>,
         dns_catalog: Option<DnsCatalogHandle>,
     ) -> Arc<Self> {
+        let initial_serial = store.current().serial();
         Arc::new(Self {
             local_id,
             iroh,
@@ -71,6 +87,12 @@ impl BundleRuntime {
             guard,
             registry,
             dns_catalog,
+            applied_serial: Mutex::new(initial_serial),
+            incoming_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_INCOMING_SYNCS)),
+            incoming_peers: Mutex::new(HashSet::new()),
+            outbound_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_OUTBOUND_SYNCS)),
+            outbound_peers: Mutex::new(HashSet::new()),
+            cancel: CancellationToken::new(),
         })
     }
 
@@ -86,15 +108,45 @@ impl BundleRuntime {
         &self.registry
     }
 
-    /// Applies a newly verified bundle atomically to the allowlist, lookup
-    /// table, mesh guard, and live connection registry.
+    /// Applies the store's latest verified bundle monotonically under `applied_serial`
+    /// so concurrent callers can never overwrite a newer bundle with an older one.
+    pub fn apply_latest_from_store(&self) -> anyhow::Result<bool> {
+        let mut last_applied = self
+            .applied_serial
+            .lock()
+            .expect("applied_serial lock poisoned");
+        let latest = self.store.current();
+        if latest.serial() <= *last_applied {
+            return Ok(false);
+        }
+        self.apply_verified_bundle_locked(&latest)?;
+        *last_applied = latest.serial();
+        Ok(true)
+    }
+
+    /// Applies a newly verified bundle monotonically to the allowlist, lookup
+    /// table, mesh guard, DNS catalog, and live connection registry.
     pub fn apply_verified_bundle(&self, bundle: &SignedBundle) -> anyhow::Result<()> {
+        let mut last_applied = self
+            .applied_serial
+            .lock()
+            .expect("applied_serial lock poisoned");
+        if bundle.serial() <= *last_applied {
+            return Ok(());
+        }
+        self.apply_verified_bundle_locked(bundle)?;
+        *last_applied = bundle.serial();
+        Ok(())
+    }
+
+    fn apply_verified_bundle_locked(&self, bundle: &SignedBundle) -> anyhow::Result<()> {
         let payload = bundle.payload();
         let compiled = Arc::new(CompiledPolicy::compile(payload)?);
         let local_present = payload.device_by_id(&self.local_id).is_some();
 
         if !local_present {
             self.iroh.allowlist().replace(std::iter::empty());
+            self.iroh.sync_peers(&payload.relay_urls, &[]);
             self.guard.update_policy(compiled);
             if let Some(ref dns) = self.dns_catalog {
                 dns.update(DnsCatalog::default());
@@ -125,6 +177,8 @@ impl BundleRuntime {
             })
             .collect();
 
+        // Update allowlist BEFORE retaining connections so `ConnectionRegistry::register`
+        // can never admit a revoked peer racing with `retain_allowed`.
         self.iroh.allowlist().replace(allowed.iter().copied());
         self.iroh.sync_peers(&payload.relay_urls, &peer_hints);
         self.guard.update_policy(compiled);
@@ -143,21 +197,73 @@ impl BundleRuntime {
     }
 
     /// Handles an incoming `irohnet/bundle/1` connection from an allowed peer.
+    /// Bounded globally and per-peer to prevent concurrent sync DoS.
     pub async fn handle_incoming(self: Arc<Self>, conn: Connection) {
         let remote = conn.remote_id();
-        let our_bytes = self.store.current().raw_bytes().to_vec();
-
-        let send_task = send_bundle_stream(&conn, &our_bytes);
-        let recv_task = recv_bundle_stream(&conn);
-        let (send_res, recv_res) = tokio::join!(send_task, recv_task);
-
-        if let Err(err) = send_res {
-            tracing::debug!(remote = %remote.fmt_short(), %err, "failed sending bundle on incoming sync");
+        if !self.iroh.allowlist().is_allowed(&remote) {
+            conn.close(CODE_SYNC_BUSY, b"peer not allowed");
+            return;
         }
-        match recv_res {
-            Ok(peer_bytes) => self.ingest_peer_bundle(remote, &peer_bytes),
-            Err(err) => {
-                tracing::debug!(remote = %remote.fmt_short(), %err, "failed reading bundle on incoming sync");
+        let Ok(_permit) = self.incoming_sem.clone().try_acquire_owned() else {
+            conn.close(CODE_SYNC_BUSY, b"sync busy");
+            return;
+        };
+        let inserted = self
+            .incoming_peers
+            .lock()
+            .expect("incoming_peers lock poisoned")
+            .insert(remote);
+        if !inserted {
+            conn.close(CODE_SYNC_BUSY, b"peer sync already in flight");
+            return;
+        }
+        struct PeerGuard<'a> {
+            set: &'a Mutex<HashSet<EndpointId>>,
+            peer: EndpointId,
+        }
+        impl Drop for PeerGuard<'_> {
+            fn drop(&mut self) {
+                self.set
+                    .lock()
+                    .expect("incoming_peers lock poisoned")
+                    .remove(&self.peer);
+            }
+        }
+        let _peer_guard = PeerGuard {
+            set: &self.incoming_peers,
+            peer: remote,
+        };
+
+        let our_bundle = self.store.current();
+        let exchange = async {
+            let send_task = send_bundle_stream(&conn, our_bundle.raw_bytes());
+            let recv_task = recv_bundle_stream(&conn);
+            tokio::join!(send_task, recv_task)
+        };
+
+        let res = tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => {
+                conn.close(CODE_SYNC_DONE, b"shutdown");
+                return;
+            }
+            timed = tokio::time::timeout(SYNC_TOTAL_TIMEOUT, exchange) => timed,
+        };
+
+        match res {
+            Ok((send_res, recv_res)) => {
+                if let Err(err) = send_res {
+                    tracing::debug!(remote = %remote.fmt_short(), %err, "failed sending bundle on incoming sync");
+                }
+                match recv_res {
+                    Ok(peer_bytes) => self.ingest_peer_bundle(remote, &peer_bytes),
+                    Err(err) => {
+                        tracing::debug!(remote = %remote.fmt_short(), %err, "failed reading bundle on incoming sync");
+                    }
+                }
+            }
+            Err(_) => {
+                tracing::debug!(remote = %remote.fmt_short(), "timed out handling incoming bundle sync");
             }
         }
         conn.close(CODE_SYNC_DONE, b"bundle sync done");
@@ -169,38 +275,87 @@ impl BundleRuntime {
         if peer_id == self.local_id || !self.iroh.allowlist().is_allowed(&peer_id) {
             return Ok(());
         }
-        let conn = tokio::time::timeout(
-            SYNC_IO_TIMEOUT,
-            self.iroh.endpoint().connect(peer_id, BUNDLE_ALPN),
-        )
-        .await
-        .context("timed out connecting for bundle sync")?
-        .with_context(|| {
-            format!(
-                "failed to connect for bundle sync to {}",
-                peer_id.fmt_short()
-            )
-        })?;
+        let exchange = async {
+            let conn = self
+                .iroh
+                .endpoint()
+                .connect(peer_id, BUNDLE_ALPN)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to connect for bundle sync to {}",
+                        peer_id.fmt_short()
+                    )
+                })?;
 
-        let our_bytes = self.store.current().raw_bytes().to_vec();
-        let (send_res, recv_res) = tokio::join!(
-            send_bundle_stream(&conn, &our_bytes),
-            recv_bundle_stream(&conn)
-        );
+            let our_bundle = self.store.current();
+            let (send_res, recv_res) = tokio::join!(
+                send_bundle_stream(&conn, our_bundle.raw_bytes()),
+                recv_bundle_stream(&conn)
+            );
 
-        if let Ok(peer_bytes) = recv_res {
-            self.ingest_peer_bundle(peer_id, &peer_bytes);
+            if let Ok(peer_bytes) = recv_res {
+                self.ingest_peer_bundle(peer_id, &peer_bytes);
+            }
+            // Wait briefly for the responder to finish applying our bundle and close
+            // cleanly before tearing down the QUIC connection from our side.
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            conn.close(CODE_SYNC_DONE, b"bundle sync done");
+            send_res
+        };
+
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Ok(()),
+            timed = tokio::time::timeout(SYNC_TOTAL_TIMEOUT, exchange) => {
+                timed.context("timed out during bundle sync")?
+            }
         }
-        conn.close(CODE_SYNC_DONE, b"bundle sync done");
-        send_res
     }
 
-    /// Concurrently gossips the active signed bundle to all allowed peers.
+    /// Concurrently gossips the active signed bundle to all allowed peers
+    /// with per-peer deduplication and bounded concurrency.
     pub fn spawn_gossip_to_peers(self: &Arc<Self>) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
         let peers: Vec<EndpointId> = self.iroh.allowlist().snapshot().into_iter().collect();
         for peer_id in peers {
+            let inserted = self
+                .outbound_peers
+                .lock()
+                .expect("outbound_peers lock poisoned")
+                .insert(peer_id);
+            if !inserted {
+                continue;
+            }
             let rt = self.clone();
             tokio::spawn(async move {
+                struct OutboundGuard {
+                    rt: Arc<BundleRuntime>,
+                    peer: EndpointId,
+                }
+                impl Drop for OutboundGuard {
+                    fn drop(&mut self) {
+                        self.rt
+                            .outbound_peers
+                            .lock()
+                            .expect("outbound_peers lock poisoned")
+                            .remove(&self.peer);
+                    }
+                }
+                let _guard = OutboundGuard {
+                    rt: rt.clone(),
+                    peer: peer_id,
+                };
+                let permit = tokio::select! {
+                    biased;
+                    () = rt.cancel.cancelled() => return,
+                    p = rt.outbound_sem.clone().acquire_owned() => match p {
+                        Ok(p) => p,
+                        Err(_) => return,
+                    },
+                };
                 if let Err(err) = rt.sync_with_peer(peer_id).await {
                     tracing::debug!(
                         remote = %peer_id.fmt_short(),
@@ -208,12 +363,20 @@ impl BundleRuntime {
                         "bundle gossip to peer did not complete"
                     );
                 }
+                drop(permit);
             });
         }
     }
 
     /// Spawns background tasks for local bundle file reload and periodic gossip.
     pub fn spawn_background_tasks(self: &Arc<Self>, cancel: CancellationToken) {
+        let child_cancel = self.cancel.clone();
+        let parent_cancel = cancel.clone();
+        tokio::spawn(async move {
+            parent_cancel.cancelled().await;
+            child_cancel.cancel();
+        });
+
         let rt_disk = self.clone();
         let cancel_disk = cancel.clone();
         tokio::spawn(async move {
@@ -238,18 +401,18 @@ impl BundleRuntime {
 
     fn ingest_peer_bundle(self: &Arc<Self>, remote: EndpointId, peer_bytes: &[u8]) {
         match self.store.apply_network_bundle(peer_bytes) {
-            Ok(ApplyOutcome::Applied(new_bundle)) => {
-                if let Err(err) = self.apply_verified_bundle(&new_bundle) {
+            Ok(ApplyOutcome::Applied(new_bundle)) => match self.apply_latest_from_store() {
+                Ok(true) => self.spawn_gossip_to_peers(),
+                Ok(false) => {}
+                Err(err) => {
                     tracing::error!(
                         remote = %remote.fmt_short(),
                         serial = new_bundle.serial(),
                         %err,
                         "failed to apply verified bundle from peer"
                     );
-                    return;
                 }
-                self.spawn_gossip_to_peers();
-            }
+            },
             Ok(ApplyOutcome::AlreadyCurrent { .. }) => {}
             Ok(ApplyOutcome::RejectedRollback { current, offered }) => {
                 tracing::warn!(
@@ -282,21 +445,26 @@ async fn disk_watch_loop(rt: Arc<BundleRuntime>, cancel: CancellationToken) {
             _ = interval.tick() => {
                 let stamp = file_stamp(rt.store.bundle_path());
                 if stamp.is_some() && stamp != last_stamp {
-                    last_stamp = stamp;
                     match rt.store.reload_from_disk() {
-                        Ok(ApplyOutcome::Applied(new_bundle)) => {
-                            if let Err(err) = rt.apply_verified_bundle(&new_bundle) {
+                        Ok(ApplyOutcome::Applied(_)) => {
+                            last_stamp = stamp;
+                            if let Err(err) = rt.apply_latest_from_store() {
                                 tracing::error!(%err, "failed applying reloaded bundle from disk");
                             } else {
                                 rt.spawn_gossip_to_peers();
                             }
                         }
-                        Ok(ApplyOutcome::AlreadyCurrent { .. }) => {}
+                        Ok(ApplyOutcome::AlreadyCurrent { .. }) => {
+                            last_stamp = stamp;
+                        }
                         Ok(ApplyOutcome::RejectedRollback { current, offered }) => {
+                            last_stamp = stamp;
                             tracing::warn!(current, offered, "ignoring rollback bundle on disk");
                         }
                         Err(err) => {
-                            tracing::warn!(%err, "ignoring invalid bundle update on disk");
+                            // Do NOT advance `last_stamp` on transient/torn read errors so the
+                            // next tick retries once the file write completes.
+                            tracing::warn!(%err, "ignoring invalid bundle update on disk; will retry");
                         }
                     }
                 }
@@ -305,9 +473,41 @@ async fn disk_watch_loop(rt: Arc<BundleRuntime>, cancel: CancellationToken) {
     }
 }
 
-fn file_stamp(path: &std::path::Path) -> Option<(u64, Option<SystemTime>)> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
-    Some((meta.len(), meta.modified().ok()))
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(FileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
 }
 
 async fn send_bundle_stream(conn: &Connection, bytes: &[u8]) -> anyhow::Result<()> {
@@ -316,29 +516,26 @@ async fn send_bundle_stream(conn: &Connection, bytes: &[u8]) -> anyhow::Result<(
         "bundle size {} out of bounds",
         bytes.len()
     );
-    let mut stream: SendStream = tokio::time::timeout(SYNC_IO_TIMEOUT, conn.open_uni())
+    let mut stream: SendStream = conn
+        .open_uni()
         .await
-        .context("timed out opening bundle uni stream")?
         .context("failed to open bundle uni stream")?;
     let len_buf = (bytes.len() as u32).to_be_bytes();
-    tokio::time::timeout(SYNC_IO_TIMEOUT, async {
-        stream.write_all(&len_buf).await?;
-        stream.write_all(bytes).await?;
-        stream.finish()?;
-        Ok::<(), anyhow::Error>(())
-    })
-    .await
-    .context("timed out writing bundle stream")?
+    stream.write_all(&len_buf).await?;
+    stream.write_all(bytes).await?;
+    stream.finish()?;
+    // Wait until the peer acknowledges the full stream + FIN so a subsequent
+    // `conn.close()` never truncates delivery of our bundle.
+    let _ = stream.stopped().await;
+    Ok(())
 }
 
 async fn recv_bundle_stream(conn: &Connection) -> anyhow::Result<Vec<u8>> {
-    let mut stream: RecvStream = tokio::time::timeout(SYNC_IO_TIMEOUT, conn.accept_uni())
+    let mut stream: RecvStream = conn
+        .accept_uni()
         .await
-        .context("timed out waiting for peer bundle stream")?
         .context("failed to accept peer bundle stream")?;
-    tokio::time::timeout(SYNC_IO_TIMEOUT, read_bundle_frame(&mut stream))
-        .await
-        .context("timed out reading peer bundle frame")?
+    read_bundle_frame(&mut stream).await
 }
 
 async fn read_bundle_frame(stream: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
@@ -352,10 +549,23 @@ async fn read_bundle_frame(stream: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
         (1..=MAX_BUNDLE_BYTES).contains(&len),
         "peer offered bundle length {len} outside 1..={MAX_BUNDLE_BYTES}"
     );
-    let mut buf = vec![0u8; len];
-    stream
-        .read_exact(&mut buf)
-        .await
-        .context("failed reading bundle payload bytes")?;
+    // Read incrementally in bounded chunks so a 4-byte length prefix cannot trigger
+    // a 256 KiB heap allocation before payload bytes actually arrive.
+    let mut buf = Vec::with_capacity(len.min(BUNDLE_READ_CHUNK_BYTES));
+    let mut scratch = [0u8; BUNDLE_READ_CHUNK_BYTES];
+    while buf.len() < len {
+        let want = (len - buf.len()).min(scratch.len());
+        match stream
+            .read(&mut scratch[..want])
+            .await
+            .context("failed reading bundle payload bytes")?
+        {
+            Some(0) | None => anyhow::bail!(
+                "truncated bundle payload: expected {len} bytes, got {}",
+                buf.len()
+            ),
+            Some(n) => buf.extend_from_slice(&scratch[..n]),
+        }
+    }
     Ok(buf)
 }

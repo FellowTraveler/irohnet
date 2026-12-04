@@ -3,13 +3,14 @@
 
 use std::{
     fs::{self, File, OpenOptions},
-    io::{Read as _, Write as _},
+    io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
     sync::{Arc, RwLock},
 };
 
-use anyhow::{Context as _, ensure};
+use anyhow::{Context as _, bail, ensure};
 use iroh::PublicKey;
+use rand::RngCore as _;
 
 use crate::bundle::{MAX_BUNDLE_BYTES, SignedBundle};
 
@@ -39,6 +40,38 @@ impl BundleStore {
         let mut os = bundle_path.as_os_str().to_os_string();
         os.push(".serial");
         PathBuf::from(os)
+    }
+
+    /// Read-only inspection of `bundle_path` against `admin_pubkey` and any
+    /// persisted serial state file, without mutating disk (safe for `irohnet info`
+    /// and non-root callers while a daemon is running).
+    pub fn inspect(
+        admin_pubkey: PublicKey,
+        bundle_path: &Path,
+        serial_state_path: Option<&Path>,
+    ) -> anyhow::Result<SignedBundle> {
+        let default_serial;
+        let serial_path = match serial_state_path {
+            Some(p) => p,
+            None => {
+                default_serial = Self::default_serial_state_path(bundle_path);
+                &default_serial
+            }
+        };
+        let persisted_serial = read_serial_state(serial_path)?;
+        let raw = read_bounded_file(bundle_path, MAX_BUNDLE_BYTES)?;
+        let bundle = SignedBundle::verify_bytes(&raw, &admin_pubkey)
+            .with_context(|| format!("invalid signed bundle at {}", bundle_path.display()))?;
+
+        if let Some(min_serial) = persisted_serial {
+            ensure!(
+                bundle.serial() >= min_serial,
+                "refusing bundle rollback: {} has serial {} < persisted serial {min_serial}",
+                bundle_path.display(),
+                bundle.serial()
+            );
+        }
+        Ok(bundle)
     }
 
     /// Loads and verifies `bundle_path` against `admin_pubkey`, enforcing the
@@ -121,12 +154,14 @@ impl BundleStore {
             });
         }
 
-        // Advance the monotonic serial state file BEFORE updating the bundle file
-        // so a crash can never roll back to an older bundle.
-        write_serial_state(&self.serial_state_path, offered_serial)?;
+        // Persist and fsync the new bundle BEFORE advancing the serial state file so
+        // an ENOSPC or crash mid-update can never leave `.serial` ahead of `bundle.signed`
+        // and brick subsequent daemon startups. On crash between the two writes,
+        // `BundleStore::load` observes the newer `bundle.signed` and cleanly advances `.serial`.
         if persist_bundle_file {
             atomic_write(&self.bundle_path, candidate.raw_bytes())?;
         }
+        write_serial_state(&self.serial_state_path, offered_serial)?;
 
         let arc = Arc::new(candidate);
         *guard = arc.clone();
@@ -134,25 +169,31 @@ impl BundleStore {
     }
 }
 
-pub(crate) fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
+/// Reads a regular file with a strict upper bound before allocating memory.
+pub fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
     let file =
-        File::open(path).with_context(|| format!("failed to open bundle {}", path.display()))?;
+        File::open(path).with_context(|| format!("failed to open file {}", path.display()))?;
     let meta = file
         .metadata()
-        .with_context(|| format!("failed to stat bundle {}", path.display()))?;
+        .with_context(|| format!("failed to stat file {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "path {} is not a regular file",
+        path.display()
+    );
     ensure!(
         meta.len() <= max_bytes as u64,
-        "bundle {} size {} exceeds maximum {max_bytes} bytes",
+        "file {} size {} exceeds maximum {max_bytes} bytes",
         path.display(),
         meta.len()
     );
     let mut buf = Vec::with_capacity(meta.len() as usize);
     file.take((max_bytes as u64) + 1)
         .read_to_end(&mut buf)
-        .with_context(|| format!("failed to read bundle {}", path.display()))?;
+        .with_context(|| format!("failed to read file {}", path.display()))?;
     ensure!(
         buf.len() <= max_bytes,
-        "bundle {} exceeded maximum {max_bytes} bytes while reading",
+        "file {} exceeded maximum {max_bytes} bytes while reading",
         path.display()
     );
     Ok(buf)
@@ -162,8 +203,9 @@ fn read_serial_state(path: &Path) -> anyhow::Result<Option<u64>> {
     if !path.exists() {
         return Ok(None);
     }
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("failed to read serial state {}", path.display()))?;
+    let bytes = read_bounded_file(path, 64)?;
+    let raw = String::from_utf8(bytes)
+        .with_context(|| format!("corrupt UTF-8 in serial state {}", path.display()))?;
     let serial: u64 = raw
         .trim()
         .parse()
@@ -176,34 +218,103 @@ fn write_serial_state(path: &Path, serial: u64) -> anyhow::Result<()> {
     atomic_write(path, format!("{serial}\n").as_bytes())
 }
 
+/// Atomically writes `content` to `path` with mode `0644` (Unix) using a random
+/// `O_EXCL` temporary file in the same directory, `fsync` on both file and parent dir.
 pub fn atomic_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    let mut tmp_name = path.as_os_str().to_os_string();
-    tmp_name.push(format!(".tmp.{}", std::process::id()));
-    let tmp_path = PathBuf::from(tmp_name);
+    atomic_write_with_mode(path, content, 0o644)
+}
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp_path)
-        .with_context(|| format!("failed to open temp file {}", tmp_path.display()))?;
-    file.write_all(content)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("failed to write temp file {}", tmp_path.display()))?;
+/// Atomically writes `content` to `path` with explicit Unix file permissions `mode`.
+pub fn atomic_write_with_mode(path: &Path, content: &[u8], mode: u32) -> anyhow::Result<()> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)
+                .with_context(|| format!("failed to create directory {}", p.display()))?;
+            p
+        }
+        _ => Path::new("."),
+    };
+
+    let (mut file, tmp_path) = create_unique_temp_file(path, mode)?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(content)?;
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
 
-    fs::rename(&tmp_path, path).with_context(|| {
-        format!(
-            "failed to rename {} to {}",
-            tmp_path.display(),
-            path.display()
-        )
-    })?;
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to write temp file {}", tmp_path.display()));
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to rename {} to {}",
+                tmp_path.display(),
+                path.display()
+            )
+        });
+    }
+
+    // Best-effort parent directory fsync for crash durability.
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
     Ok(())
+}
+
+fn create_unique_temp_file(target: &Path, mode: u32) -> anyhow::Result<(File, PathBuf)> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    for _ in 0..16 {
+        let mut nonce = [0u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let suffix = encode_hex_bytes(&nonce);
+        let mut tmp_name = target.as_os_str().to_os_string();
+        tmp_name.push(format!(".tmp.{suffix}"));
+        let tmp_path = PathBuf::from(tmp_name);
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(mode);
+
+        match opts.open(&tmp_path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    file.set_permissions(fs::Permissions::from_mode(mode))
+                        .with_context(|| {
+                            format!("failed to set mode on temp file {}", tmp_path.display())
+                        })?;
+                }
+                return Ok((file, tmp_path));
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to create temp file {}", tmp_path.display()));
+            }
+        }
+    }
+    bail!(
+        "failed to allocate unique temp file for {}",
+        target.display()
+    )
+}
+
+fn encode_hex_bytes(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
 }

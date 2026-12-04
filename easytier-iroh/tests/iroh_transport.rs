@@ -329,14 +329,18 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
         iroh_a.clone(),
         store_a.clone(),
         Arc::new(MeshGuard::new(id_a, pol.clone())),
-        Arc::new(ConnectionRegistry::new()),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_a.allowlist().clone(),
+        )),
     );
     let rt_b = BundleRuntime::new(
         id_b,
         iroh_b.clone(),
         store_b.clone(),
         Arc::new(MeshGuard::new(id_b, pol)),
-        Arc::new(ConnectionRegistry::new()),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_b.allowlist().clone(),
+        )),
     );
 
     let node_a = NativeInstanceFactory::new(CoreProcessRuntime::new())

@@ -30,15 +30,16 @@ if [[ $EUID -ne 0 ]]; then
   exit 1
 fi
 
-if [[ -z "$SRC_BIN" || ! -x "$SRC_BIN" ]]; then
+if [[ -z "$SRC_BIN" || ! -f "$SRC_BIN" || ! -x "$SRC_BIN" ]]; then
   echo "error: set IROHNET_BIN to an executable irohnet binary" >&2
   exit 1
 fi
 
 install -d -m 0755 /usr/local/bin
-install -d -m 0755 "$CONFIG_DIR" "$LOG_DIR" /etc/newsyslog.d
+install -d -m 0755 -o root -g wheel "$CONFIG_DIR" /etc/newsyslog.d
+install -d -m 0750 -o root -g wheel "$LOG_DIR"
 install -m 0755 -o root -g wheel "$SRC_BIN" "$INSTALL_BIN"
-ln -sf "$INSTALL_BIN" "$MESHCTL_LINK"
+ln -sfn "$INSTALL_BIN" "$MESHCTL_LINK"
 
 if [[ ! -f "$CONFIG_DIR/device.key" ]]; then
   "$INSTALL_BIN" init --key "$CONFIG_DIR/device.key"
@@ -58,9 +59,13 @@ install -m 0644 -o root -g wheel "$SCRIPT_DIR/com.irohnet.daemon.plist" "$PLIST_
 install -m 0644 -o root -g wheel "$SCRIPT_DIR/irohnet.newsyslog.conf" "$NEWSYSLOG_DST"
 
 if [[ "$INSTALL_RESOLVER" -eq 1 ]]; then
-  install -d -m 0755 /etc/resolver
-  printf 'nameserver 127.0.0.1\nport 10053\n' > /etc/resolver/mesh
-  chmod 0644 /etc/resolver/mesh
+  install -d -m 0755 -o root -g wheel /etc/resolver
+  RESOLVER_TMP=$(mktemp /tmp/irohnet-resolver.XXXXXX)
+  trap 'rm -f "$RESOLVER_TMP"' EXIT
+  printf 'nameserver 127.0.0.1\nport 10053\n' > "$RESOLVER_TMP"
+  install -m 0644 -o root -g wheel "$RESOLVER_TMP" /etc/resolver/mesh
+  rm -f "$RESOLVER_TMP"
+  trap - EXIT
   echo "Installed /etc/resolver/mesh (127.0.0.1:10053)."
 fi
 

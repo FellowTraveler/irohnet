@@ -9,8 +9,8 @@ status_socket_path = "/var/run/irohnet.sock"
 # Require relay protocol v3 when relay_urls are configured in the signed bundle.
 require_relay_v3 = true
 
-# Prevent iroh underlay path selection from piggybacking on Tailscale's utun.
-exclude_cidrs = ["100.64.0.0/10"]
+# Prevent iroh underlay path selection from piggybacking on Tailscale's utun (IPv4 + IPv6).
+exclude_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
 
 # Authoritative loopback DNS for *.mesh (paired with /etc/resolver/mesh).
 dns_listen_addr = "127.0.0.1:10053"

@@ -260,26 +260,57 @@ async fn writer_loop(
 
         let stream = match fallback_stream.as_mut() {
             Some(stream) => stream,
-            None => match conn.open_uni().await {
-                Ok(stream) => {
-                    tracing::debug!(
-                        remote = %remote.fmt_short(),
-                        packet_len = wire.len(),
-                        max_datagram = ?conn.max_datagram_size(),
-                        "opening iroh uni stream fallback for oversized packet"
-                    );
-                    fallback_stream.insert(stream)
+            None => {
+                let open_res = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    timed = tokio::time::timeout(std::time::Duration::from_secs(10), conn.open_uni()) => timed,
+                };
+                match open_res {
+                    Ok(Ok(stream)) => {
+                        tracing::debug!(
+                            remote = %remote.fmt_short(),
+                            packet_len = wire.len(),
+                            max_datagram = ?conn.max_datagram_size(),
+                            "opening iroh uni stream fallback for oversized packet"
+                        );
+                        fallback_stream.insert(stream)
+                    }
+                    Ok(Err(err)) => {
+                        tracing::debug!(remote = %remote.fmt_short(), %err, "failed to open iroh fallback stream");
+                        cancel.cancel();
+                        conn.close(CODE_NORMAL_CLOSE, b"fallback open failed");
+                        break;
+                    }
+                    Err(_) => {
+                        tracing::warn!(remote = %remote.fmt_short(), "timed out opening iroh fallback stream");
+                        cancel.cancel();
+                        conn.close(CODE_NORMAL_CLOSE, b"fallback open timeout");
+                        break;
+                    }
                 }
-                Err(err) => {
-                    tracing::debug!(remote = %remote.fmt_short(), %err, "failed to open iroh fallback stream");
-                    break;
-                }
-            },
+            }
         };
 
-        if let Err(err) = write_stream_frame(stream, &wire).await {
-            tracing::debug!(remote = %remote.fmt_short(), %err, "iroh fallback stream write failed");
-            break;
+        let write_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            timed = tokio::time::timeout(std::time::Duration::from_secs(10), write_stream_frame(stream, &wire)) => timed,
+        };
+        match write_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::debug!(remote = %remote.fmt_short(), %err, "iroh fallback stream write failed");
+                cancel.cancel();
+                conn.close(CODE_NORMAL_CLOSE, b"fallback write failed");
+                break;
+            }
+            Err(_) => {
+                tracing::warn!(remote = %remote.fmt_short(), "timed out writing iroh fallback stream");
+                cancel.cancel();
+                conn.close(CODE_NORMAL_CLOSE, b"fallback write timeout");
+                break;
+            }
         }
     }
 }
@@ -364,8 +395,14 @@ async fn stream_reader_loop(
                         tracing::debug!(remote = %remote.fmt_short(), ?reason, "mesh guard dropped inbound stream packet");
                         continue;
                     }
-                    if recv_tx.send(Ok(packet)).await.is_err() {
-                        return;
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return,
+                        res = recv_tx.send(Ok(packet)) => {
+                            if res.is_err() {
+                                return;
+                            }
+                        }
                     }
                 }
                 Ok(None) => break,
@@ -375,6 +412,7 @@ async fn stream_reader_loop(
                         %err,
                         "closing iroh connection on stream framing violation"
                     );
+                    cancel.cancel();
                     conn.close(CODE_FRAME_VIOLATION, b"frame violation");
                     let _ = recv_tx.try_send(Err(TunnelError::InvalidPacket(err.to_string())));
                     return;

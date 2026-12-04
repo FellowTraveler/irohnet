@@ -63,7 +63,10 @@ impl ExternalTunnelConnector for IrohConnector {
             .with_context(|| format!("failed to connect to iroh peer {url}"))?;
 
         if let Some(ref reg) = self.registry {
-            reg.register(conn.clone());
+            ensure!(
+                reg.register(conn.clone()),
+                "peer {remote_id} was revoked during outbound connect"
+            );
         }
 
         // Pass the exact dialled URL as remote_addr so EasyTier's connector
@@ -96,7 +99,7 @@ mod tests {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
             require_relay_v3: false,
-            excluded_ipv4_cidrs: Vec::new(),
+            excluded_cidrs: Vec::new(),
             extra_alpns: Vec::new(),
         })
         .await

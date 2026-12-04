@@ -186,8 +186,8 @@ impl BundlePayload {
             "bundle network_name must not be empty"
         );
         ensure!(
-            self.subnet.network_length() <= 30,
-            "bundle subnet {} is too small to assign host addresses",
+            (1..=30).contains(&self.subnet.network_length()),
+            "bundle subnet {} must have prefix length 1..=30",
             self.subnet
         );
         ensure!(
@@ -340,8 +340,20 @@ impl SignedBundle {
             .map_err(|_| anyhow::anyhow!("bundle signature verification failed"))?;
 
         let payload = BundlePayload::from_toml_str(&envelope.payload)?;
+        let canonical = toml::to_string(&SignedBundleEnvelope {
+            version: BUNDLE_FORMAT_VERSION,
+            signature: encode_hex(&signature.to_bytes()),
+            payload: envelope.payload,
+        })
+        .context("failed to serialize canonical signed bundle envelope")?
+        .into_bytes();
+        ensure!(
+            canonical.len() <= MAX_BUNDLE_BYTES,
+            "canonical signed bundle size {} exceeds maximum {MAX_BUNDLE_BYTES} bytes",
+            canonical.len()
+        );
         Ok(Self {
-            raw_bytes: raw.to_vec(),
+            raw_bytes: canonical,
             signature,
             payload,
         })

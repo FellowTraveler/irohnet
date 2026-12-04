@@ -35,10 +35,10 @@ endpoint_id = "{peer_id}"
     assert_eq!(node.relay_urls.len(), 1);
     let ep_cfg = node.to_endpoint_config(SecretKey::generate());
     assert_eq!(
-        ep_cfg.excluded_ipv4_cidrs,
+        ep_cfg.excluded_cidrs,
         vec![
-            "10.77.0.0/16".parse::<Ipv4Cidr>().unwrap(),
-            "100.64.0.0/10".parse::<Ipv4Cidr>().unwrap(),
+            "10.77.0.0/16".parse::<IpCidr>().unwrap(),
+            "100.64.0.0/10".parse::<IpCidr>().unwrap(),
         ]
     );
 
@@ -196,7 +196,7 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
     assert_eq!(ep_cfg.extra_alpns, vec![BUNDLE_ALPN.to_vec()]);
     assert!(
         ep_cfg
-            .excluded_ipv4_cidrs
+            .excluded_cidrs
             .contains(&"198.51.100.0/24".parse().unwrap())
     );
 
@@ -275,4 +275,100 @@ dns_tld = "mesh"
         Some("127.0.0.1:10053".parse().unwrap())
     );
     assert_eq!(cfg.dns_tld, "mesh");
+}
+
+#[test]
+fn rejects_unknown_fields_invalid_exit_routes_and_blocks_static_ospf_routes() {
+    let typo_toml = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+require_v3 = true
+"#;
+    assert!(NodeConfig::from_toml_str(typo_toml).is_err());
+
+    let ok_static = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+exclude_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+"#;
+    let cfg = NodeConfig::from_toml_str(ok_static).unwrap();
+    let et = cfg.to_easytier_config(SecretKey::generate().public());
+    assert_eq!(
+        et.get_routes(),
+        Some(Vec::new()),
+        "static mode must pin routes = Some([]) to block rogue OSPF OS routes"
+    );
+
+    // exit_routes without use_exit_node must fail closed in resolve_with_bundle.
+    let admin = SecretKey::generate();
+    let local_key = SecretKey::generate();
+    let peer_key = SecretKey::generate();
+    let payload = BundlePayload {
+        version: 1,
+        serial: 1,
+        network_name: "irohnet".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: vec![],
+        devices: vec![
+            BundleDevice {
+                name: "arm".to_owned(),
+                endpoint_id: local_key.public(),
+                ipv4: "10.77.0.1".parse().unwrap(),
+                tags: vec![],
+                direct_addrs: vec![],
+                advertise_routes: vec![],
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "exit".to_owned(),
+                endpoint_id: peer_key.public(),
+                ipv4: "10.77.0.2".parse().unwrap(),
+                tags: vec![],
+                direct_addrs: vec![],
+                advertise_routes: vec![],
+                exit_node: true,
+            },
+        ],
+        policy: PolicySpec::default(),
+    };
+    let signed = SignedBundle::sign(&payload, &admin).unwrap();
+
+    let mut cfg_orphan = NodeConfig::from_toml_str(&format!(
+        r#"
+key_path = "/tmp/device.key"
+admin_pubkey = "{}"
+bundle_path = "/tmp/bundle.signed"
+exit_routes = ["203.0.113.0/24"]
+"#,
+        admin.public()
+    ))
+    .unwrap();
+    assert!(
+        cfg_orphan
+            .resolve_with_bundle(local_key.public(), &signed)
+            .is_err()
+    );
+
+    // exit_routes overlapping mesh subnet must be rejected.
+    cfg_orphan.use_exit_node = Some("exit".to_owned());
+    cfg_orphan.exit_routes = vec!["10.77.1.0/24".parse().unwrap()];
+    assert!(
+        cfg_orphan
+            .resolve_with_bundle(local_key.public(), &signed)
+            .is_err()
+    );
+
+    // Valid custom exit_route must be added to excluded_cidrs to prevent routing loops.
+    cfg_orphan.exit_routes = vec!["203.0.113.0/24".parse().unwrap()];
+    let resolved = cfg_orphan
+        .resolve_with_bundle(local_key.public(), &signed)
+        .unwrap();
+    let ep_cfg = cfg_orphan.to_bundle_endpoint_config(local_key, &resolved);
+    assert!(
+        ep_cfg
+            .excluded_cidrs
+            .contains(&"203.0.113.0/24".parse().unwrap())
+    );
 }

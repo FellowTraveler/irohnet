@@ -13,7 +13,7 @@
 
 use std::{net::IpAddr, time::Duration};
 
-use cidr::Ipv4Cidr;
+use cidr::IpCidr;
 use iroh::endpoint::transports::{
     FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
 };
@@ -28,26 +28,31 @@ enum Tier {
 }
 
 /// Selects the best iroh path while excluding any IP path whose remote or local
-/// address belongs to one of `excluded_ipv4_cidrs` (the mesh virtual subnet).
+/// address belongs to one of `excluded_cidrs` (mesh virtual subnet, peer subnet
+/// routes, and coexisting VPN CIDRs such as Tailscale IPv4/IPv6).
 #[derive(Debug, Clone, Default)]
 pub struct MeshPathSelector {
-    excluded_ipv4_cidrs: Vec<Ipv4Cidr>,
+    excluded_cidrs: Vec<IpCidr>,
 }
 
 impl MeshPathSelector {
-    pub fn new(excluded_ipv4_cidrs: Vec<Ipv4Cidr>) -> Self {
-        Self {
-            excluded_ipv4_cidrs,
-        }
+    pub fn new(excluded_cidrs: Vec<IpCidr>) -> Self {
+        Self { excluded_cidrs }
     }
 
     fn is_excluded_ip(&self, ip: IpAddr) -> bool {
-        let IpAddr::V4(v4) = ip else {
-            return false;
-        };
-        self.excluded_ipv4_cidrs
-            .iter()
-            .any(|cidr| cidr.contains(&v4))
+        if self.excluded_cidrs.iter().any(|cidr| cidr.contains(&ip)) {
+            return true;
+        }
+        // Unwrap IPv4-mapped IPv6 addresses (e.g. `::ffff:10.77.0.1`) so they
+        // cannot bypass IPv4 CIDR exclusions.
+        if let IpAddr::V6(v6) = ip
+            && let Some(mapped_v4) = v6.to_ipv4_mapped()
+        {
+            let v4 = IpAddr::V4(mapped_v4);
+            return self.excluded_cidrs.iter().any(|cidr| cidr.contains(&v4));
+        }
+        false
     }
 
     /// Returns `true` if `path` uses an IP inside an excluded virtual subnet.
@@ -154,6 +159,31 @@ mod tests {
             endpoint_id: SecretKey::generate().public(),
         };
         assert!(!selector.is_excluded_path(&relay));
+
+        // IPv4-mapped IPv6 must not bypass IPv4 exclusions.
+        let v4_mapped = FourTuple::Ip {
+            remote: "[::ffff:10.77.0.1]:41642".parse::<SocketAddr>().unwrap(),
+            local: None,
+        };
+        assert!(selector.is_excluded_path(&v4_mapped));
+
+        // Explicit IPv6 CIDR (e.g. Tailscale fd7a:115c:a1e0::/48) must be excluded.
+        let v6_selector = MeshPathSelector::new(vec![
+            "10.77.0.0/16".parse().unwrap(),
+            "fd7a:115c:a1e0::/48".parse().unwrap(),
+        ]);
+        let ts_v6 = FourTuple::Ip {
+            remote: "[fd7a:115c:a1e0::1234]:41641"
+                .parse::<SocketAddr>()
+                .unwrap(),
+            local: None,
+        };
+        assert!(v6_selector.is_excluded_path(&ts_v6));
+        let public_v6 = FourTuple::Ip {
+            remote: "[2001:db8::1]:41642".parse::<SocketAddr>().unwrap(),
+            local: None,
+        };
+        assert!(!v6_selector.is_excluded_path(&public_v6));
     }
 
     #[test]

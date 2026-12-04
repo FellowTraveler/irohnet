@@ -13,7 +13,7 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-use cidr::{Ipv4Cidr, Ipv4Inet};
+use cidr::{IpCidr, Ipv4Cidr, Ipv4Inet};
 use easytier_core::config::toml::{ConfigLoader as _, NetworkIdentity, PeerConfig, TomlConfig};
 use easytier_proto::common::CompressionAlgoPb;
 use iroh::{EndpointId, PublicKey, RelayUrl, SecretKey};
@@ -41,6 +41,7 @@ pub const DEFAULT_NETWORK_NAME: &str = "irohnet";
 
 /// One peer entry in static (non-bundle) `node.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodePeerConfig {
     pub name: String,
     pub endpoint_id: EndpointId,
@@ -50,6 +51,7 @@ pub struct NodePeerConfig {
 
 /// Top-level `node.toml` configuration for an `irohnet` node.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     /// Device hostname inside the mesh (derived from the signed bundle in M4 mode).
     #[serde(default)]
@@ -92,9 +94,9 @@ pub struct NodeConfig {
     /// Require iroh relay protocol v3 (`iroh-relay` 1.6.0+ with `relay_urls`).
     #[serde(default)]
     pub require_relay_v3: bool,
-    /// Additional IPv4 CIDRs excluded from iroh direct underlay path selection.
+    /// Additional IPv4/IPv6 CIDRs excluded from iroh direct underlay path selection.
     #[serde(default)]
-    pub exclude_cidrs: Vec<Ipv4Cidr>,
+    pub exclude_cidrs: Vec<IpCidr>,
     /// Optional loopback-only UDP address for the authoritative mesh DNS
     /// responder (for example `127.0.0.1:10053`, paired with `/etc/resolver/mesh`).
     #[serde(default)]
@@ -295,10 +297,25 @@ impl NodeConfig {
                     "128.0.0.0/1".parse().expect("valid CIDR"),
                 ]
             } else {
+                for &cidr in &self.exit_routes {
+                    ensure!(
+                        cidr.network_length() > 0,
+                        "exit_routes must not contain 0.0.0.0/0; omit exit_routes to use 0.0.0.0/1 + 128.0.0.0/1"
+                    );
+                    ensure!(
+                        !cidrs_overlap_v4(cidr, payload.subnet),
+                        "exit_route {cidr} overlaps mesh subnet {}",
+                        payload.subnet
+                    );
+                }
                 self.exit_routes.clone()
             };
             (Some(exit_dev.ipv4), routes)
         } else {
+            ensure!(
+                self.exit_routes.is_empty(),
+                "exit_routes cannot be set without use_exit_node"
+            );
             (None, Vec::new())
         };
 
@@ -337,10 +354,18 @@ impl NodeConfig {
         secret_key: SecretKey,
         resolved: &ResolvedBundleConfig,
     ) -> IrohEndpointConfig {
+        let mut extra_excluded = resolved.peer_routes.clone();
+        // Exclude custom scoped exit routes (> /1) so iroh does not loop underlay traffic
+        // into the exit TUN route, while leaving default 0.0.0.0/1 + 128.0.0.0/1 un-excluded.
+        for &cidr in &resolved.exit_routes {
+            if cidr.network_length() > 1 && !extra_excluded.contains(&cidr) {
+                extra_excluded.push(cidr);
+            }
+        }
         self.build_endpoint_config(
             secret_key,
             resolved.virtual_ipv4.network(),
-            &resolved.peer_routes,
+            &extra_excluded,
             &resolved.relay_urls,
             &resolved.peers,
             vec![BUNDLE_ALPN.to_vec()],
@@ -356,9 +381,16 @@ impl NodeConfig {
         peers: &[NodePeerConfig],
         extra_alpns: Vec<Vec<u8>>,
     ) -> IrohEndpointConfig {
-        let mut excluded = Vec::with_capacity(1 + peer_routes.len() + self.exclude_cidrs.len());
-        excluded.push(virtual_subnet);
-        for &cidr in peer_routes.iter().chain(self.exclude_cidrs.iter()) {
+        let mut excluded: Vec<IpCidr> =
+            Vec::with_capacity(1 + peer_routes.len() + self.exclude_cidrs.len());
+        excluded.push(IpCidr::V4(virtual_subnet));
+        for &cidr in peer_routes {
+            let ip_cidr = IpCidr::V4(cidr);
+            if !excluded.contains(&ip_cidr) {
+                excluded.push(ip_cidr);
+            }
+        }
+        for &cidr in &self.exclude_cidrs {
             if !excluded.contains(&cidr) {
                 excluded.push(cidr);
             }
@@ -376,7 +408,7 @@ impl NodeConfig {
             bind_addr: self.bind_addr,
             disable_ip_transports: self.relay_only,
             require_relay_v3: self.require_relay_v3,
-            excluded_ipv4_cidrs: excluded,
+            excluded_cidrs: excluded,
             extra_alpns,
         }
     }
@@ -450,6 +482,9 @@ impl NodeConfig {
         config.set_dhcp(false);
         config.set_dhcpv6(false);
         config.set_listeners(vec![endpoint_url(local_id)]);
+        // Block rogue OSPF OS route injection in both static and bundle modes
+        // (bundle mode overrides this with signed peer/exit routes).
+        config.set_routes(Some(Vec::new()));
         config.set_stun_servers(Some(Vec::new()));
         config.set_stun_servers_v6(Some(Vec::new()));
         config.set_tcp_stun_servers(Some(Vec::new()));
@@ -489,6 +524,10 @@ impl NodeConfig {
 
         config
     }
+}
+
+fn cidrs_overlap_v4(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
+    a.contains(&b.first_address()) || b.contains(&a.first_address())
 }
 
 #[cfg(test)]

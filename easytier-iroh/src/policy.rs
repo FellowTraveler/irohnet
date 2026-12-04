@@ -148,6 +148,13 @@ impl CompiledPolicy {
             .is_some_and(|dev| dev.advertise_routes.iter().any(|cidr| cidr.contains(&ip)))
     }
 
+    /// Returns `true` if any enrolled device advertises a subnet route containing `ip`.
+    pub fn any_advertises_ip(&self, ip: Ipv4Addr) -> bool {
+        self.by_id
+            .values()
+            .any(|dev| dev.advertise_routes.iter().any(|cidr| cidr.contains(&ip)))
+    }
+
     /// Evaluates whether `src` is explicitly permitted to initiate traffic to
     /// mesh device `dst` using `proto` and optional `dst_port`. Deny-by-default.
     pub fn allows(

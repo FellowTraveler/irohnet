@@ -14,8 +14,12 @@
     <array>
         <string>/usr/local/bin/iroh-relay</string>
         <string>--config-path</string>
-        <string>/etc/irohnet/relay.toml</string>
+        <string>/etc/iroh-relay/relay.toml</string>
     </array>
+
+    <!-- Run as a dedicated unprivileged user on macOS (create _irohrelay or set your service account). -->
+    <key>UserName</key>
+    <string>nobody</string>
 
     <key>EnvironmentVariables</key>
     <dict>
@@ -26,7 +30,23 @@
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
+    <key>HardResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>65536</integer>
+    </dict>
 
     <key>WorkingDirectory</key>
     <string>/var/lib/iroh-relay</string>

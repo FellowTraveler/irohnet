@@ -141,12 +141,11 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
         }
 
         if cfg.is_bundle_mode() {
-            let store = BundleStore::load(
+            let bundle = BundleStore::inspect(
                 cfg.admin_pubkey.expect("bundle mode"),
-                cfg.bundle_path.clone().expect("bundle mode"),
-                cfg.serial_state_path.clone(),
+                cfg.bundle_path.as_deref().expect("bundle mode"),
+                cfg.serial_state_path.as_deref(),
             )?;
-            let bundle = store.current();
             let resolved = cfg.resolve_with_bundle(id, &bundle)?;
             println!("mode:         signed-bundle (serial {})", bundle.serial());
             println!("hostname:     {}", resolved.hostname);
@@ -200,7 +199,9 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
 
     let started_at = Instant::now();
     let bg_cancel = CancellationToken::new();
-    let (iroh, et_config, transport, has_relays, bundle_runtime) = if node_cfg.is_bundle_mode() {
+    let (iroh, et_config, transport, has_relays, bundle_runtime, status_handle) = if node_cfg
+        .is_bundle_mode()
+    {
         let store = Arc::new(BundleStore::load(
             node_cfg.admin_pubkey.expect("bundle mode"),
             node_cfg.bundle_path.clone().expect("bundle mode"),
@@ -210,7 +211,6 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         let resolved = node_cfg.resolve_with_bundle(local_id, &initial_bundle)?;
         let compiled = Arc::new(CompiledPolicy::compile(initial_bundle.payload())?);
         let guard = Arc::new(MeshGuard::new(local_id, compiled));
-        let registry = Arc::new(ConnectionRegistry::new());
         let dns_catalog = if let Some(dns_addr) = node_cfg.dns_listen_addr {
             let catalog = DnsCatalogHandle::new(DnsCatalog::from_bundle(initial_bundle.payload()));
             let dns_server =
@@ -244,11 +244,12 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         let iroh = IrohEndpoint::bind(ep_cfg)
             .await
             .context("failed to start iroh endpoint")?;
+        let registry = Arc::new(ConnectionRegistry::with_allowlist(iroh.allowlist().clone()));
         let runtime =
             BundleRuntime::with_dns(local_id, iroh.clone(), store, guard, registry, dns_catalog);
         runtime.spawn_background_tasks(bg_cancel.clone());
 
-        if let Some(ref sock_path) = node_cfg.status_socket_path {
+        let status_handle = if let Some(ref sock_path) = node_cfg.status_socket_path {
             let rt = runtime.clone();
             let cfg_snap = node_cfg.clone();
             let res_snap = resolved.clone();
@@ -309,12 +310,21 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
                 }),
             )?;
             tracing::info!(socket = %server.socket_path().display(), "status IPC socket ready");
-            server.spawn(bg_cancel.clone());
-        }
+            Some(server.spawn(bg_cancel.clone()))
+        } else {
+            None
+        };
 
         let transport = build_guarded_external_transport(&iroh, runtime.clone());
         let et_config = node_cfg.to_bundle_easytier_config(local_id, &resolved);
-        (iroh, et_config, transport, has_relays, Some(runtime))
+        (
+            iroh,
+            et_config,
+            transport,
+            has_relays,
+            Some(runtime),
+            status_handle,
+        )
     } else {
         let virtual_ipv4 = node_cfg.virtual_ipv4.expect("validated static config");
         if let Some(dns_addr) = node_cfg.dns_listen_addr {
@@ -346,7 +356,7 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
             .context("failed to start iroh endpoint")?;
         let transport = build_external_transport(&iroh);
         let et_config = node_cfg.to_easytier_config(local_id);
-        (iroh, et_config, transport, has_relays, None)
+        (iroh, et_config, transport, has_relays, None, None)
     };
 
     if has_relays {
@@ -386,6 +396,9 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
             res?;
             tracing::info!("shutdown signal received, stopping irohnet...");
             bg_cancel.cancel();
+            if let Some(handle) = status_handle {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+            }
             instance.stop().await;
             iroh.close().await;
             drop(device_key);
@@ -394,6 +407,9 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         _ = endpoint_closed => {
             tracing::error!("iroh QUIC endpoint closed unexpectedly; exiting so supervisor can restart");
             bg_cancel.cancel();
+            if let Some(handle) = status_handle {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
+            }
             instance.stop().await;
             drop(device_key);
             bail!("iroh QUIC endpoint closed unexpectedly");

@@ -159,3 +159,31 @@ async fn udp_server_refuses_non_loopback_and_updates_live_on_catalog_swap() {
 
     cancel.cancel();
 }
+
+#[test]
+fn rejects_oversized_queries_non_strict_arpa_and_invalid_ptr_labels() {
+    let catalog = DnsCatalog::from_entries([
+        ("mac-arm".to_owned(), "10.77.0.1".parse().unwrap()),
+        // Malformed hostname (contains dot) must not emit corrupt DNS wire labels on PTR.
+        ("bad.name".to_owned(), "10.77.0.9".parse().unwrap()),
+    ]);
+
+    // Oversized datagram (> 1232 bytes) must be dropped cleanly.
+    let mut big = build_query(9, "mac-arm.mesh", QTYPE_A);
+    big.resize(MAX_UDP_DNS_BYTES + 1, 0);
+    assert!(handle_dns_query(&big, "mesh", &catalog).is_none());
+
+    // Non-strict in-addr.arpa octets (`+1`, leading zero `01`) must not match reverse IP.
+    let plus_ptr = build_query(10, "+1.+0.+77.+10.in-addr.arpa", QTYPE_PTR);
+    let resp = handle_dns_query(&plus_ptr, "mesh", &catalog).unwrap();
+    assert_eq!(rcode(&resp), RCODE_REFUSED);
+
+    let leading_zero_ptr = build_query(11, "01.0.77.10.in-addr.arpa", QTYPE_PTR);
+    let resp = handle_dns_query(&leading_zero_ptr, "mesh", &catalog).unwrap();
+    assert_eq!(rcode(&resp), RCODE_REFUSED);
+
+    // PTR for malformed label entry must return NODATA (0 answers), not corrupt RDATA.
+    let bad_ptr = build_query(12, "9.0.77.10.in-addr.arpa", QTYPE_PTR);
+    let resp = handle_dns_query(&bad_ptr, "mesh", &catalog).unwrap();
+    assert_eq!(ancount(&resp), 0);
+}

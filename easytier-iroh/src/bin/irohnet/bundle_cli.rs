@@ -1,11 +1,12 @@
 //! Admin bundle subcommands (`irohnet bundle {keygen,sign,verify,show}`).
 
-use std::{fs, path::PathBuf};
+use std::path::PathBuf;
 
 use anyhow::Context as _;
 use clap::Subcommand;
 use easytier_iroh::{
-    bundle::{BundlePayload, SignedBundle},
+    bundle::{BundlePayload, MAX_BUNDLE_BYTES, SignedBundle},
+    bundle_store::{atomic_write, read_bounded_file},
     key_store::{init_key, load_and_lock},
 };
 use iroh::PublicKey;
@@ -64,16 +65,12 @@ pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
             out,
         } => {
             let key = load_and_lock(&admin_key)?;
-            let raw = fs::read_to_string(&input)
-                .with_context(|| format!("failed to read {}", input.display()))?;
+            let raw_bytes = read_bounded_file(&input, MAX_BUNDLE_BYTES)?;
+            let raw = String::from_utf8(raw_bytes)
+                .with_context(|| format!("{} is not valid UTF-8", input.display()))?;
             let payload = BundlePayload::from_toml_str(&raw)?;
             let signed = SignedBundle::sign(&payload, key.secret_key())?;
-            if let Some(parent) = out.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&out, signed.raw_bytes())
+            atomic_write(&out, signed.raw_bytes())
                 .with_context(|| format!("failed to write {}", out.display()))?;
             println!("signed:       {}", out.display());
             println!("admin_pubkey: {}", key.endpoint_id());
@@ -87,8 +84,7 @@ pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
             input,
         } => {
             let pk = parse_pubkey_arg(&admin_pubkey)?;
-            let raw =
-                fs::read(&input).with_context(|| format!("failed to read {}", input.display()))?;
+            let raw = read_bounded_file(&input, MAX_BUNDLE_BYTES)?;
             let verified = SignedBundle::verify_bytes(&raw, &pk)?;
             print_bundle_summary("VERIFIED", verified.payload());
             Ok(())
@@ -97,8 +93,7 @@ pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
             input,
             admin_pubkey,
         } => {
-            let raw =
-                fs::read(&input).with_context(|| format!("failed to read {}", input.display()))?;
+            let raw = read_bounded_file(&input, MAX_BUNDLE_BYTES)?;
             if let Some(arg) = admin_pubkey {
                 let pk = parse_pubkey_arg(&arg)?;
                 let verified = SignedBundle::verify_bytes(&raw, &pk)?;
@@ -116,8 +111,10 @@ fn parse_pubkey_arg(arg: &str) -> anyhow::Result<PublicKey> {
     if let Ok(pk) = arg.trim().parse::<PublicKey>() {
         return Ok(pk);
     }
-    let text = fs::read_to_string(arg)
+    let bytes = read_bounded_file(std::path::Path::new(arg), 256)
         .with_context(|| format!("invalid admin_pubkey {arg:?} (neither key nor readable file)"))?;
+    let text = String::from_utf8(bytes)
+        .with_context(|| format!("admin_pubkey file {arg:?} is not valid UTF-8"))?;
     text.trim()
         .parse::<PublicKey>()
         .with_context(|| format!("invalid admin public key in {arg}"))

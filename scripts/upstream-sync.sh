@@ -17,8 +17,17 @@ fi
 
 TARGET_REF="$1"
 CREATE_BRANCH=0
-if [[ "${2:-}" == "--create-branch" ]]; then
-  CREATE_BRANCH=1
+if [[ $# -eq 2 ]]; then
+  if [[ "$2" == "--create-branch" ]]; then
+    CREATE_BRANCH=1
+  else
+    echo "error: unknown flag '$2'" >&2
+    echo "usage: $0 <upstream-tag-or-ref> [--create-branch]" >&2
+    exit 1
+  fi
+elif [[ $# -gt 2 ]]; then
+  echo "usage: $0 <upstream-tag-or-ref> [--create-branch]" >&2
+  exit 1
 fi
 
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/EasyTier/EasyTier.git}"
@@ -32,23 +41,34 @@ fi
 echo "Fetching upstream tags and refs..."
 git fetch upstream --tags
 
-if ! git rev-parse --verify "refs/tags/$TARGET_REF" >/dev/null 2>&1 \
-   && ! git rev-parse --verify "upstream/$TARGET_REF" >/dev/null 2>&1; then
-  echo "error: upstream ref '$TARGET_REF' not found after fetch" >&2
+BASE_COMMIT=$(git rev-parse --verify "${BASE_TAG}^{commit}" 2>/dev/null) || {
+  echo "error: BASE_TAG '$BASE_TAG' does not resolve to a commit" >&2
+  exit 1
+}
+
+if git rev-parse --verify "refs/tags/${TARGET_REF}^{commit}" >/dev/null 2>&1; then
+  RESOLVED=$(git rev-parse --verify "refs/tags/${TARGET_REF}^{commit}")
+elif git rev-parse --verify "upstream/${TARGET_REF}^{commit}" >/dev/null 2>&1; then
+  RESOLVED=$(git rev-parse --verify "upstream/${TARGET_REF}^{commit}")
+else
+  echo "error: upstream ref '$TARGET_REF' not found as a commit after fetch" >&2
   exit 1
 fi
-
-RESOLVED=$(git rev-parse --verify "refs/tags/$TARGET_REF" 2>/dev/null || git rev-parse "upstream/$TARGET_REF")
 echo "Resolved upstream target $TARGET_REF -> $RESOLVED"
 
 echo "=== Files modified by irohnet in upstream EasyTier crates since $BASE_TAG ==="
-git diff --name-only "$BASE_TAG"..HEAD -- easytier-core easytier easytier-proto || true
+OUR_FILES=()
+while IFS= read -r -d '' path; do
+  OUR_FILES+=("$path")
+done < <(git diff -z --name-only "${BASE_COMMIT}..HEAD" -- easytier-core easytier easytier-proto)
+
+if [[ ${#OUR_FILES[@]} -gt 0 ]]; then
+  printf '%s\n' "${OUR_FILES[@]}"
+fi
 
 echo "=== Files changed upstream between $BASE_TAG and $TARGET_REF touching our seam ==="
-OUR_FILES=$(git diff --name-only "$BASE_TAG"..HEAD -- easytier-core easytier easytier-proto || true)
-if [[ -n "$OUR_FILES" ]]; then
-  # shellcheck disable=SC2086
-  git diff --stat "$BASE_TAG".."$RESOLVED" -- $OUR_FILES || true
+if [[ ${#OUR_FILES[@]} -gt 0 ]]; then
+  git diff --stat "${BASE_COMMIT}..${RESOLVED}" -- "${OUR_FILES[@]}"
 fi
 
 if [[ "$CREATE_BRANCH" -eq 0 ]]; then

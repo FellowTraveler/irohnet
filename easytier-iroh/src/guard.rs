@@ -7,6 +7,7 @@
 //! or policy miss fails closed (drop + atomic counter).
 
 use std::{
+    collections::HashMap,
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
@@ -40,6 +41,7 @@ pub enum GuardDropReason {
     MalformedL4,
     AddressSpoof,
     PolicyDenied,
+    ControlRateLimited,
 }
 
 /// Decision returned by [`MeshGuard`] for a single packet.
@@ -65,6 +67,7 @@ pub struct GuardStats {
     pub malformed_l4: AtomicU64,
     pub address_spoof: AtomicU64,
     pub policy_denied: AtomicU64,
+    pub control_rate_limited: AtomicU64,
 }
 
 impl GuardStats {
@@ -81,6 +84,7 @@ impl GuardStats {
             GuardDropReason::MalformedL4 => &self.malformed_l4,
             GuardDropReason::AddressSpoof => &self.address_spoof,
             GuardDropReason::PolicyDenied => &self.policy_denied,
+            GuardDropReason::ControlRateLimited => &self.control_rate_limited,
         };
         counter.fetch_add(1, Ordering::Relaxed);
     }
@@ -97,6 +101,41 @@ impl GuardStats {
             + self.malformed_l4.load(Ordering::Relaxed)
             + self.address_spoof.load(Ordering::Relaxed)
             + self.policy_denied.load(Ordering::Relaxed)
+            + self.control_rate_limited.load(Ordering::Relaxed)
+    }
+}
+
+/// Per-peer token bucket limiting control-plane packet rate (`HandShake`/`Ping`/`Pong`/`Rpc*`)
+/// so a compromised peer cannot flood EasyTier's internal control/RPC queues.
+const CONTROL_RATE_PER_SEC: f64 = 250.0;
+const CONTROL_BURST: f64 = 500.0;
+
+#[derive(Debug, Clone, Copy)]
+struct ControlBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl ControlBucket {
+    fn new(now: Instant) -> Self {
+        Self {
+            tokens: CONTROL_BURST,
+            last_refill: now,
+        }
+    }
+
+    fn take(&mut self, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
+        self.tokens = (self.tokens + elapsed * CONTROL_RATE_PER_SEC).min(CONTROL_BURST);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -106,26 +145,36 @@ pub struct MeshGuard {
     local_id: EndpointId,
     policy: ArcSwap<CompiledPolicy>,
     conntrack: Mutex<Conntrack>,
+    control_buckets: Mutex<HashMap<EndpointId, ControlBucket>>,
     stats: Arc<GuardStats>,
 }
 
 impl MeshGuard {
     pub fn new(local_id: EndpointId, initial_policy: Arc<CompiledPolicy>) -> Self {
+        let mut ct = Conntrack::default();
+        ct.clear_for_serial(initial_policy.serial());
         Self {
             local_id,
             policy: ArcSwap::from(initial_policy),
-            conntrack: Mutex::new(Conntrack::default()),
+            conntrack: Mutex::new(ct),
+            control_buckets: Mutex::new(HashMap::new()),
             stats: Arc::new(GuardStats::default()),
         }
     }
 
-    /// Atomically swaps in a new compiled policy and flushes conntrack so
-    /// newly revoked rules or peers take effect immediately.
+    /// Atomically swaps in a new compiled policy, advances the conntrack serial fence,
+    /// and flushes tracked flows + stale control buckets so newly revoked rules or peers
+    /// take effect immediately without races.
     pub fn update_policy(&self, next: Arc<CompiledPolicy>) {
+        let new_serial = next.serial();
         self.policy.store(next);
         self.conntrack
             .lock()
             .expect("conntrack lock poisoned")
+            .clear_for_serial(new_serial);
+        self.control_buckets
+            .lock()
+            .expect("control_buckets lock poisoned")
             .clear();
     }
 
@@ -189,9 +238,15 @@ impl MeshGuard {
             .ipv4_of(&remote_id)
             .ok_or(GuardDropReason::NotAMember)?;
 
-        // D5: fail closed if EasyTier encryption or compression is set.
-        if hdr.is_encrypted() || hdr.is_compressed() {
+        // D5: fail closed if EasyTier encryption, compression, or no-proxy bypass flags are set.
+        if hdr.is_encrypted() || hdr.is_compressed() || hdr.is_no_proxy() {
             return Err(GuardDropReason::ForbiddenFlags);
+        }
+
+        // D4: no multi-hop peer forwarding for either control or data packets. EasyTier sets
+        // `forward_counter = 1` on creation and increments once to `2` on direct send.
+        if hdr.forward_counter > 2 {
+            return Err(GuardDropReason::ForwardedData);
         }
 
         let is_exit_flag = hdr.is_exit_node();
@@ -200,16 +255,22 @@ impl MeshGuard {
             if is_exit_flag {
                 return Err(GuardDropReason::ForbiddenFlags);
             }
+            if !is_egress {
+                let mut buckets = self
+                    .control_buckets
+                    .lock()
+                    .expect("control_buckets lock poisoned");
+                let bucket = buckets
+                    .entry(remote_id)
+                    .or_insert_with(|| ControlBucket::new(now));
+                if !bucket.take(now) {
+                    return Err(GuardDropReason::ControlRateLimited);
+                }
+            }
             return Ok(false);
         }
         if ptype != PacketType::Data as u8 {
             return Err(GuardDropReason::DisallowedPacketType);
-        }
-
-        // D4: no multi-hop peer forwarding for data packets. EasyTier sets
-        // `forward_counter = 1` on creation and increments once to `2` on direct send.
-        if hdr.forward_counter > 2 {
-            return Err(GuardDropReason::ForwardedData);
         }
 
         let parsed = parse_ipv4_packet(packet.payload())?;
@@ -266,6 +327,7 @@ impl MeshGuard {
                 src_port,
                 dst_port,
                 is_pure_syn,
+                is_closing,
             } => self.check_port_flow(
                 policy,
                 remote_id,
@@ -277,6 +339,7 @@ impl MeshGuard {
                 dst_port,
                 is_egress,
                 is_pure_syn,
+                is_closing,
                 init_dir,
                 reply_dir,
                 now,
@@ -291,6 +354,7 @@ impl MeshGuard {
                 src_port,
                 dst_port,
                 is_egress,
+                false,
                 false,
                 init_dir,
                 reply_dir,
@@ -314,11 +378,15 @@ impl MeshGuard {
                         remote_port: 0,
                         direction: init_dir,
                     };
-                    self.conntrack
+                    if self
+                        .conntrack
                         .lock()
                         .expect("conntrack lock poisoned")
-                        .record(key, now);
-                    return Ok(());
+                        .record_for_serial(policy.serial(), key, now, false)
+                    {
+                        return Ok(());
+                    }
+                    return Err(GuardDropReason::PolicyDenied);
                 }
                 Err(GuardDropReason::PolicyDenied)
             }
@@ -336,7 +404,7 @@ impl MeshGuard {
                     .conntrack
                     .lock()
                     .expect("conntrack lock poisoned")
-                    .check_and_refresh(&reply_key, now)
+                    .check_and_refresh_for_serial(policy.serial(), &reply_key, now, false)
                     || (matches!(scope, RouteScope::MeshDevice)
                         && self.scope_allows_initiation(
                             policy,
@@ -367,6 +435,7 @@ impl MeshGuard {
         dst_port: u16,
         is_egress: bool,
         block_reply: bool,
+        is_closing: bool,
         init_dir: FlowDirection,
         reply_dir: FlowDirection,
         now: Instant,
@@ -387,11 +456,20 @@ impl MeshGuard {
                 remote_port,
                 direction: init_dir,
             };
-            self.conntrack
-                .lock()
-                .expect("conntrack lock poisoned")
-                .record(key, now);
-            return Ok(());
+            let mut ct = self.conntrack.lock().expect("conntrack lock poisoned");
+            // Do not allow bare FIN/RST to open a brand-new conntrack pinhole; if a flow
+            // already exists, shorten its TTL cleanly.
+            let ok = if proto == IpProto::Tcp && is_closing {
+                ct.refresh_existing_initiator(policy.serial(), &key, now, true);
+                true
+            } else {
+                ct.record_for_serial(policy.serial(), key, now, is_closing)
+            };
+            return if ok {
+                Ok(())
+            } else {
+                Err(GuardDropReason::PolicyDenied)
+            };
         }
         if block_reply {
             return Err(GuardDropReason::PolicyDenied);
@@ -409,7 +487,7 @@ impl MeshGuard {
             .conntrack
             .lock()
             .expect("conntrack lock poisoned")
-            .check_and_refresh(&reply_key, now)
+            .check_and_refresh_for_serial(policy.serial(), &reply_key, now, is_closing)
         {
             Ok(())
         } else {
@@ -488,11 +566,19 @@ fn classify_route_scope(
     // Forward direction: mesh device -> external subnet or exit node.
     if src_ip == expected_mesh_src && !subnet.contains(&dst_ip) {
         if is_exit_flag {
+            // Prevent exit-node SSRF to host loopback/link-local/metadata/multicast/reserved
+            // addresses, and prevent EXIT_NODE flag from bypassing explicit `cidr:` subnet rules.
+            if is_non_routable_external_dest(dst_ip) || policy.any_advertises_ip(dst_ip) {
+                return Err(GuardDropReason::AddressSpoof);
+            }
             return if policy.is_exit_node(&gateway) {
                 Ok(RouteScope::ExitRequest { initiator })
             } else {
                 Err(GuardDropReason::ForbiddenFlags)
             };
+        }
+        if is_forbidden_subnet_dest(dst_ip) {
+            return Err(GuardDropReason::AddressSpoof);
         }
         return if policy.advertises_ip(&gateway, dst_ip) {
             Ok(RouteScope::SubnetRequest { initiator, dst_ip })
@@ -507,15 +593,27 @@ fn classify_route_scope(
         if is_exit_flag {
             return Err(GuardDropReason::ForbiddenFlags);
         }
-        if policy.advertises_ip(&reply_origin, src_ip) {
+        if policy.advertises_ip(&reply_origin, src_ip) && !is_forbidden_subnet_dest(src_ip) {
             return Ok(RouteScope::SubnetReply);
         }
-        if policy.is_exit_node(&reply_origin) {
+        if policy.is_exit_node(&reply_origin) && !is_non_routable_external_dest(src_ip) {
             return Ok(RouteScope::ExitReply);
         }
     }
 
     Err(GuardDropReason::AddressSpoof)
+}
+
+fn is_forbidden_subnet_dest(ip: Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip.octets()[0] >= 240
+}
+
+fn is_non_routable_external_dest(ip: Ipv4Addr) -> bool {
+    is_forbidden_subnet_dest(ip) || ip.is_link_local()
 }
 
 fn is_allowed_control_type(packet_type: u8) -> bool {

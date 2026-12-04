@@ -41,3 +41,10 @@ path = "fuzz_targets/dns.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "invite"
+path = "fuzz_targets/invite.rs"
+test = false
+doc = false
+bench = false

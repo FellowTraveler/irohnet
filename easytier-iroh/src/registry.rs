@@ -14,6 +14,8 @@ use iroh::{
     endpoint::{Connection, VarInt},
 };
 
+use crate::admission::PeerAllowlist;
+
 /// Application close code sent when a live peer is revoked by a newer bundle.
 pub const CODE_PEER_REVOKED: VarInt = VarInt::from_u32(0x1003);
 
@@ -23,6 +25,7 @@ const REASON_PEER_REVOKED: &[u8] = b"peer revoked";
 #[derive(Debug, Default)]
 pub struct ConnectionRegistry {
     conns: Mutex<HashMap<EndpointId, Vec<Connection>>>,
+    allowlist: Option<PeerAllowlist>,
 }
 
 impl ConnectionRegistry {
@@ -30,17 +33,37 @@ impl ConnectionRegistry {
         Self::default()
     }
 
+    /// Creates a registry coupled with `allowlist` so [`Self::register`] atomically
+    /// refuses connections to peers revoked between handshake and registration.
+    pub fn with_allowlist(allowlist: PeerAllowlist) -> Self {
+        Self {
+            conns: Mutex::new(HashMap::new()),
+            allowlist: Some(allowlist),
+        }
+    }
+
     /// Registers an established peer connection, pruning any already-closed
     /// connections for the same peer.
-    pub fn register(&self, conn: Connection) {
+    ///
+    /// Returns `false` (and immediately closes `conn` with [`CODE_PEER_REVOKED`])
+    /// if the coupled [`PeerAllowlist`] no longer admits the remote peer.
+    pub fn register(&self, conn: Connection) -> bool {
         let remote = conn.remote_id();
         let mut map = self
             .conns
             .lock()
             .expect("connection registry lock poisoned");
+        if let Some(ref allowlist) = self.allowlist
+            && !allowlist.is_allowed(&remote)
+        {
+            drop(map);
+            conn.close(CODE_PEER_REVOKED, REASON_PEER_REVOKED);
+            return false;
+        }
         let list = map.entry(remote).or_default();
         list.retain(|existing| existing.close_reason().is_none());
         list.push(conn);
+        true
     }
 
     /// Immediately closes all tracked connections belonging to `peer`.
@@ -155,7 +178,7 @@ mod tests {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
             require_relay_v3: false,
-            excluded_ipv4_cidrs: Vec::new(),
+            excluded_cidrs: Vec::new(),
             extra_alpns: Vec::new(),
         })
         .await
@@ -172,7 +195,7 @@ mod tests {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
             require_relay_v3: false,
-            excluded_ipv4_cidrs: Vec::new(),
+            excluded_cidrs: Vec::new(),
             extra_alpns: Vec::new(),
         })
         .await

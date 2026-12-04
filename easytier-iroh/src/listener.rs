@@ -125,6 +125,11 @@ impl SocketListener for IrohSocketListener {
     type Accepted = NativeAcceptedTransport;
 
     async fn listen(&mut self) -> anyhow::Result<()> {
+        ensure!(
+            self.accepted_rx.is_none(),
+            "iroh listener {} is already listening",
+            self.local_url
+        );
         let requested_id = parse_endpoint_url(&self.local_url)?;
         let actual_id = self.endpoint.id();
         ensure!(
@@ -200,17 +205,23 @@ async fn accept_loop(
         let bundle_handler = bundle_handler.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            let _permit = permit;
-            let conn = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return,
-                res = incoming => match res {
-                    Ok(conn) => conn,
-                    Err(err) => {
-                        tracing::debug!(%err, "ignoring failed or rejected incoming iroh connection");
-                        return;
-                    }
-                },
+            let conn = {
+                let _permit = permit;
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => return,
+                    timed = tokio::time::timeout(std::time::Duration::from_secs(10), incoming) => match timed {
+                        Ok(Ok(conn)) => conn,
+                        Ok(Err(err)) => {
+                            tracing::debug!(%err, "ignoring failed or rejected incoming iroh connection");
+                            return;
+                        }
+                        Err(_) => {
+                            tracing::debug!("timed out waiting for incoming iroh handshake");
+                            return;
+                        }
+                    },
+                }
             };
 
             if conn.alpn() == BUNDLE_ALPN {
@@ -234,15 +245,25 @@ async fn accept_loop(
                 return;
             }
 
-            if let Some(ref reg) = registry {
-                reg.register(conn.clone());
+            if let Some(ref reg) = registry
+                && !reg.register(conn.clone())
+            {
+                tracing::debug!(
+                    remote = %conn.remote_id().fmt_short(),
+                    "closing incoming iroh connection: peer revoked during handshake"
+                );
+                return;
             }
 
             let remote_url = endpoint_url(conn.remote_id());
             let tunnel: Box<dyn Tunnel> = Box::new(IrohTunnel::new_with_guard(
                 conn, local_id, remote_url, mesh_guard,
             ));
-            let _ = tx.send(tunnel).await;
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {}
+                _ = tx.send(tunnel) => {}
+            }
         });
     }
 }
@@ -263,7 +284,7 @@ mod tests {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
             require_relay_v3: false,
-            excluded_ipv4_cidrs: Vec::new(),
+            excluded_cidrs: Vec::new(),
             extra_alpns: Vec::new(),
         })
         .await

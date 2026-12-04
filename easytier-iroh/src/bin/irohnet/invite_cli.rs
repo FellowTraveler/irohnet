@@ -1,8 +1,8 @@
 //! One-time invite link & QR code CLI commands (`irohnet invite` and `irohnet join`).
 
 use std::{
-    fs,
-    io::{self, Write as _},
+    fmt, fs,
+    io::{self, Read as _, Write as _},
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
@@ -11,8 +11,9 @@ use std::{
 use anyhow::{Context as _, anyhow, bail, ensure};
 use clap::Args;
 use easytier_iroh::{
-    bundle::{BundleDevice, BundlePayload, SignedBundle},
+    bundle::{BundleDevice, BundlePayload, BundleStore, SignedBundle},
     bundle_store::atomic_write,
+    dns::validate_dns_tld,
     invite::{
         ApprovalDecision, DEFAULT_INVITE_TTL_SECS, InviteServer, InviteServerConfig, InviteToken,
         generate_node_toml, join_with_invite, next_available_ipv4, sanitize_device_name,
@@ -20,6 +21,7 @@ use easytier_iroh::{
     key_store::{load_and_lock, load_or_create_and_lock},
 };
 use iroh::RelayUrl;
+use tokio::io::{AsyncBufReadExt as _, BufReader};
 
 #[derive(Args, Debug)]
 pub struct InviteArgs {
@@ -81,9 +83,10 @@ pub struct InviteArgs {
     pub auto_approve: bool,
 }
 
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub struct JoinArgs {
-    /// Invite link (`irohnet://invite/...`) printed by `irohnet invite`.
+    /// Invite link (`irohnet://invite/...`), or `-` to read it from stdin (avoids exposing the
+    /// one-time invite secret in process listings or shell history).
     pub invite_uri: String,
 
     /// Directory to store device.key, bundle.signed, and node.toml.
@@ -107,6 +110,19 @@ pub struct JoinArgs {
     pub force: bool,
 }
 
+impl fmt::Debug for JoinArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinArgs")
+            .field("invite_uri", &"<redacted>")
+            .field("out_dir", &self.out_dir)
+            .field("name", &self.name)
+            .field("status_socket", &self.status_socket)
+            .field("require_relay_v3", &self.require_relay_v3)
+            .field("force", &self.force)
+            .finish()
+    }
+}
+
 pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
     let admin_dir = default_admin_dir();
     let admin_key_path = args
@@ -123,6 +139,7 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
     });
 
     ensure!(args.ttl >= 10, "--ttl must be at least 10 seconds");
+    validate_dns_tld(&args.dns_tld)?;
 
     let admin_key = load_and_lock(&admin_key_path).with_context(|| {
         format!(
@@ -136,7 +153,7 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
             bundle_toml_path.display()
         )
     })?;
-    let mut payload = BundlePayload::from_toml_str(&raw_toml)?;
+    let payload = BundlePayload::from_toml_str(&raw_toml)?;
 
     let suggested_name = match &args.name {
         Some(raw) => Some(sanitize_device_name(raw)?),
@@ -213,88 +230,98 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
     let push_bundle = args.push_bundle;
 
     let enrolled = tokio::select! {
-        res = server.accept_one(|pending| {
-            if let Some(existing) = payload.device_by_id(&pending.endpoint_id) {
-                return Ok(ApprovalDecision::Reject {
-                    reason: format!(
-                        "device endpoint_id {} is already enrolled as {:?} ({})",
-                        pending.endpoint_id, existing.name, existing.ipv4
-                    ),
-                });
-            }
-
-            let assigned_name = match &fixed_name {
-                Some(n) => n.clone(),
-                None => sanitize_device_name(&pending.requested_hostname)?,
-            };
-            if payload.device_by_name(&assigned_name).is_some() {
-                return Ok(ApprovalDecision::Reject {
-                    reason: format!(
-                        "device name {assigned_name:?} is already in use; re-run invite with --name"
-                    ),
-                });
-            }
-
-            let assigned_ipv4 = match fixed_ip {
-                Some(ip) => ip,
-                None => next_available_ipv4(&payload)?,
-            };
-            let next_serial = payload
-                .serial
-                .checked_add(1)
-                .ok_or_else(|| anyhow!("bundle serial overflow"))?;
-
-            println!();
-            println!("Incoming join request:");
-            println!("  device_name: {assigned_name}");
-            println!("  endpoint_id: {}", pending.endpoint_id);
-            println!("  assign_ipv4: {assigned_ipv4}");
-            println!("  tags:        {tags:?}");
-            println!("  new_serial:  {next_serial}");
-
-            if !auto_approve {
-                print!("Approve and sign bundle serial {next_serial}? [y/N]: ");
-                io::stdout().flush()?;
-                let mut line = String::new();
-                io::stdin().read_line(&mut line)?;
-                let answer = line.trim().to_ascii_lowercase();
-                if answer != "y" && answer != "yes" {
+        res = server.accept_one_async(|pending| {
+            let fixed_name = fixed_name.clone();
+            let tags = tags.clone();
+            let dns_tld = dns_tld.clone();
+            let bundle_toml_path = bundle_toml_path.clone();
+            let bundle_out_path = bundle_out_path.clone();
+            let push_bundle = push_bundle.clone();
+            let admin_secret = admin_key.secret_key().clone();
+            let current_payload = payload.clone();
+            async move {
+                if let Some(existing) = current_payload.device_by_id(&pending.endpoint_id) {
                     return Ok(ApprovalDecision::Reject {
-                        reason: "denied by admin".to_owned(),
+                        reason: format!(
+                            "device endpoint_id {} is already enrolled as {:?} ({})",
+                            pending.endpoint_id, existing.name, existing.ipv4
+                        ),
                     });
                 }
+
+                let assigned_name = match &fixed_name {
+                    Some(n) => n.clone(),
+                    None => sanitize_device_name(&pending.requested_hostname)?,
+                };
+                if current_payload.device_by_name(&assigned_name).is_some() {
+                    return Ok(ApprovalDecision::Reject {
+                        reason: format!(
+                            "device name {assigned_name:?} is already in use; re-run invite with --name"
+                        ),
+                    });
+                }
+
+                let assigned_ipv4 = match fixed_ip {
+                    Some(ip) => ip,
+                    None => next_available_ipv4(&current_payload)?,
+                };
+                let next_serial = current_payload
+                    .serial
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("bundle serial overflow"))?;
+
+                println!();
+                println!("Incoming join request:");
+                println!("  device_name: {assigned_name}");
+                println!("  endpoint_id: {}", pending.endpoint_id);
+                println!("  assign_ipv4: {assigned_ipv4}");
+                println!("  tags:        {tags:?}");
+                println!("  new_serial:  {next_serial}");
+
+                if !auto_approve {
+                    print!("Approve and sign bundle serial {next_serial}? [y/N]: ");
+                    io::stdout().flush()?;
+                    let mut line = String::new();
+                    let mut reader = BufReader::new(tokio::io::stdin());
+                    reader.read_line(&mut line).await?;
+                    let answer = line.trim().to_ascii_lowercase();
+                    if answer != "y" && answer != "yes" {
+                        return Ok(ApprovalDecision::Reject {
+                            reason: "denied by admin".to_owned(),
+                        });
+                    }
+                }
+
+                let mut updated = current_payload;
+                updated.serial = next_serial;
+                updated.devices.push(BundleDevice {
+                    name: assigned_name.clone(),
+                    endpoint_id: pending.endpoint_id,
+                    ipv4: assigned_ipv4,
+                    tags,
+                    direct_addrs: Vec::new(),
+                    advertise_routes: Vec::new(),
+                    exit_node: false,
+                });
+                updated.validate()?;
+
+                let updated_toml = toml::to_string_pretty(&updated)
+                    .context("failed to serialize updated bundle.toml")?;
+                let signed = SignedBundle::sign(&updated, &admin_secret)?;
+
+                atomic_write(&bundle_toml_path, updated_toml.as_bytes())?;
+                atomic_write(&bundle_out_path, signed.raw_bytes())?;
+                if let Some(ref push_path) = push_bundle {
+                    atomic_write(push_path, signed.raw_bytes())?;
+                }
+
+                Ok(ApprovalDecision::Approve {
+                    signed_bundle: Box::new(signed),
+                    assigned_name,
+                    assigned_ipv4,
+                    dns_tld,
+                })
             }
-
-            let mut updated = payload.clone();
-            updated.serial = next_serial;
-            updated.devices.push(BundleDevice {
-                name: assigned_name.clone(),
-                endpoint_id: pending.endpoint_id,
-                ipv4: assigned_ipv4,
-                tags: tags.clone(),
-                direct_addrs: Vec::new(),
-                advertise_routes: Vec::new(),
-                exit_node: false,
-            });
-            updated.validate()?;
-
-            let updated_toml = toml::to_string_pretty(&updated)
-                .context("failed to serialize updated bundle.toml")?;
-            let signed = SignedBundle::sign(&updated, admin_key.secret_key())?;
-
-            atomic_write(&bundle_toml_path, updated_toml.as_bytes())?;
-            atomic_write(&bundle_out_path, signed.raw_bytes())?;
-            if let Some(ref push_path) = push_bundle {
-                atomic_write(push_path, signed.raw_bytes())?;
-            }
-            payload = updated;
-
-            Ok(ApprovalDecision::Approve {
-                signed_bundle: Box::new(signed),
-                assigned_name,
-                assigned_ipv4,
-                dns_tld: dns_tld.clone(),
-            })
         }) => res?,
         _ = tokio::signal::ctrl_c() => {
             bail!("invite cancelled by user");
@@ -324,7 +351,17 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
 }
 
 pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
-    let invite = InviteToken::decode_uri(&args.invite_uri)?;
+    let raw_uri = if args.invite_uri.trim() == "-" {
+        let mut buf = String::new();
+        io::stdin()
+            .take(4096)
+            .read_to_string(&mut buf)
+            .context("failed reading invite URI from stdin")?;
+        buf
+    } else {
+        args.invite_uri.clone()
+    };
+    let invite = InviteToken::decode_uri(&raw_uri)?;
 
     let key_path = args.out_dir.join("device.key");
     let bundle_path = args.out_dir.join("bundle.signed");
@@ -367,6 +404,13 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
     let outcome = join_with_invite(&invite, device_key.secret_key().clone(), &hostname).await?;
 
     atomic_write(&bundle_path, outcome.signed_bundle.raw_bytes())?;
+    // Reset/initialize the monotonic serial state file so `--force` re-enrollment
+    // into a fresh mesh never fails with a stale serial rollback error.
+    let serial_path = BundleStore::default_serial_state_path(&bundle_path);
+    atomic_write(
+        &serial_path,
+        format!("{}\n", outcome.signed_bundle.serial()).as_bytes(),
+    )?;
     let node_toml = generate_node_toml(
         invite.admin_pubkey,
         &key_path,

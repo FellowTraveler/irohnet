@@ -177,7 +177,9 @@ impl MeshDnsServer {
     /// Spawns the UDP DNS serving loop until `cancel` is triggered.
     pub fn spawn(self, cancel: CancellationToken) {
         tokio::spawn(async move {
-            let mut buf = [0u8; MAX_UDP_DNS_BYTES];
+            // Allocate +1 byte so datagrams larger than MAX_UDP_DNS_BYTES report len > MAX
+            // instead of being silently truncated and answered.
+            let mut buf = [0u8; MAX_UDP_DNS_BYTES + 1];
             loop {
                 let (len, peer) = tokio::select! {
                     biased;
@@ -186,6 +188,11 @@ impl MeshDnsServer {
                         Ok(pair) => pair,
                         Err(err) => {
                             tracing::debug!(%err, "mesh DNS recv_from error");
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => break,
+                                () = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                            }
                             continue;
                         }
                     },
@@ -244,8 +251,10 @@ pub fn handle_dns_query(packet: &[u8], tld: &str, catalog: &DnsCatalog) -> Optio
         if let Some(name) = catalog.resolve_ip(ip) {
             if qtype == QTYPE_PTR || qtype == QTYPE_ANY {
                 let mut rdata = Vec::new();
-                encode_dns_name(&mut rdata, name, tld);
-                return Some(build_answer_response(id, rd, question, QTYPE_PTR, &rdata));
+                if encode_dns_name(&mut rdata, name, tld) {
+                    return Some(build_answer_response(id, rd, question, QTYPE_PTR, &rdata));
+                }
+                return Some(build_error_response(id, rd, true, RCODE_NOERROR, question));
             }
             return Some(build_error_response(id, rd, true, RCODE_NOERROR, question));
         }
@@ -287,7 +296,8 @@ pub fn handle_dns_query(packet: &[u8], tld: &str, catalog: &DnsCatalog) -> Optio
 /// Parses an uncompressed RFC 1035 domain name starting at `offset`.
 fn parse_question_name(packet: &[u8], mut offset: usize) -> Option<(Vec<String>, usize)> {
     let mut labels = Vec::new();
-    let mut total_len = 0usize;
+    // Reserve 1 octet for the terminating 0x00 root label (RFC 1035 §2.3.4 max 255 octets).
+    let mut total_len = 1usize;
 
     loop {
         let len = usize::from(*packet.get(offset)?);
@@ -311,24 +321,48 @@ fn parse_question_name(packet: &[u8], mut offset: usize) -> Option<(Vec<String>,
     }
 }
 
+fn parse_strict_octet(s: &str) -> Option<u8> {
+    if s.is_empty() || s.len() > 3 || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if s.len() > 1 && s.starts_with('0') {
+        return None;
+    }
+    s.parse().ok()
+}
+
 fn parse_in_addr_arpa(labels: &[String]) -> Option<Ipv4Addr> {
     if labels.len() != 6 || labels[4] != "in-addr" || labels[5] != "arpa" {
         return None;
     }
-    let d: u8 = labels[0].parse().ok()?;
-    let c: u8 = labels[1].parse().ok()?;
-    let b: u8 = labels[2].parse().ok()?;
-    let a: u8 = labels[3].parse().ok()?;
+    let d = parse_strict_octet(&labels[0])?;
+    let c = parse_strict_octet(&labels[1])?;
+    let b = parse_strict_octet(&labels[2])?;
+    let a = parse_strict_octet(&labels[3])?;
     Some(Ipv4Addr::new(a, b, c, d))
 }
 
-fn encode_dns_name(out: &mut Vec<u8>, host: &str, tld: &str) {
+fn is_valid_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    (1..=63).contains(&bytes.len())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        && !bytes.starts_with(b"-")
+        && !bytes.ends_with(b"-")
+}
+
+fn encode_dns_name(out: &mut Vec<u8>, host: &str, tld: &str) -> bool {
+    if !is_valid_dns_label(host) || !is_valid_dns_label(tld) {
+        return false;
+    }
     for label in [host, tld] {
         let bytes = label.as_bytes();
         out.push(bytes.len() as u8);
         out.extend_from_slice(bytes);
     }
     out.push(0);
+    true
 }
 
 fn build_header(
@@ -377,7 +411,8 @@ fn build_answer_response(
     out.extend_from_slice(&rtype.to_be_bytes());
     out.extend_from_slice(&QCLASS_IN.to_be_bytes());
     out.extend_from_slice(&DNS_TTL_SECS.to_be_bytes());
-    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    let rdlen = u16::try_from(rdata.len()).unwrap_or(u16::MAX);
+    out.extend_from_slice(&rdlen.to_be_bytes());
     out.extend_from_slice(rdata);
     out
 }

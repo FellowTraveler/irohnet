@@ -1,5 +1,5 @@
 # iroh-relay 1.6.0 production configuration template for irohnet.
-# Copy to /etc/irohnet/relay.toml, replace placeholders, and chmod 0640 root:iroh-relay.
+# Copy to /etc/iroh-relay/relay.toml, replace placeholders, and chmod 0640 root:iroh-relay.
 
 enable_relay = true
 enable_quic_addr_discovery = true
@@ -30,7 +30,7 @@ prod_tls = true
 # In M4 this can also point to a local HTTP hook fed from the signed bundle.
 [access]
 allowlist = [
-    "0000000000000000000000000000000000000000000000000000000000000000",
+    "<REPLACE_WITH_64_HEX_ENDPOINT_ID>",
 ]
 
 # Connection and per-client receive rate limits (token bucket).

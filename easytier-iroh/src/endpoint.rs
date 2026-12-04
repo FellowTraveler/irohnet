@@ -5,10 +5,14 @@
 //! in-memory [`MemoryLookup`] seeded from configured peers and relay URLs,
 //! tight QUIC stream concurrency limits, and the [`PeerAllowlist`] hook.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    collections::HashSet,
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+};
 
-use anyhow::Context as _;
-use cidr::Ipv4Cidr;
+use anyhow::{Context as _, ensure};
+use cidr::IpCidr;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayProtocolVersion, RelayUrl,
     SecretKey, TransportAddr,
@@ -47,9 +51,9 @@ pub struct IrohEndpointConfig {
     /// Require relay protocol v3 (`iroh-relay` 1.6.0+ with configured
     /// `relay_urls`), preventing relay-to-relay handshake replay attacks.
     pub require_relay_v3: bool,
-    /// Virtual IPv4 subnets (such as the mesh TUN CIDR) that iroh must never
-    /// select as direct underlay paths, preventing tunnel-in-tunnel loops.
-    pub excluded_ipv4_cidrs: Vec<Ipv4Cidr>,
+    /// Virtual IPv4/IPv6 subnets (such as the mesh TUN CIDR and coexisting VPN
+    /// ranges like Tailscale) that iroh must never select as direct underlay paths.
+    pub excluded_cidrs: Vec<IpCidr>,
     /// Additional ALPNs accepted alongside [`PEER_ALPN`] (used in M4 for bundle sync).
     pub extra_alpns: Vec<Vec<u8>>,
 }
@@ -63,7 +67,7 @@ impl std::fmt::Debug for IrohEndpointConfig {
             .field("bind_addr", &self.bind_addr)
             .field("disable_ip_transports", &self.disable_ip_transports)
             .field("require_relay_v3", &self.require_relay_v3)
-            .field("excluded_ipv4_cidrs", &self.excluded_ipv4_cidrs)
+            .field("excluded_cidrs", &self.excluded_cidrs)
             .field("extra_alpns_count", &self.extra_alpns.len())
             .finish()
     }
@@ -76,12 +80,22 @@ pub struct IrohEndpoint {
     endpoint: Endpoint,
     lookup: MemoryLookup,
     allowlist: PeerAllowlist,
-    relay_urls: Vec<RelayUrl>,
+    relay_urls: Arc<Mutex<Vec<RelayUrl>>>,
+    known_peers: Arc<Mutex<HashSet<EndpointId>>>,
 }
 
 impl IrohEndpoint {
     /// Binds a new [`iroh::Endpoint`] according to `config`.
     pub async fn bind(config: IrohEndpointConfig) -> anyhow::Result<Self> {
+        ensure!(
+            !config.disable_ip_transports || !config.relay_urls.is_empty(),
+            "disable_ip_transports requires at least one relay_url"
+        );
+        ensure!(
+            !config.require_relay_v3 || !config.relay_urls.is_empty(),
+            "require_relay_v3 requires at least one relay_url"
+        );
+
         let local_id = config.secret_key.public();
 
         let allowlist = PeerAllowlist::new(
@@ -93,11 +107,13 @@ impl IrohEndpoint {
         );
 
         let lookup = MemoryLookup::new();
+        let mut initial_peers = HashSet::new();
         for peer in &config.peers {
             if peer.id == local_id {
                 continue;
             }
             seed_peer_lookup(&lookup, peer.id, &config.relay_urls, &peer.direct_addrs);
+            initial_peers.insert(peer.id);
         }
 
         let relay_mode = if config.relay_urls.is_empty() {
@@ -122,7 +138,7 @@ impl IrohEndpoint {
             .address_lookup(lookup.clone())
             .hooks(allowlist.clone())
             .transport_config(transport_config)
-            .path_selector(Arc::new(MeshPathSelector::new(config.excluded_ipv4_cidrs)));
+            .path_selector(Arc::new(MeshPathSelector::new(config.excluded_cidrs)));
 
         if config.require_relay_v3 {
             builder = builder.min_relay_protocol_version(RelayProtocolVersion::V3);
@@ -146,7 +162,8 @@ impl IrohEndpoint {
             endpoint,
             lookup,
             allowlist,
-            relay_urls: config.relay_urls,
+            relay_urls: Arc::new(Mutex::new(config.relay_urls)),
+            known_peers: Arc::new(Mutex::new(initial_peers)),
         })
     }
 
@@ -173,23 +190,38 @@ impl IrohEndpoint {
     /// Updates a peer's addressing hints (combining `direct_addrs` with the
     /// endpoint's configured `relay_urls`).
     pub fn set_peer_addrs(&self, id: EndpointId, direct_addrs: &[SocketAddr]) {
-        seed_peer_lookup(&self.lookup, id, &self.relay_urls, direct_addrs);
+        let relays = self
+            .relay_urls
+            .lock()
+            .expect("relay_urls lock poisoned")
+            .clone();
+        seed_peer_lookup(&self.lookup, id, &relays, direct_addrs);
+        self.known_peers
+            .lock()
+            .expect("known_peers lock poisoned")
+            .insert(id);
     }
 
     /// Refreshes addressing hints in `MemoryLookup` from an updated signed
-    /// bundle's relay URLs and member peer hints.
+    /// bundle's relay URLs and member peer hints, pruning removed/revoked peers.
     pub fn sync_peers(&self, relay_urls: &[RelayUrl], peers: &[PeerHint]) {
-        let relays = if relay_urls.is_empty() {
-            &self.relay_urls
-        } else {
-            relay_urls
-        };
+        {
+            let mut guard = self.relay_urls.lock().expect("relay_urls lock poisoned");
+            *guard = relay_urls.to_vec();
+        }
         let local_id = self.id();
+        let mut next_peers = HashSet::new();
         for peer in peers {
             if peer.id != local_id {
-                seed_peer_lookup(&self.lookup, peer.id, relays, &peer.direct_addrs);
+                seed_peer_lookup(&self.lookup, peer.id, relay_urls, &peer.direct_addrs);
+                next_peers.insert(peer.id);
             }
         }
+        let mut known = self.known_peers.lock().expect("known_peers lock poisoned");
+        for removed in known.difference(&next_peers) {
+            self.lookup.remove_endpoint_info(*removed);
+        }
+        *known = next_peers;
     }
 
     /// Gracefully closes the underlying iroh endpoint.
@@ -228,7 +260,7 @@ mod tests {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
             require_relay_v3: false,
-            excluded_ipv4_cidrs: Vec::new(),
+            excluded_cidrs: Vec::new(),
             extra_alpns: Vec::new(),
         }
     }

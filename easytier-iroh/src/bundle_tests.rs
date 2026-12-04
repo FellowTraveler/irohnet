@@ -209,3 +209,36 @@ fn bundle_store_enforces_monotonic_serial_across_updates_and_restarts() {
     let reloaded = BundleStore::load(admin.public(), bundle_path, None).unwrap();
     assert_eq!(reloaded.current().serial(), 2);
 }
+
+#[test]
+fn rejects_slash_zero_subnet_canonicalizes_envelope_and_inspect_is_readonly() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = SecretKey::generate();
+    let dev_a = SecretKey::generate().public();
+    let dev_b = SecretKey::generate().public();
+
+    // 0.0.0.0/0 subnet must be rejected.
+    let mut bad_subnet = sample_payload(1, dev_a, dev_b);
+    bad_subnet.subnet = "0.0.0.0/0".parse().unwrap();
+    assert!(bad_subnet.validate().is_err());
+
+    // Comment padding in untrusted wire bytes must be stripped by canonicalization.
+    let b1 = SignedBundle::sign(&sample_payload(1, dev_a, dev_b), &admin).unwrap();
+    let mut padded = b"# ".to_vec();
+    padded.extend(std::iter::repeat_n(b'A', 4096));
+    padded.push(b'\n');
+    padded.extend_from_slice(b1.raw_bytes());
+    let verified = SignedBundle::verify_bytes(&padded, &admin.public()).unwrap();
+    assert!(verified.raw_bytes().len() < padded.len() - 4000);
+
+    // BundleStore::inspect must verify without creating `.serial`.
+    let bundle_path = dir.path().join("bundle.signed");
+    let serial_path = BundleStore::default_serial_state_path(&bundle_path);
+    fs::write(&bundle_path, b1.raw_bytes()).unwrap();
+    let inspected = BundleStore::inspect(admin.public(), &bundle_path, None).unwrap();
+    assert_eq!(inspected.serial(), 1);
+    assert!(
+        !serial_path.exists(),
+        "BundleStore::inspect must not mutate disk"
+    );
+}

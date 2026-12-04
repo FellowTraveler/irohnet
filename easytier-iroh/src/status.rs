@@ -6,10 +6,10 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, ensure};
@@ -19,8 +19,12 @@ use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{UnixListener, UnixStream},
     sync::Semaphore,
+    task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
+
+const SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(250);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 use crate::{guard::GuardStats, tunnel::path_kind_label};
 
@@ -118,6 +122,8 @@ pub struct StatusSnapshot {
 /// Callback supplying a fresh [`StatusSnapshot`] for each `irohnet status` query.
 pub type StatusProvider = Arc<dyn Fn() -> StatusSnapshot + Send + Sync>;
 
+type SnapshotCache = Arc<Mutex<Option<(Instant, Arc<Vec<u8>>)>>>;
+
 /// Unix domain socket server emitting read-only JSON status snapshots.
 pub struct StatusServer {
     listener: UnixListener,
@@ -129,18 +135,63 @@ impl StatusServer {
     /// Binds a fresh Unix socket at `socket_path` (removing any stale socket
     /// left by a previous crashed daemon).
     pub fn bind(socket_path: PathBuf, provider: StatusProvider) -> anyhow::Result<Self> {
-        if let Some(parent) = socket_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent).with_context(|| {
-                format!("failed to create status socket dir {}", parent.display())
-            })?;
+        let parent = match socket_path.parent() {
+            Some(p) if !p.as_os_str().is_empty() => {
+                fs::create_dir_all(p).with_context(|| {
+                    format!("failed to create status socket dir {}", p.display())
+                })?;
+                p
+            }
+            _ => Path::new("."),
+        };
+
+        let parent_meta = fs::metadata(parent)
+            .with_context(|| format!("failed to stat status socket dir {}", parent.display()))?;
+        let parent_mode = parent_meta.permissions().mode();
+        // SAFETY: `geteuid()` is a standard POSIX query with no memory safety preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if euid == 0 {
+            ensure!(
+                parent_meta.uid() == 0 && (parent_mode & 0o002 == 0),
+                "refusing to bind root status socket {} in untrusted/world-writable directory {}",
+                socket_path.display(),
+                parent.display()
+            );
         }
-        if socket_path.exists() {
-            let _ = fs::remove_file(&socket_path);
+
+        match fs::symlink_metadata(&socket_path) {
+            Ok(meta) => {
+                ensure!(
+                    meta.file_type().is_socket(),
+                    "refusing to remove non-socket path at status_socket_path {}",
+                    socket_path.display()
+                );
+                fs::remove_file(&socket_path).with_context(|| {
+                    format!("failed to remove stale socket {}", socket_path.display())
+                })?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to inspect status socket {}", socket_path.display())
+                });
+            }
         }
+
         let listener = UnixListener::bind(&socket_path)
             .with_context(|| format!("failed to bind status socket {}", socket_path.display()))?;
+
+        let bound_meta = fs::symlink_metadata(&socket_path).with_context(|| {
+            format!(
+                "failed to stat bound status socket {}",
+                socket_path.display()
+            )
+        })?;
+        ensure!(
+            bound_meta.file_type().is_socket(),
+            "status socket path {} changed unexpectedly after bind",
+            socket_path.display()
+        );
         // Read-only public status endpoint: allow non-root users to run `irohnet status`.
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666)).with_context(
             || {
@@ -162,9 +213,10 @@ impl StatusServer {
     }
 
     /// Spawns the status accept loop until `cancel` triggers, then unlinks the socket.
-    pub fn spawn(self, cancel: CancellationToken) {
+    pub fn spawn(self, cancel: CancellationToken) -> JoinHandle<()> {
         tokio::spawn(async move {
             let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
+            let cache: SnapshotCache = Arc::new(Mutex::new(None));
             loop {
                 let (mut stream, _) = tokio::select! {
                     biased;
@@ -173,6 +225,11 @@ impl StatusServer {
                         Ok(pair) => pair,
                         Err(err) => {
                             tracing::debug!(%err, "status socket accept error");
+                            tokio::select! {
+                                biased;
+                                () = cancel.cancelled() => break,
+                                () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
+                            }
                             continue;
                         }
                     },
@@ -181,11 +238,31 @@ impl StatusServer {
                     continue;
                 };
                 let provider = self.provider.clone();
+                let cache = cache.clone();
                 tokio::spawn(async move {
                     let _permit = permit;
-                    let snapshot = provider();
-                    if let Ok(mut payload) = serde_json::to_vec(&snapshot) {
-                        payload.push(b'\n');
+                    let payload = {
+                        let now = Instant::now();
+                        let guard = cache.lock().expect("status cache lock poisoned");
+                        if let Some((at, ref bytes)) = *guard
+                            && now.saturating_duration_since(at) < SNAPSHOT_CACHE_TTL
+                        {
+                            Some(bytes.clone())
+                        } else {
+                            drop(guard);
+                            let snapshot = provider();
+                            if let Ok(mut bytes) = serde_json::to_vec(&snapshot) {
+                                bytes.push(b'\n');
+                                let arc = Arc::new(bytes);
+                                *cache.lock().expect("status cache lock poisoned") =
+                                    Some((Instant::now(), arc.clone()));
+                                Some(arc)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    if let Some(payload) = payload {
                         let _ = tokio::time::timeout(IO_TIMEOUT, async {
                             stream.write_all(&payload).await?;
                             stream.shutdown().await
@@ -194,8 +271,12 @@ impl StatusServer {
                     }
                 });
             }
-            let _ = fs::remove_file(&self.socket_path);
-        });
+            if fs::symlink_metadata(&self.socket_path)
+                .is_ok_and(|meta| meta.file_type().is_socket())
+            {
+                let _ = fs::remove_file(&self.socket_path);
+            }
+        })
     }
 }
 

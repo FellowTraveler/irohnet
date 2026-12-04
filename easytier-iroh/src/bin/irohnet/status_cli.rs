@@ -31,11 +31,19 @@ pub async fn cmd_status(
     Ok(())
 }
 
+fn sanitize_terminal(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
 fn print_human_status(s: &StatusSnapshot) {
-    println!("irohnet {} ({})", s.version, s.mode);
-    println!("  hostname:     {}", s.hostname);
-    println!("  endpoint_id:  {}", s.endpoint_id);
-    println!("  virtual_ipv4: {}", s.virtual_ipv4);
+    println!(
+        "irohnet {} ({})",
+        sanitize_terminal(&s.version),
+        sanitize_terminal(&s.mode)
+    );
+    println!("  hostname:     {}", sanitize_terminal(&s.hostname));
+    println!("  endpoint_id:  {}", sanitize_terminal(&s.endpoint_id));
+    println!("  virtual_ipv4: {}", sanitize_terminal(&s.virtual_ipv4));
     println!("  uptime:       {}s", s.uptime_secs);
     if let Some(serial) = s.bundle_serial {
         println!(
@@ -44,19 +52,29 @@ fn print_human_status(s: &StatusSnapshot) {
         );
     }
     if let Some(ref dns) = s.dns_listen {
-        println!("  mesh_dns:     {} (*.{})", dns, s.dns_tld);
+        println!(
+            "  mesh_dns:     {} (*.{})",
+            sanitize_terminal(dns),
+            sanitize_terminal(&s.dns_tld)
+        );
     }
     if !s.advertise_routes.is_empty() {
-        println!("  adv_routes:   {}", s.advertise_routes.join(", "));
+        let joined: Vec<String> = s
+            .advertise_routes
+            .iter()
+            .map(|r| sanitize_terminal(r))
+            .collect();
+        println!("  adv_routes:   {}", joined.join(", "));
     }
     if !s.peer_routes.is_empty() {
-        println!("  peer_routes:  {}", s.peer_routes.join(", "));
+        let joined: Vec<String> = s.peer_routes.iter().map(|r| sanitize_terminal(r)).collect();
+        println!("  peer_routes:  {}", joined.join(", "));
     }
     if s.exit_node {
         println!("  exit_node:    enabled");
     }
     if let Some(ref exit) = s.using_exit_node {
-        println!("  using_exit:   {exit}");
+        println!("  using_exit:   {}", sanitize_terminal(exit));
     }
     if let Some(ref g) = s.guard {
         println!(
@@ -73,16 +91,22 @@ fn print_human_status(s: &StatusSnapshot) {
     }
     println!("  peers ({}):", s.peers.len());
     for peer in &s.peers {
-        let label = peer.name.as_deref().unwrap_or("-");
-        let ip = peer.ipv4.as_deref().unwrap_or("-");
-        let short_id = &peer.endpoint_id[..peer.endpoint_id.len().min(10)];
-        let addr = peer.remote_addr.as_deref().unwrap_or("-");
+        let label = sanitize_terminal(peer.name.as_deref().unwrap_or("-"));
+        let ip = sanitize_terminal(peer.ipv4.as_deref().unwrap_or("-"));
+        let short_id: String = peer
+            .endpoint_id
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(10)
+            .collect();
+        let addr = sanitize_terminal(peer.remote_addr.as_deref().unwrap_or("-"));
+        let path = sanitize_terminal(&peer.path);
         let dgram = peer
             .max_datagram
             .map_or_else(|| "-".to_owned(), |n| format!("{n}B"));
         println!(
             "    {:<14} {:<15} {:<10} {:<12} dgram={:<6} {}",
-            label, ip, short_id, peer.path, dgram, addr
+            label, ip, short_id, path, dgram, addr
         );
     }
 }

@@ -488,4 +488,135 @@ fn enforces_signed_subnet_routes_and_exit_node_grants_fail_closed() {
         g_client.check_ingress(id_router, &bogus_exit),
         GuardDecision::Deny(GuardDropReason::ForbiddenFlags)
     );
+
+    // Exit-node SSRF to loopback / cloud metadata / multicast / broadcast must fail closed!
+    for forbidden_ip in [
+        "127.0.0.1",
+        "169.254.169.254",
+        "224.0.0.1",
+        "255.255.255.255",
+    ] {
+        let mut ssrf_pkt = wrap_zc(
+            PacketType::Data,
+            &build_ipv4_tcp(
+                ip_client,
+                forbidden_ip.parse().unwrap(),
+                50010,
+                443,
+                TCP_FLAG_SYN,
+                0,
+            ),
+        );
+        ssrf_pkt
+            .mut_peer_manager_header()
+            .unwrap()
+            .set_exit_node(true);
+        assert_eq!(
+            g_router.check_ingress(id_client, &ssrf_pkt),
+            GuardDecision::Deny(GuardDropReason::AddressSpoof),
+            "expected SSRF destination {forbidden_ip} to be dropped"
+        );
+    }
+
+    // Setting EXIT_NODE flag toward an advertised subnet IP must NOT bypass `cidr:` rules!
+    let mut exit_bypass = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_client, ip_lan, 50011, 443, TCP_FLAG_SYN, 0),
+    );
+    exit_bypass
+        .mut_peer_manager_header()
+        .unwrap()
+        .set_exit_node(true);
+    assert_eq!(
+        g_router.check_ingress(id_client, &exit_bypass),
+        GuardDecision::Deny(GuardDropReason::AddressSpoof)
+    );
+
+    // NO_PROXY flag on Data packets must fail closed!
+    let mut no_proxy_pkt = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_client, ip_lan, 50012, 80, TCP_FLAG_SYN, 0),
+    );
+    no_proxy_pkt
+        .mut_peer_manager_header()
+        .unwrap()
+        .set_no_proxy(true);
+    assert_eq!(
+        g_router.check_ingress(id_client, &no_proxy_pkt),
+        GuardDecision::Deny(GuardDropReason::ForbiddenFlags)
+    );
+}
+
+#[test]
+fn rejects_control_forwarding_control_flood_ipv4_options_port_zero_and_bad_tcp_flags() {
+    use crate::packet_parse::{TCP_FLAG_FIN, TCP_FLAG_RST};
+
+    let (id_a, _id_b, _g_a, g_b) = make_pair_guards();
+    let ip_a: Ipv4Addr = "10.77.0.1".parse().unwrap();
+    let ip_b: Ipv4Addr = "10.77.0.2".parse().unwrap();
+
+    // Control packet with forward_counter > 2 must be dropped (no multi-hop control relay).
+    let mut fwd_rpc = wrap_zc(PacketType::RpcReq, b"rpc-payload");
+    fwd_rpc.mut_peer_manager_header().unwrap().forward_counter = 3;
+    assert_eq!(
+        g_b.check_ingress(id_a, &fwd_rpc),
+        GuardDecision::Deny(GuardDropReason::ForwardedData)
+    );
+
+    // Port 0 and illegal TCP flag combinations must be dropped as MalformedL4.
+    let port_zero = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_a, ip_b, 0, 22, TCP_FLAG_SYN, 0),
+    );
+    assert_eq!(
+        g_b.check_ingress(id_a, &port_zero),
+        GuardDecision::Deny(GuardDropReason::MalformedL4)
+    );
+    for bad_flags in [
+        0u8,
+        TCP_FLAG_SYN | TCP_FLAG_FIN,
+        TCP_FLAG_SYN | TCP_FLAG_RST,
+        TCP_FLAG_FIN | TCP_FLAG_RST,
+    ] {
+        let bad = wrap_zc(
+            PacketType::Data,
+            &build_ipv4_tcp(ip_a, ip_b, 50000, 22, bad_flags, 0),
+        );
+        assert_eq!(
+            g_b.check_ingress(id_a, &bad),
+            GuardDecision::Deny(GuardDropReason::MalformedL4),
+            "expected bad TCP flags 0x{bad_flags:02x} to fail closed"
+        );
+    }
+
+    // IPv4 options (IHL = 6 -> 24 bytes) must be rejected as MalformedIp.
+    let mut with_opts = vec![0u8; 44];
+    with_opts[0] = 0x46; // v4, ihl=6
+    with_opts[2..4].copy_from_slice(&44u16.to_be_bytes());
+    with_opts[9] = IP_PROTO_TCP;
+    with_opts[12..16].copy_from_slice(&ip_a.octets());
+    with_opts[16..20].copy_from_slice(&ip_b.octets());
+    with_opts[24..26].copy_from_slice(&50000u16.to_be_bytes());
+    with_opts[26..28].copy_from_slice(&22u16.to_be_bytes());
+    with_opts[36] = 5 << 4;
+    with_opts[37] = TCP_FLAG_SYN;
+    let opts_pkt = wrap_zc(PacketType::Data, &with_opts);
+    assert_eq!(
+        g_b.check_ingress(id_a, &opts_pkt),
+        GuardDecision::Deny(GuardDropReason::MalformedIp)
+    );
+
+    // Control-plane flood from a single peer must trigger ControlRateLimited.
+    let now = std::time::Instant::now();
+    let ping_ctrl = wrap_zc(PacketType::Ping, b"p");
+    let mut hit_limit = false;
+    for _ in 0..600 {
+        if g_b.check_packet(id_a, &ping_ctrl, false, now)
+            == GuardDecision::Deny(GuardDropReason::ControlRateLimited)
+        {
+            hit_limit = true;
+            break;
+        }
+    }
+    assert!(hit_limit, "expected control-plane flood to hit rate limit");
 }

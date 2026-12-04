@@ -12,14 +12,17 @@ use std::{
     fmt,
     fs::{self, File, OpenOptions, TryLockError},
     io::{ErrorKind, Read as _, Write as _},
-    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     str::FromStr as _,
 };
 
 use anyhow::{Context as _, bail, ensure};
 use iroh::{EndpointId, SecretKey};
+use rand::RngCore as _;
 use zeroize::Zeroizing;
+
+use crate::bundle_store::{atomic_write_with_mode, read_bounded_file};
 
 /// Exact mode for newly created device secret key files (`rw-------`).
 const SECRET_KEY_MODE: u32 = 0o600;
@@ -126,7 +129,11 @@ pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
 /// root-owned LaunchDaemon key read by a non-root user), falls back to the
 /// sibling `.pub` file.
 pub fn read_endpoint_id(key_path: &Path) -> anyhow::Result<EndpointId> {
-    match OpenOptions::new().read(true).open(key_path) {
+    match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(key_path)
+    {
         Ok(mut file) => {
             verify_file_permissions(&file, key_path)?;
             let secret = read_secret_from_file(&mut file, key_path)?;
@@ -134,13 +141,15 @@ pub fn read_endpoint_id(key_path: &Path) -> anyhow::Result<EndpointId> {
         }
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
             let pub_path = public_id_path(key_path);
-            let raw = fs::read_to_string(&pub_path).with_context(|| {
+            let bytes = read_bounded_file(&pub_path, 256).with_context(|| {
                 format!(
                     "cannot read key {} (permission denied) and fallback {} is unavailable",
                     key_path.display(),
                     pub_path.display()
                 )
             })?;
+            let raw = String::from_utf8(bytes)
+                .with_context(|| format!("non-UTF-8 endpoint ID in {}", pub_path.display()))?;
             raw.trim()
                 .parse::<EndpointId>()
                 .with_context(|| format!("invalid endpoint ID in {}", pub_path.display()))
@@ -163,36 +172,53 @@ fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
     let secret = SecretKey::generate();
     let encoded = encode_secret_hex(&secret);
 
-    let mut file = match OpenOptions::new()
+    let mut nonce = [0u8; 12];
+    rand::thread_rng().fill_bytes(&mut nonce);
+    let suffix: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+    let mut tmp_name = key_path.as_os_str().to_os_string();
+    tmp_name.push(format!(".tmp.{suffix}"));
+    let tmp_path = PathBuf::from(tmp_name);
+
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(SECRET_KEY_MODE)
-        .open(key_path)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => return Ok(()),
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("failed to create device key {}", key_path.display()));
+        .open(&tmp_path)
+        .with_context(|| format!("failed to create temp device key {}", tmp_path.display()))?;
+
+    let write_res = (|| -> std::io::Result<()> {
+        file.set_permissions(fs::Permissions::from_mode(SECRET_KEY_MODE))?;
+        file.write_all(encoded.as_bytes())?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("failed to write device key {}", key_path.display()));
+    }
+
+    let link_res = fs::hard_link(&tmp_path, key_path);
+    let _ = fs::remove_file(&tmp_path);
+    match link_res {
+        Ok(()) => {
+            write_public_id_file(&public_id_path(key_path), secret.public())?;
+            Ok(())
         }
-    };
-
-    // Enforce 0600 explicitly regardless of process umask.
-    fs::set_permissions(key_path, fs::Permissions::from_mode(SECRET_KEY_MODE))
-        .with_context(|| format!("failed to set 0600 permissions on {}", key_path.display()))?;
-
-    file.write_all(encoded.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("failed to write device key {}", key_path.display()))?;
-
-    write_public_id_file(&public_id_path(key_path), secret.public())?;
-    Ok(())
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to install device key {}", key_path.display()))
+        }
+    }
 }
 
 fn open_and_check_permissions(key_path: &Path) -> anyhow::Result<File> {
     let file = OpenOptions::new()
         .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(key_path)
         .with_context(|| format!("failed to open device key {}", key_path.display()))?;
     verify_file_permissions(&file, key_path)?;
@@ -208,6 +234,14 @@ fn verify_file_permissions(file: &File, key_path: &Path) -> anyhow::Result<()> {
         "device key path {} is not a regular file",
         key_path.display()
     );
+    // SAFETY: `geteuid()` is a standard POSIX query with no memory safety preconditions.
+    let euid = unsafe { libc::geteuid() };
+    ensure!(
+        meta.uid() == euid,
+        "refusing to use device key {} owned by uid {} (expected current euid {euid})",
+        key_path.display(),
+        meta.uid()
+    );
     let mode = meta.permissions().mode() & 0o777;
     ensure!(
         mode & FORBIDDEN_MODE_BITS == 0,
@@ -220,7 +254,8 @@ fn verify_file_permissions(file: &File, key_path: &Path) -> anyhow::Result<()> {
 
 fn read_secret_from_file(file: &mut File, key_path: &Path) -> anyhow::Result<SecretKey> {
     let mut raw = Zeroizing::new(String::new());
-    file.read_to_string(&mut raw)
+    file.take(256)
+        .read_to_string(&mut raw)
         .with_context(|| format!("failed to read device key {}", key_path.display()))?;
     let trimmed = raw.trim();
     ensure!(
@@ -244,17 +279,8 @@ fn encode_secret_hex(secret: &SecretKey) -> Zeroizing<String> {
 }
 
 fn write_public_id_file(pub_path: &Path, id: EndpointId) -> anyhow::Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(PUBLIC_ID_MODE)
-        .open(pub_path)
-        .with_context(|| format!("failed to open public ID file {}", pub_path.display()))?;
-    file.write_all(format!("{id}\n").as_bytes())
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("failed to write public ID file {}", pub_path.display()))?;
-    Ok(())
+    atomic_write_with_mode(pub_path, format!("{id}\n").as_bytes(), PUBLIC_ID_MODE)
+        .with_context(|| format!("failed to write public ID file {}", pub_path.display()))
 }
 
 #[cfg(test)]

@@ -42,6 +42,7 @@ unknown-registry = "deny"
 unknown-git = "warn"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
 allow-git = [
+    "https://github.com/EasyTier/kcp-sys",
     "https://github.com/EasyTier/rust-tun",
     "https://github.com/EasyTier/tokio-websockets",
     "https://github.com/EasyTier/thunk.git",

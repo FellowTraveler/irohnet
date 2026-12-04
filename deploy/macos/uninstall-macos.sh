@@ -22,7 +22,7 @@ fi
 
 PLIST="/Library/LaunchDaemons/com.irohnet.daemon.plist"
 if launchctl print system/com.irohnet.daemon >/dev/null 2>&1; then
-  launchctl bootout system "$PLIST" || true
+  launchctl bootout system/com.irohnet.daemon || launchctl bootout system "$PLIST" || true
 fi
 
 rm -f "$PLIST" \

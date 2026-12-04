@@ -12,7 +12,9 @@ pub(crate) const IP_PROTO_ICMP: u8 = 1;
 pub(crate) const IP_PROTO_TCP: u8 = 6;
 pub(crate) const IP_PROTO_UDP: u8 = 17;
 
+pub(crate) const TCP_FLAG_FIN: u8 = 0x01;
 pub(crate) const TCP_FLAG_SYN: u8 = 0x02;
+pub(crate) const TCP_FLAG_RST: u8 = 0x04;
 pub(crate) const TCP_FLAG_ACK: u8 = 0x10;
 
 pub(crate) const ICMP_TYPE_ECHO_REPLY: u8 = 0;
@@ -25,6 +27,7 @@ pub enum ParsedL4 {
         src_port: u16,
         dst_port: u16,
         is_pure_syn: bool,
+        is_closing: bool,
     },
     Udp {
         src_port: u16,
@@ -55,7 +58,8 @@ pub fn parse_ipv4_packet(payload: &[u8]) -> Result<ParsedIpv4, GuardDropReason> 
         return Err(GuardDropReason::MalformedIp);
     }
     let ihl = usize::from(payload[0] & 0x0f) * 4;
-    if ihl < 20 || ihl > payload.len() {
+    // Reject IPv4 options (e.g. LSRR/SSRR source routing); only standard 20-byte headers allowed.
+    if ihl != 20 || ihl > payload.len() {
         return Err(GuardDropReason::MalformedIp);
     }
     let total_len = usize::from(u16::from_be_bytes([payload[2], payload[3]]));
@@ -92,12 +96,24 @@ fn parse_tcp(buf: &[u8]) -> Result<ParsedL4, GuardDropReason> {
     }
     let src_port = u16::from_be_bytes([buf[0], buf[1]]);
     let dst_port = u16::from_be_bytes([buf[2], buf[3]]);
+    if src_port == 0 || dst_port == 0 {
+        return Err(GuardDropReason::MalformedL4);
+    }
     let flags = buf[13];
-    let is_pure_syn = (flags & TCP_FLAG_SYN != 0) && (flags & TCP_FLAG_ACK == 0);
+    let has_syn = flags & TCP_FLAG_SYN != 0;
+    let has_fin = flags & TCP_FLAG_FIN != 0;
+    let has_rst = flags & TCP_FLAG_RST != 0;
+    // Reject illegal TCP flag combinations (null scan, SYN+FIN, SYN+RST, FIN+RST).
+    if flags == 0 || (has_syn && has_fin) || (has_syn && has_rst) || (has_fin && has_rst) {
+        return Err(GuardDropReason::MalformedL4);
+    }
+    let is_pure_syn = has_syn && (flags & TCP_FLAG_ACK == 0);
+    let is_closing = has_fin || has_rst;
     Ok(ParsedL4::Tcp {
         src_port,
         dst_port,
         is_pure_syn,
+        is_closing,
     })
 }
 
@@ -111,6 +127,9 @@ fn parse_udp(buf: &[u8]) -> Result<ParsedL4, GuardDropReason> {
     }
     let src_port = u16::from_be_bytes([buf[0], buf[1]]);
     let dst_port = u16::from_be_bytes([buf[2], buf[3]]);
+    if src_port == 0 || dst_port == 0 {
+        return Err(GuardDropReason::MalformedL4);
+    }
     Ok(ParsedL4::Udp { src_port, dst_port })
 }
 

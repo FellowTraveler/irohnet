@@ -26,6 +26,18 @@
   <key>ThrottleInterval</key>
   <integer>5</integer>
 
+  <key>SoftResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+
   <key>StandardOutPath</key>
   <string>/var/log/irohnet/irohnet.log</string>
 

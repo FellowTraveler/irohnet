@@ -53,6 +53,10 @@ pub fn run_dns_command(cmd: DnsCommand) -> Result<()> {
                 addr.ip().is_loopback(),
                 "resolver address {addr} must be a loopback address"
             );
+            ensure!(
+                addr.port() != 0,
+                "resolver port must be non-zero (got {addr})"
+            );
             validate_dns_tld(&tld)?;
 
             let resolver_path = format!("/etc/resolver/{tld}");
@@ -63,7 +67,7 @@ pub fn run_dns_command(cmd: DnsCommand) -> Result<()> {
             println!("# Install on macOS (routes only *.{tld} queries; Tailscale is untouched):");
             println!("sudo mkdir -p /etc/resolver");
             println!(
-                "printf 'nameserver {}\\nport {}\\n' | sudo tee {resolver_path} >/dev/null",
+                "printf 'nameserver {}\\nport {}\\n' | sudo tee {resolver_path} >/dev/null && sudo chmod 0644 {resolver_path}",
                 addr.ip(),
                 addr.port()
             );
