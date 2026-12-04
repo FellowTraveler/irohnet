@@ -56,6 +56,15 @@ pub fn validate_manual_url(url: &Url) -> anyhow::Result<()> {
     }
 }
 
+/// Checks a connector URL for one host: schemes the host connects as external
+/// tunnels are valid even when core has no built-in transport for them.
+pub(crate) fn validate_connector_url(url: &Url, external_supported: bool) -> anyhow::Result<()> {
+    if external_supported {
+        return Ok(());
+    }
+    validate_manual_url(url)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ManualTransport {
     Tcp(TcpSocketPurpose),
@@ -179,7 +188,10 @@ where
         requested_url: Url,
         ip_version: IpVersion,
     ) -> anyhow::Result<Box<dyn Tunnel>> {
-        validate_manual_url(&requested_url)?;
+        validate_connector_url(
+            &requested_url,
+            self.host.supports_external_tunnel(requested_url.scheme()),
+        )?;
         let endpoint = resolve_manual_endpoint(
             self.endpoint_resolver.as_ref(),
             convert_idn_to_ascii(requested_url.clone())?,
@@ -459,7 +471,7 @@ where
     }
 
     pub fn add_connector(&self, url: Url) -> anyhow::Result<()> {
-        validate_manual_url(&url)?;
+        validate_connector_url(&url, self.data.host.supports_external_tunnel(url.scheme()))?;
         let _state_guard = self.data.state.state_lock.lock().unwrap();
         self.data.state.removed.remove(&url);
         if !self.data.state.reconnecting.contains(&url) {
@@ -724,7 +736,7 @@ async fn reconnect<H>(data: Arc<ManualConnectorData<H>>, url: Url) -> anyhow::Re
 where
     H: ManualConnectorHost,
 {
-    validate_manual_url(&url)?;
+    validate_connector_url(&url, data.host.supports_external_tunnel(url.scheme()))?;
     let connect_timeout = data.options.connect_timeout(&url, data.protocol.as_ref());
     tracing::info!(%url, "manual reconnect start");
     let normalized_url = match convert_idn_to_ascii(url.clone()) {
@@ -1212,6 +1224,16 @@ mod tests {
             self.queries.lock().unwrap().push(query);
             Ok(self.ips.clone())
         }
+    }
+
+    #[test]
+    fn connector_url_accepts_external_scheme_only_when_host_supports_it() {
+        let url: Url = "memext://0123456789abcdef".parse().unwrap();
+        assert!(validate_connector_url(&url, true).is_ok());
+        assert!(validate_connector_url(&url, false).is_err());
+
+        let tcp: Url = "tcp://127.0.0.1:11010".parse().unwrap();
+        assert!(validate_connector_url(&tcp, false).is_ok());
     }
 
     #[test]
