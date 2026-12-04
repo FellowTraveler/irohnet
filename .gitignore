@@ -10,3 +10,6 @@
 # Local planning notes (not published)
 KICKOFF.md
 SCRATCH.md
+
+# Local reference checkouts of upstream projects (recon only)
+/ref/
