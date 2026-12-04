@@ -313,3 +313,41 @@ settled path; packets that don't fit take the stream fallback.
   `EASYTIER_LINUX_BPF_INTEGRATION=required`. Without the bridge sysctl, 468
   namespace tests time out, because Docker's `FORWARD DROP` policy filters
   bridged traffic.
+
+## M2 findings and test evidence
+
+Built in the new workspace crate `easytier-iroh/` (`iroh = "=1.6.0"`, binary
+`irohnet`), with zero edits to upstream EasyTier crates beyond adding the
+workspace member in root `Cargo.toml`.
+
+- **Ring-tunnel independence confirmed:** Mesh-mode instances configured with
+  `AllowedTunnelTypes::new(["iroh"])` start, peer, exchange routes, and pass
+  ICMP/TCP traffic over real TUN devices without admitting any internal `ring`
+  tunnels.
+- **Tunnel-in-tunnel routing loop prevented (`MeshPathSelector`):** When
+  EasyTier brings up `tun0`/`utun` (e.g. `10.77.0.1/16`), iroh's interface
+  watcher discovers that local IP and advertises it during QUIC NAT traversal.
+  In a relayed Linux netns test, iroh upgraded the relayed connection to a
+  "direct" path at `10.77.0.1:<port>`, looping QUIC inside TUN inside QUIC.
+  `easytier-iroh/src/path_selector.rs` installs a custom `iroh` `PathSelector`
+  (`unstable-custom-transports` feature, zero extra dependencies) that excludes
+  any IP path whose remote or local address lies inside the mesh virtual subnet
+  (`virtual_ipv4.network()`), while preserving direct-over-relay and IPv6 bias
+  for real underlay addresses.
+- **Automated test evidence (macOS arm64 + Linux aarch64 `irohgate` VM):**
+  - `cargo test -p easytier-iroh`: 25 unit + 2 integration tests passed on both
+    macOS and Linux (including real local `iroh-relay --dev` with
+    `disable_ip_transports = true`, unauthorized peer rejection in
+    `after_handshake`, oversized stream fallback, and `CODE_FRAME_VIOLATION`
+    connection closure).
+  - `cargo clippy -p easytier-iroh -p easytier -p easytier-core --all-targets --no-deps -- -D warnings`
+    in the Linux VM: 0 warnings, 0 errors. `cargo fmt --all -- --check`: clean.
+  - Real Linux TUN (`mtu 1280`) across 3 network namespaces (`m2a`, `m2b`,
+    relay `m2r`):
+    - Direct UDP: 5/5 ping (1.27 ms avg), 3/3 exact 1280B DF ping (`-M do -s 1252`),
+      64 KiB TCP payload verified byte-for-byte, `path="direct"` logged
+      (`max_datagram` 1162 → 1288).
+    - Relayed (direct UDP between `m2a` and `m2b` dropped via `iptables`):
+      5/5 ping (1.82 ms avg), 3/3 exact 1280B DF ping, 64 KiB TCP payload
+      verified byte-for-byte, `path="relayed"` logged (no loop into
+      `10.77.0.0/16`).
