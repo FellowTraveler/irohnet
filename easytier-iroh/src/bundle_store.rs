@@ -176,7 +176,7 @@ fn write_serial_state(path: &Path, serial: u64) -> anyhow::Result<()> {
     atomic_write(path, format!("{serial}\n").as_bytes())
 }
 
-pub(crate) fn atomic_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
+pub fn atomic_write(path: &Path, content: &[u8]) -> anyhow::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

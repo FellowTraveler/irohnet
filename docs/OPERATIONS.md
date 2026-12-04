@@ -51,7 +51,30 @@ sudo ./deploy/macos/uninstall-macos.sh           # keeps /etc/irohnet keys & con
 sudo ./deploy/macos/uninstall-macos.sh --purge   # removes everything
 ```
 
-## 3. Rotating membership, policy, or revoking a device
+## 3. Enrolling a new device via invite link / QR code
+
+On your offline admin machine (where `admin.key` and `bundle.toml` live):
+
+```sh
+irohnet invite \
+  --admin-key ~/.config/irohnet-admin/admin.key \
+  --bundle-toml ~/.config/irohnet-admin/bundle.toml \
+  --name macbook-air \
+  --tag workstations
+# Add --invert-qr on dark-background terminals, --no-qr for link-only,
+# --ip 10.77.0.x to override auto-allocation, or --push-bundle /etc/irohnet/bundle.signed
+# to also update your local daemon so it gossips the new serial to existing peers.
+```
+
+On the new device, scan the QR code or paste the printed link:
+
+```sh
+sudo irohnet join 'irohnet://invite/...'
+```
+
+`irohnet join` generates (or reuses) `/etc/irohnet/device.key` (`0600`), proves key ownership via QUIC TLS 1.3 to the ephemeral inviter endpoint, verifies the newly signed bundle against the pinned `admin_pubkey`, and writes `/etc/irohnet/bundle.signed` and `/etc/irohnet/node.toml`.
+
+## 4. Rotating membership, policy, or revoking a device
 
 1. On your offline admin machine, edit `bundle.toml` and **increment `serial`**.
 2. Sign offline:
@@ -61,14 +84,14 @@ sudo ./deploy/macos/uninstall-macos.sh --purge   # removes everything
 3. Atomically copy `bundle.signed` onto **any one online node** (`/etc/irohnet/bundle.signed.new` → `mv` to `/etc/irohnet/bundle.signed`).
 4. That node reloads within 1.5 s, updates its allowlist/guard/DNS/connections, and gossips the signed bundle to all remaining peers over `irohnet/bundle/1`. Removed peers are disconnected immediately (`CODE_PEER_REVOKED = 0x1003`).
 
-## 4. Upstream EasyTier sync
+## 5. Upstream EasyTier sync
 
 ```sh
 ./scripts/upstream-sync.sh v2.7.2                   # dry-run overlap report
 ./scripts/upstream-sync.sh v2.7.2 --create-branch   # start an integration branch
 ```
 
-## 5. Manual two-Mac acceptance & benchmark checklist
+## 6. Manual two-Mac acceptance & benchmark checklist
 
 Once installed on both Apple Silicon and Intel Macs (Tailscale running side by side):
 - [ ] `meshctl status` shows `signed-bundle`, expected `serial`, `path="direct"` (or `relayed`), and `0` unexpected guard drops.

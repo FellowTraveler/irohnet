@@ -83,6 +83,26 @@ sudo irohnet up --config /etc/irohnet/node.toml
 meshctl status
 ```
 
+### 5. 使用一次性邀请链接 / 二维码快速加入新设备
+
+网格初始化完成后，后续新增电脑或服务器无需再手动拷贝公钥或配置文件。在持有离线 `admin.key` 与 `bundle.toml` 的管理员机器上运行：
+
+```sh
+irohnet invite \
+  --admin-key ~/.config/irohnet-admin/admin.key \
+  --bundle-toml ~/.config/irohnet-admin/bundle.toml \
+  --name macbook-air \
+  --tag workstations
+```
+
+该命令会启动一个临时的一次性 iroh QUIC 端点（`irohnet/enroll/1`），生成 128 位随机一次性令牌（默认 10 分钟过期），在终端显示二维码（深色终端可加 `--invert-qr`）和加入命令：
+
+```sh
+sudo irohnet join 'irohnet://invite/...'
+```
+
+新设备通过 QUIC TLS 1.3 证明其 `device.key` 所有权；管理员终端确认 `[y/N]` 后，离线 `admin.key` 自动递增 `serial` 并签名回传；新设备验签通过后自动生成 `device.key`、`bundle.signed` 与 `node.toml`。
+
 ## 运维与进阶文档
 
 - **自建 `iroh-relay` 指南**：[docs/RELAY.md](docs/RELAY.md) 与 [deploy/relay/](deploy/relay/)

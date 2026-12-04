@@ -78,6 +78,8 @@ ssh mac-intel.mesh
     fail-closed guard.
   - `dns` — signed-bundle authoritative loopback DNS responder (`<name>.mesh`
     `A`/`AAAA`/`PTR`).
+  - `invite` — one-time invite link & terminal QR code enrollment over
+    ephemeral `irohnet/enroll/1` QUIC sessions.
 
 See [docs/ARCHITECTURE-NOTES.md](docs/ARCHITECTURE-NOTES.md) and
 [SECURITY.md](SECURITY.md) for the full design, call graphs, and threat model.
@@ -167,7 +169,27 @@ irohnet info --config /etc/irohnet/node.toml
 sudo irohnet up --config /etc/irohnet/node.toml
 ```
 
-### 5. Optional guides
+### 5. Adding new devices with one-time invite links & QR codes
+
+Once your mesh is bootstrapped, you don't need to copy public keys or files by hand to enroll another laptop or server. Run `irohnet invite` on the admin machine (where `admin.key` and `bundle.toml` live):
+
+```sh
+irohnet invite \
+  --admin-key ~/.config/irohnet-admin/admin.key \
+  --bundle-toml ~/.config/irohnet-admin/bundle.toml \
+  --name macbook-air \
+  --tag workstations
+```
+
+It opens a temporary single-use iroh QUIC endpoint (`irohnet/enroll/1`) with a 128-bit one-time token and 10-minute expiry, renders a terminal QR code (`--invert-qr` for dark backgrounds, `--no-qr` for link-only), and prints a one-line join command for the new device:
+
+```sh
+sudo irohnet join 'irohnet://invite/...'
+```
+
+The joining device proves possession of its `device.key` over QUIC TLS 1.3; you confirm `[y/N]` on the admin machine; `admin.key` stays offline and signs the bumped `serial` bundle; and the new device verifies the signature against `admin_pubkey` before writing `device.key`, `bundle.signed`, and `node.toml`.
+
+### 6. Optional guides
 
 - **Self-hosted relay:** [docs/RELAY.md](docs/RELAY.md) and [deploy/relay/](deploy/relay/)
 - **Mesh DNS (`<name>.mesh` via `/etc/resolver/mesh`):** [docs/DNS.md](docs/DNS.md) (`irohnet dns resolver-config --config /etc/irohnet/node.toml`)

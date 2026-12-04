@@ -10,6 +10,7 @@ license-file = "../LICENSE"
 anyhow.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
+base64 = "0.22"
 bytes.workspace = true
 cidr = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive", "env"] }
@@ -17,9 +18,13 @@ easytier = { workspace = true, features = ["tun", "logging", "icmp-proxy", "smol
 easytier-core.workspace = true
 easytier-proto = { workspace = true, features = ["core"] }
 futures = { workspace = true, features = ["std", "async-await"] }
+gethostname.workspace = true
 iroh = { version = "=1.6.0", features = ["unstable-custom-transports"] }
+qrcodegen = "1.8"
+rand.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+subtle = "2.6"
 thiserror.workspace = true
 tokio = { workspace = true, features = [
     "fs",

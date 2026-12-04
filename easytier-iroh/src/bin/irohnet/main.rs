@@ -2,6 +2,7 @@
 
 mod bundle_cli;
 mod dns_cli;
+mod invite_cli;
 mod status_cli;
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
@@ -30,6 +31,7 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     bundle_cli::{BundleCommand, run_bundle_command},
     dns_cli::{DnsCommand, run_dns_command},
+    invite_cli::{InviteArgs, JoinArgs, cmd_invite, cmd_join},
     status_cli::cmd_status,
 };
 
@@ -85,6 +87,10 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Generate a one-time invite link + QR code to enroll a new device into the mesh.
+    Invite(InviteArgs),
+    /// Join a mesh using a one-time `irohnet://invite/...` link (writes key, bundle, node.toml).
+    Join(JoinArgs),
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -105,6 +111,8 @@ async fn main() -> anyhow::Result<()> {
             socket,
             json,
         } => cmd_status(config, socket, json).await,
+        Command::Invite(args) => cmd_invite(args).await,
+        Command::Join(args) => cmd_join(args).await,
     }
 }
 
@@ -372,14 +380,25 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         "irohnet running; press Ctrl-C to stop"
     );
 
-    wait_for_shutdown_signal().await?;
-    tracing::info!("shutdown signal received, stopping irohnet...");
-
-    bg_cancel.cancel();
-    instance.stop().await;
-    iroh.close().await;
-    drop(device_key);
-    Ok(())
+    let endpoint_closed = iroh.endpoint().closed();
+    tokio::select! {
+        res = wait_for_shutdown_signal() => {
+            res?;
+            tracing::info!("shutdown signal received, stopping irohnet...");
+            bg_cancel.cancel();
+            instance.stop().await;
+            iroh.close().await;
+            drop(device_key);
+            Ok(())
+        }
+        _ = endpoint_closed => {
+            tracing::error!("iroh QUIC endpoint closed unexpectedly; exiting so supervisor can restart");
+            bg_cancel.cancel();
+            instance.stop().await;
+            drop(device_key);
+            bail!("iroh QUIC endpoint closed unexpectedly");
+        }
+    }
 }
 
 fn resolve_key_path(

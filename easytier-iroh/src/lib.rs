@@ -22,6 +22,7 @@ pub mod dns;
 pub mod endpoint;
 pub mod framing;
 pub mod guard;
+pub mod invite;
 pub mod key_store;
 pub mod listener;
 pub mod packet_parse;
@@ -39,6 +40,9 @@ pub const PEER_ALPN: &[u8] = b"irohnet/peer/1";
 
 /// ALPN negotiated for peer-to-peer signed bundle sync over iroh QUIC connections.
 pub const BUNDLE_ALPN: &[u8] = b"irohnet/bundle/1";
+
+/// ALPN negotiated for one-time device enrollment (`irohnet invite` / `irohnet join`).
+pub const ENROLL_ALPN: &[u8] = b"irohnet/enroll/1";
 
 /// Builds the [`NativeExternalTransport`] that wires an [`endpoint::IrohEndpoint`]
 /// into EasyTier's `NativeInstanceFactory::with_external_transport`, with an
