@@ -20,10 +20,13 @@ pub struct RuntimeExternalListenerFactory {
 }
 
 impl RuntimeExternalListenerFactory {
+    // Called by the native composition once the iroh transport is wired (M2).
+    #[allow(dead_code)]
     pub fn with_extra(extra: Arc<dyn ExternalListenerFactory<RuntimeAccepted>>) -> Self {
         Self { extra: Some(extra) }
     }
 
+    #[allow(clippy::match_like_matches_macro)]
     fn builtin_supports(scheme: &str) -> bool {
         match scheme {
             "faketcp" => cfg!(feature = "faketcp"),
