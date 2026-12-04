@@ -16,6 +16,8 @@ fn sample_payload(serial: u64, id_a: EndpointId, id_b: EndpointId) -> BundlePayl
                 ipv4: "10.77.0.1".parse().unwrap(),
                 tags: vec!["workstations".to_owned()],
                 direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
             },
             BundleDevice {
                 name: "mac-intel".to_owned(),
@@ -23,6 +25,8 @@ fn sample_payload(serial: u64, id_a: EndpointId, id_b: EndpointId) -> BundlePayl
                 ipv4: "10.77.0.2".parse().unwrap(),
                 tags: vec!["workstations".to_owned()],
                 direct_addrs: vec!["127.0.0.1:41641".parse().unwrap()],
+                advertise_routes: Vec::new(),
+                exit_node: false,
             },
         ],
         policy: PolicySpec {
@@ -123,6 +127,36 @@ fn rejects_oversized_and_invalid_payloads() {
     let mut bad_sel = sample_payload(1, id_a, id_b);
     bad_sel.policy.rules[0].src = vec!["user:alice".to_owned()];
     assert!(bad_sel.validate().is_err());
+
+    // advertise_routes overlapping mesh subnet, 0.0.0.0/0, or another device rejected.
+    let mut mesh_overlap = sample_payload(1, id_a, id_b);
+    mesh_overlap.devices[0].advertise_routes = vec!["10.77.1.0/24".parse().unwrap()];
+    assert!(mesh_overlap.validate().is_err());
+
+    let mut default_route = sample_payload(1, id_a, id_b);
+    default_route.devices[0].advertise_routes = vec!["0.0.0.0/0".parse().unwrap()];
+    assert!(default_route.validate().is_err());
+
+    let mut peer_overlap = sample_payload(1, id_a, id_b);
+    peer_overlap.devices[0].advertise_routes = vec!["192.168.50.0/24".parse().unwrap()];
+    peer_overlap.devices[1].advertise_routes = vec!["192.168.50.128/25".parse().unwrap()];
+    assert!(peer_overlap.validate().is_err());
+
+    // Route selectors are allowed only in dst, not src.
+    let mut src_exit = sample_payload(1, id_a, id_b);
+    src_exit.policy.rules[0].src = vec!["exit".to_owned()];
+    assert!(src_exit.validate().is_err());
+
+    let mut valid_routes = sample_payload(1, id_a, id_b);
+    valid_routes.devices[1].advertise_routes = vec!["192.168.50.0/24".parse().unwrap()];
+    valid_routes.devices[1].exit_node = true;
+    valid_routes.policy.rules.push(PolicyRuleSpec {
+        src: vec!["device:mac-arm".to_owned()],
+        dst: vec!["cidr:192.168.50.0/24".to_owned(), "exit".to_owned()],
+        proto: PolicyProto::Any,
+        ports: Vec::new(),
+    });
+    assert!(valid_routes.validate().is_ok());
 }
 
 #[test]

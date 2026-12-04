@@ -8,7 +8,7 @@
 
 use std::{
     collections::BTreeSet,
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -102,6 +102,16 @@ pub struct NodeConfig {
     /// Authoritative top-level domain served by mesh DNS (defaults to `"mesh"`).
     #[serde(default = "default_dns_tld")]
     pub dns_tld: String,
+    /// Accept peer subnet routes granted in the signed bundle (defaults to `true`).
+    #[serde(default = "default_accept_routes")]
+    pub accept_routes: bool,
+    /// Optional device name of an authorized exit node from the signed bundle.
+    #[serde(default)]
+    pub use_exit_node: Option<String>,
+    /// Optional explicit CIDRs to route via `use_exit_node` (defaults to
+    /// `["0.0.0.0/1", "128.0.0.0/1"]` when `use_exit_node` is set).
+    #[serde(default)]
+    pub exit_routes: Vec<Ipv4Cidr>,
     /// Allowed mesh peers in static mode (ignored in M4 bundle mode).
     #[serde(default)]
     pub peers: Vec<NodePeerConfig>,
@@ -115,6 +125,11 @@ pub struct ResolvedBundleConfig {
     pub network_name: String,
     pub relay_urls: Vec<RelayUrl>,
     pub peers: Vec<NodePeerConfig>,
+    pub advertise_routes: Vec<Ipv4Cidr>,
+    pub peer_routes: Vec<Ipv4Cidr>,
+    pub enable_exit_node: bool,
+    pub exit_node_ip: Option<Ipv4Addr>,
+    pub exit_routes: Vec<Ipv4Cidr>,
 }
 
 fn default_network_name() -> String {
@@ -127,6 +142,10 @@ fn default_mtu() -> u32 {
 
 fn default_dns_tld() -> String {
     DEFAULT_DNS_TLD.to_owned()
+}
+
+fn default_accept_routes() -> bool {
+    true
 }
 
 impl NodeConfig {
@@ -239,12 +258,57 @@ impl NodeConfig {
             })
             .collect();
 
+        let peer_routes = if self.accept_routes {
+            payload
+                .devices
+                .iter()
+                .filter(|dev| dev.endpoint_id != local_id)
+                .flat_map(|dev| dev.advertise_routes.iter().copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (exit_node_ip, exit_routes) = if let Some(ref exit_name) = self.use_exit_node {
+            let Some(exit_dev) = payload.device_by_name(exit_name) else {
+                anyhow::bail!(
+                    "use_exit_node {exit_name:?} not found in signed bundle serial {}",
+                    bundle.serial()
+                );
+            };
+            ensure!(
+                exit_dev.endpoint_id != local_id,
+                "use_exit_node {exit_name:?} cannot refer to the local device"
+            );
+            ensure!(
+                exit_dev.exit_node,
+                "device {exit_name:?} is not authorized as an exit_node in signed bundle serial {}",
+                bundle.serial()
+            );
+            let routes = if self.exit_routes.is_empty() {
+                vec![
+                    "0.0.0.0/1".parse().expect("valid CIDR"),
+                    "128.0.0.0/1".parse().expect("valid CIDR"),
+                ]
+            } else {
+                self.exit_routes.clone()
+            };
+            (Some(exit_dev.ipv4), routes)
+        } else {
+            (None, Vec::new())
+        };
+
         Ok(ResolvedBundleConfig {
             hostname: local_dev.name.clone(),
             virtual_ipv4,
             network_name: payload.network_name.clone(),
             relay_urls: payload.relay_urls.clone(),
             peers,
+            advertise_routes: local_dev.advertise_routes.clone(),
+            peer_routes,
+            enable_exit_node: local_dev.exit_node,
+            exit_node_ip,
+            exit_routes,
         })
     }
 
@@ -256,6 +320,7 @@ impl NodeConfig {
         self.build_endpoint_config(
             secret_key,
             virtual_ipv4.network(),
+            &[],
             &self.relay_urls,
             &self.peers,
             Vec::new(),
@@ -271,6 +336,7 @@ impl NodeConfig {
         self.build_endpoint_config(
             secret_key,
             resolved.virtual_ipv4.network(),
+            &resolved.peer_routes,
             &resolved.relay_urls,
             &resolved.peers,
             vec![BUNDLE_ALPN.to_vec()],
@@ -281,15 +347,16 @@ impl NodeConfig {
         &self,
         secret_key: SecretKey,
         virtual_subnet: Ipv4Cidr,
+        peer_routes: &[Ipv4Cidr],
         relay_urls: &[RelayUrl],
         peers: &[NodePeerConfig],
         extra_alpns: Vec<Vec<u8>>,
     ) -> IrohEndpointConfig {
-        let mut excluded = Vec::with_capacity(1 + self.exclude_cidrs.len());
+        let mut excluded = Vec::with_capacity(1 + peer_routes.len() + self.exclude_cidrs.len());
         excluded.push(virtual_subnet);
-        for cidr in &self.exclude_cidrs {
-            if !excluded.contains(cidr) {
-                excluded.push(*cidr);
+        for &cidr in peer_routes.iter().chain(self.exclude_cidrs.iter()) {
+            if !excluded.contains(&cidr) {
+                excluded.push(cidr);
             }
         }
         IrohEndpointConfig {
@@ -324,19 +391,44 @@ impl NodeConfig {
         )
     }
 
-    /// Generates the locked-down EasyTier [`TomlConfig`] for M4 signed-bundle mode.
+    /// Generates the locked-down EasyTier [`TomlConfig`] for M4/M6 signed-bundle mode.
     pub fn to_bundle_easytier_config(
         &self,
         local_id: EndpointId,
         resolved: &ResolvedBundleConfig,
     ) -> TomlConfig {
-        self.build_easytier_config(
+        let config = self.build_easytier_config(
             local_id,
             &resolved.hostname,
             resolved.virtual_ipv4,
             &resolved.network_name,
             &resolved.peers,
-        )
+        );
+        for &cidr in &resolved.advertise_routes {
+            config
+                .add_proxy_cidr(cidr, None)
+                .expect("validated bundle advertise_route is always valid");
+        }
+        // Restrict OS route installation strictly to signed peer subnet routes +
+        // configured exit routes so rogue OSPF advertisements cannot add routes.
+        let mut manual_routes = resolved.peer_routes.clone();
+        for &cidr in &resolved.exit_routes {
+            if !manual_routes.contains(&cidr) {
+                manual_routes.push(cidr);
+            }
+        }
+        config.set_routes(Some(manual_routes));
+
+        if let Some(exit_ip) = resolved.exit_node_ip {
+            config.set_exit_nodes(vec![IpAddr::V4(exit_ip)]);
+        }
+
+        let mut flags = config.get_flags();
+        flags.enable_exit_node = resolved.enable_exit_node;
+        flags.use_smoltcp = !resolved.advertise_routes.is_empty() || resolved.enable_exit_node;
+        config.set_flags(flags);
+
+        config
     }
 
     fn build_easytier_config(

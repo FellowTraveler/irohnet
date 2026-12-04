@@ -498,3 +498,47 @@ conflicts):
     - Live bundle sync (`serial = 2`, revoking `m5c` and adding `m5d = 10.77.0.4`)
       propagated over `irohnet/bundle/1` and updated DNS atomically on both
       nodes (`m5c.mesh` → `NXDOMAIN`, `m5d.mesh` → `10.77.0.4`).
+
+## M6 findings and test evidence (signed subnet routes & exit nodes)
+
+Enabled subnet routers (`advertise_routes`) and exit nodes (`exit_node`) over
+iroh while keeping the admin-signed bundle and `MeshGuard` as the sole trust
+boundary, with zero edits to upstream EasyTier crates:
+
+- **Signed bundle route grants & policy selectors (`bundle.rs`, `policy.rs`):**
+  - Added optional `advertise_routes: Vec<Ipv4Cidr>` and `exit_node: bool` on
+    `BundleDevice`, validated fail-closed (no overlap with mesh subnet, no
+    `0.0.0.0/0` in `advertise_routes`, no overlapping advertised routes across
+    devices).
+  - Added `dst` policy selectors `"cidr:<ipv4/prefix>"` and `"exit"` (valid in
+    `dst` only; deny-by-default).
+- **`MeshGuard` route/exit enforcement (`guard.rs`):**
+  - Extended D4 cryptokey routing with `RouteScope` (`MeshDevice`,
+    `SubnetRequest`/`SubnetReply`, `ExitRequest`/`ExitReply`). Forward exit
+    traffic requires `hdr.is_exit_node()` AND `policy.is_exit_node(&gateway)`
+    AND `policy.allows_exit(...)`; forward subnet traffic requires
+    `policy.advertises_ip(&gateway, dst_ip)` AND `policy.allows_cidr(...)`;
+    return traffic must match bounded reverse conntrack (blocking unsolicited
+    inbound connections from routed subnets or exit gateways).
+- **EasyTier feature & config wiring (`easytier-iroh/Cargo.toml`, `config.rs`):**
+  - Enabled EasyTier `"smoltcp"` and `"proxy-cidr-monitor"` features (fixing
+    the M2/M3 `proxy CIDR monitor host is unavailable` message and enabling
+    userspace TCP/UDP/ICMP proxying without manual NAT rules).
+  - Clients set `config.set_routes(Some(signed_peer_routes + exit_routes))`
+    (blocking rogue OSPF route injection) and exclude peer `advertise_routes`
+    in `MeshPathSelector`.
+- **Verification (macOS arm64 + Linux aarch64 `irohgate` VM):**
+  - `cargo test -p easytier-iroh --offline`: **47/47 passed** (44 unit + 3
+    integration) on both macOS and Linux; clippy `-D warnings` and `cargo fmt`
+    clean.
+  - Real Linux TUN 4-namespace acceptance (`ref/m6/vm-m6-routes-test.sh`):
+    - Signed subnet route (`198.51.100.0/24` behind `m6router`): 3/3 ping
+      (1.32 ms avg), allowed TCP `41880` echo passed (`LAN-REPLY:hello-subnet`),
+      denied TCP `41822` blocked by `MeshGuard`.
+    - Signed exit node (`203.0.113.10` via `0.0.0.0/1` + `128.0.0.0/1`): 3/3
+      ping (1.29 ms avg), allowed TCP `41943` echo passed
+      (`WAN-REPLY:hello-exit`), denied TCP `41880` blocked by `MeshGuard`.
+    - Live revocation (`serial = 2` clearing `advertise_routes` & `exit_node`
+      gossiped via `irohnet/bundle/1`): immediately blocked both `198.51.100.10`
+      and `203.0.113.10` while mesh device ping (`10.77.0.1 ↔ 10.77.0.2`)
+      continued cleanly (3/3, 1.12 ms avg).

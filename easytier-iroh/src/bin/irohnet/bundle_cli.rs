@@ -133,8 +133,8 @@ fn print_bundle_summary(status: &str, payload: &BundlePayload) {
     println!("devices:      {}", payload.devices.len());
     for dev in &payload.devices {
         println!(
-            "  - {:<16} {}  {}  tags={:?}",
-            dev.name, dev.ipv4, dev.endpoint_id, dev.tags
+            "  - {:<16} {}  {}  tags={:?}  routes={:?}  exit={}",
+            dev.name, dev.ipv4, dev.endpoint_id, dev.tags, dev.advertise_routes, dev.exit_node
         );
     }
     println!("policy_rules: {}", payload.policy.rules.len());

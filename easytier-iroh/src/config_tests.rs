@@ -168,6 +168,8 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
                 ipv4: "10.77.0.1".parse().unwrap(),
                 tags: Vec::new(),
                 direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
             },
             BundleDevice {
                 name: "intel".to_owned(),
@@ -175,6 +177,8 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
                 ipv4: "10.77.0.2".parse().unwrap(),
                 tags: Vec::new(),
                 direct_addrs: Vec::new(),
+                advertise_routes: vec!["198.51.100.0/24".parse().unwrap()],
+                exit_node: true,
             },
         ],
         policy: PolicySpec::default(),
@@ -190,6 +194,47 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
 
     let ep_cfg = cfg.to_bundle_endpoint_config(local_key.clone(), &resolved);
     assert_eq!(ep_cfg.extra_alpns, vec![BUNDLE_ALPN.to_vec()]);
+    assert!(
+        ep_cfg
+            .excluded_ipv4_cidrs
+            .contains(&"198.51.100.0/24".parse().unwrap())
+    );
+
+    let et_client = cfg.to_bundle_easytier_config(local_key.public(), &resolved);
+    assert_eq!(
+        et_client.get_routes(),
+        Some(vec!["198.51.100.0/24".parse().unwrap()])
+    );
+    assert!(!et_client.get_flags().enable_exit_node);
+
+    // Router side enables proxy_cidrs + enable_exit_node + use_smoltcp.
+    let res_router = cfg.resolve_with_bundle(peer_key.public(), &signed).unwrap();
+    let et_router = cfg.to_bundle_easytier_config(peer_key.public(), &res_router);
+    assert_eq!(et_router.get_proxy_cidrs().len(), 1);
+    assert!(et_router.get_flags().enable_exit_node);
+    assert!(et_router.get_flags().use_smoltcp);
+
+    // Selecting an authorized exit node wires set_exit_nodes + default /1 routes.
+    let mut cfg_exit = cfg.clone();
+    cfg_exit.use_exit_node = Some("intel".to_owned());
+    let res_exit = cfg_exit
+        .resolve_with_bundle(local_key.public(), &signed)
+        .unwrap();
+    assert_eq!(res_exit.exit_node_ip, Some("10.77.0.2".parse().unwrap()));
+    let et_exit = cfg_exit.to_bundle_easytier_config(local_key.public(), &res_exit);
+    assert_eq!(
+        et_exit.get_exit_nodes(),
+        vec![std::net::IpAddr::V4("10.77.0.2".parse().unwrap())]
+    );
+
+    // Selecting a non-exit device must fail closed.
+    let mut cfg_bad_exit = cfg.clone();
+    cfg_bad_exit.use_exit_node = Some("arm".to_owned());
+    assert!(
+        cfg_bad_exit
+            .resolve_with_bundle(peer_key.public(), &signed)
+            .is_err()
+    );
 
     // Unlisted local device must be refused.
     let err = cfg

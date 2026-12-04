@@ -142,6 +142,12 @@ pub struct BundleDevice {
     pub tags: Vec<String>,
     #[serde(default)]
     pub direct_addrs: Vec<SocketAddr>,
+    /// External IPv4 subnets this device is authorized by the admin to route/proxy (M6).
+    #[serde(default)]
+    pub advertise_routes: Vec<Ipv4Cidr>,
+    /// Whether this device is authorized by the admin to act as a 0.0.0.0/0 exit node (M6).
+    #[serde(default)]
+    pub exit_node: bool,
 }
 
 /// Signed bundle payload carrying both membership and policy (D10).
@@ -192,6 +198,7 @@ impl BundlePayload {
         let mut names = BTreeSet::new();
         let mut ids = BTreeSet::new();
         let mut ips = BTreeSet::new();
+        let mut advertised: Vec<Ipv4Cidr> = Vec::new();
         let net_addr = self.subnet.first_address();
         let bcast_addr = self.subnet.last_address();
 
@@ -222,6 +229,27 @@ impl BundlePayload {
             for tag in &dev.tags {
                 validate_tag_name(tag)?;
             }
+            for &cidr in &dev.advertise_routes {
+                ensure!(
+                    cidr.network_length() > 0,
+                    "device {:?} advertise_routes must not contain 0.0.0.0/0; use exit_node = true",
+                    dev.name
+                );
+                ensure!(
+                    !cidrs_overlap(cidr, self.subnet),
+                    "device {:?} advertise_route {} overlaps mesh subnet {}",
+                    dev.name,
+                    cidr,
+                    self.subnet
+                );
+                ensure!(
+                    !advertised.iter().any(|&other| cidrs_overlap(cidr, other)),
+                    "device {:?} advertise_route {} overlaps another advertised route in bundle",
+                    dev.name,
+                    cidr
+                );
+                advertised.push(cidr);
+            }
         }
 
         validate_policy_spec(&self.policy)?;
@@ -231,6 +259,13 @@ impl BundlePayload {
     /// Looks up a device entry by its Ed25519 [`EndpointId`].
     pub fn device_by_id(&self, id: &EndpointId) -> Option<&BundleDevice> {
         self.devices.iter().find(|dev| &dev.endpoint_id == id)
+    }
+
+    /// Looks up a device entry by its hostname.
+    pub fn device_by_name(&self, name: &str) -> Option<&BundleDevice> {
+        self.devices
+            .iter()
+            .find(|dev| dev.name.eq_ignore_ascii_case(name))
     }
 }
 
@@ -354,11 +389,11 @@ pub(crate) fn validate_policy_spec(policy: &PolicySpec) -> anyhow::Result<()> {
         ensure!(!rule.src.is_empty(), "policy rule #{idx} has empty src");
         ensure!(!rule.dst.is_empty(), "policy rule #{idx} has empty dst");
         for sel in &rule.src {
-            validate_selector(sel)
+            validate_src_selector(sel)
                 .with_context(|| format!("invalid src selector in rule #{idx}"))?;
         }
         for sel in &rule.dst {
-            validate_selector(sel)
+            validate_dst_selector(sel)
                 .with_context(|| format!("invalid dst selector in rule #{idx}"))?;
         }
         match rule.proto {
@@ -386,7 +421,11 @@ pub(crate) fn validate_policy_spec(policy: &PolicySpec) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn validate_selector(sel: &str) -> anyhow::Result<()> {
+fn cidrs_overlap(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
+    a.contains(&b.first_address()) || b.contains(&a.first_address())
+}
+
+fn validate_src_selector(sel: &str) -> anyhow::Result<()> {
     if sel == "*" {
         return Ok(());
     }
@@ -396,7 +435,28 @@ fn validate_selector(sel: &str) -> anyhow::Result<()> {
     if let Some(tag) = sel.strip_prefix("tag:") {
         return validate_tag_name(tag);
     }
-    bail!("unsupported selector {sel:?}: expected \"*\", \"device:<name>\", or \"tag:<tag>\"")
+    bail!("unsupported src selector {sel:?}: expected \"*\", \"device:<name>\", or \"tag:<tag>\"")
+}
+
+fn validate_dst_selector(sel: &str) -> anyhow::Result<()> {
+    if sel == "exit" {
+        return Ok(());
+    }
+    if let Some(raw_cidr) = sel.strip_prefix("cidr:") {
+        let cidr: Ipv4Cidr = raw_cidr
+            .parse()
+            .with_context(|| format!("invalid CIDR in selector {sel:?}"))?;
+        ensure!(
+            cidr.network_length() > 0,
+            "cidr:0.0.0.0/0 is not allowed in policy; use \"exit\" instead"
+        );
+        return Ok(());
+    }
+    validate_src_selector(sel).map_err(|_| {
+        anyhow::anyhow!(
+            "unsupported dst selector {sel:?}: expected \"*\", \"device:<name>\", \"tag:<tag>\", \"cidr:<ipv4/prefix>\", or \"exit\""
+        )
+    })
 }
 
 fn validate_device_name(name: &str) -> anyhow::Result<()> {
