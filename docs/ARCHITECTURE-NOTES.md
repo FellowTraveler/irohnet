@@ -61,17 +61,65 @@ There are two seams:
 **iroh belongs on seam 2.** It dials an endpoint ID, not an `IP:port`, and owns
 its sockets, hole punching and relays. QUIC is the wrong template.
 
-Seam 2 is only half built for native hosts:
+Before M1, seam 2 was only half built for native hosts: the native external
+listener factory knew only `faketcp` and `unix`, no native type implemented
+`connect_external_tunnel`, and `validate_manual_url` rejected unknown schemes
+before the external branch could run.
 
-- `RuntimeExternalListenerFactory` accepts only `faketcp` and `unix`
-  (`easytier/src/instance/listeners.rs:19-41`).
-- No native type implements `connect_external_tunnel`. The only overrides
-  are the WASI host connector
-  (`easytier-core/src/connectivity/connector_host.rs:195-212`) and the
-  defaults.
-- `validate_manual_url` rejects any scheme that `protocol_transport` does not
-  know before the external branch is tried
-  (`easytier-core/src/connectivity/manual/mod.rs:51-57`).
+### The seam as built in M1
+
+Nothing in upstream EasyTier registers a transport, so its behaviour is
+unchanged. M2 plugs iroh in through one public entry point:
+
+- **Entry point.** `NativeInstanceFactory::with_external_transport` takes a
+  `NativeExternalTransport` (listener factory, connector, optional admission
+  policy) and wires it through the production composition path
+  (`easytier/src/instance/external_transport.rs`,
+  `easytier/src/instance/factory.rs:143`,
+  `easytier/src/instance/composition.rs:223`).
+  `easytier/tests/external_transport.rs` proves it from outside the crate:
+  two instances peer over an in-memory transport.
+- **Listener plan.** Any configured listener scheme the external factory
+  supports, and that core does not plan itself, becomes an `External`
+  listener with no IPv6 shadow (`easytier-core/src/listener/plan.rs:164`).
+  Accepted tunnels take the existing `AcceptedTransport::Tunnel` path that
+  `unix` and `faketcp` use.
+- **Dialling.** `validate_connector_url` accepts a scheme the host connects as
+  an external tunnel (`easytier-core/src/connectivity/manual/mod.rs:61`), and
+  endpoint resolution stops at such a scheme (`:650`), so `connect`,
+  `add_connector` and `reconnect` reach `connect_external_tunnel`.
+  `ConnectorHostAdapter` carries the instance's connector and asks it before
+  the process-wide runtime (`easytier-core/src/connectivity/composite.rs:155`,
+  `:240`).
+- **Native listeners.** `RuntimeExternalListenerFactory::with_extra` adds the
+  transport's factory beside `faketcp` and `unix`
+  (`easytier/src/instance/listeners.rs:18-60`).
+- **Tunnel admission.** The policy reaches the peer manager through
+  `CoreHostAdapters.tunnel_admission`
+  (`easytier-core/src/instance/mod.rs:309`) and is checked before any
+  handshake, outbound and inbound
+  (`easytier-core/src/peers/peer_manager.rs:2042`, `:2095`). Every
+  non-test `PeerConn` is built in one of those two functions; the
+  foreign-network path (`:2199`) is reached only from the inbound one.
+  `AllowedTunnelTypes` admits an exact list of tunnel types and refuses a
+  tunnel with no info. The policy can be set once; with none, every tunnel is
+  admitted.
+
+### Requirements the iroh transport must meet (found in M1)
+
+- A dialled tunnel must report the dialled URL (`iroh://<endpoint-id>`) as
+  `TunnelInfo.remote_addr`. The connector manager marks a connector alive by
+  that field (`easytier-core/src/peers/conn/peer_map.rs:85-98`); otherwise it
+  redials every second.
+- A peer found through TXT/SRV/HTTP discovery reports tunnel type
+  `txt-iroh` (or similar), which an exact-match `["iroh"]` policy refuses.
+  Mesh mode does not use discovery URLs, so this fails closed; allow the
+  prefixed form only if discovery is ever wanted.
+- Every instance runs an internal `ring://<uuid>` listener, and in-process
+  "attached ring" tunnels pass the same admission check. An iroh-only policy
+  refuses them; M2 must confirm nothing mesh mode needs depends on them.
+- One transport per factory: every instance the factory creates shares it,
+  which suits the one-instance daemon.
 
 ### Places a new scheme must be registered
 
