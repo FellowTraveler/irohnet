@@ -181,6 +181,29 @@ whose remote key is K".
 - **Path type:** `Connection::paths()` lists direct (`Ip`) and `Relay` paths,
   for the direct-versus-relayed log.
 
+### Constraints that shape the daemon and CLI
+
+Checked in the iroh 1.6.0 source (first reported against 1.0.0 by a sibling
+project):
+
+- **One live relay connection per endpoint key.** A second client with the
+  same key makes the relay drop the first: "Another endpoint connected with
+  the same endpoint id" (`iroh-relay/src/protos/relay.rs:126-128`). So only
+  the daemon may bind an endpoint with the device key. `info` and status
+  commands must ask the daemon over its RPC, and a restarted daemon must not
+  overlap the old one (single launchd instance, lock on the key file).
+- **A fixed listen port is all-or-nothing.** `bind_addr` fails when the port
+  is taken unless `bind_addr_with_opts` marks it not required
+  (`iroh/src/endpoint.rs:371`, `432-499`). Default to port 0. A fixed port
+  is optional config, for firewall rules and hermetic tests.
+- **Post-quantum key exchange is opt-in.** It needs the `tls-aws-lc-rs` feature
+  (`iroh/Cargo.toml:162`) plus rustls `prefer-post-quantum`; the default ring
+  backend is classical X25519. Endpoint identity stays Ed25519 either way.
+  This is a candidate hardening item for `SECURITY.md`.
+- **Dialling your own endpoint ID is refused** with `SelfConnect`
+  (`iroh/src/endpoint.rs:947-948`, check at `1158`). The membership list
+  includes the local device, so the full-mesh dialler must skip itself.
+
 ### Measured datagram budget
 
 Spike: two iroh 1.6.0 endpoints on one Mac, `presets::Minimal`, a local
