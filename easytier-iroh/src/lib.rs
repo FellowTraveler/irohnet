@@ -7,6 +7,7 @@ use anyhow::{Context as _, bail, ensure};
 use iroh::EndpointId;
 use url::Url;
 
+pub mod admission;
 pub mod key_store;
 
 /// URL scheme and `TunnelInfo.tunnel_type` used by the iroh transport.
