@@ -1,5 +1,7 @@
 # irohnet
 
+![IrohNet — Your network. Your keys. Your rules. 基于 iroh QUIC 的私有 Mesh VPN。](docs/images/irohnet-banner.png)
+
 [English](README.md) | [简体中文](README_CN.md)
 
 基于 [EasyTier](https://github.com/EasyTier/EasyTier)（`v2.7.1`）与
@@ -13,6 +15,8 @@
 - **与 Tailscale 和平共存**：默认使用 `10.77.0.0/16` 网段，在 iroh 底层路径选择中排除 Tailscale 网段（`100.64.0.0/10`），并在回环端口 `127.0.0.1:10053` 运行由签名 Bundle 驱动的权威 `.mesh` DNS 服务（配合 macOS `/etc/resolver/mesh`），完全不干扰 `100.100.100.100` 与 `*.ts.net`。
 
 ## 架构概览
+
+![签名 Bundle 模式下的 IrohNet 拓扑架构：离线管理员签名、端到端加密节点直连、可选自建中继、签名授权的子网与出口路由以及每节点 MeshGuard 守卫。](docs/images/irohnet-topology.png)
 
 ### 公钥与虚拟 IP 如何协同工作
 

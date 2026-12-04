@@ -1,5 +1,7 @@
 # irohnet
 
+![IrohNet — Your network. Your keys. Your rules. Private mesh VPN over iroh QUIC.](docs/images/irohnet-banner.png)
+
 [English](README.md) | [简体中文](README_CN.md)
 
 A private, deny-by-default mesh VPN for macOS and Linux built by pairing
@@ -30,6 +32,8 @@ routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
   paired with macOS `/etc/resolver/mesh` without touching `100.100.100.100`.
 
 ## Architecture
+
+![Signed-bundle IrohNet topology: offline admin signing, encrypted peer connections, optional self-hosted relay, authorized subnet and exit routing, and MeshGuard at each endpoint.](docs/images/irohnet-topology.png)
 
 ### How Public Keys and Virtual IPs Work Together
 
