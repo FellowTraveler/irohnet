@@ -179,6 +179,7 @@ mod tests {
             peers: Vec::new(),
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
+            excluded_ipv4_cidrs: Vec::new(),
             extra_alpns: Vec::new(),
         })
         .await

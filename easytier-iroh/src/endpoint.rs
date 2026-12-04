@@ -5,16 +5,17 @@
 //! in-memory [`MemoryLookup`] seeded from configured peers and relay URLs,
 //! tight QUIC stream concurrency limits, and the [`PeerAllowlist`] hook.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use anyhow::Context as _;
+use cidr::Ipv4Cidr;
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr,
     address_lookup::memory::MemoryLookup,
     endpoint::{QuicTransportConfig, VarInt, presets},
 };
 
-use crate::{PEER_ALPN, admission::PeerAllowlist};
+use crate::{PEER_ALPN, admission::PeerAllowlist, path_selector::MeshPathSelector};
 
 /// Peer tunnels never accept bidirectional QUIC streams.
 const MAX_CONCURRENT_BIDI_STREAMS: u32 = 0;
@@ -42,6 +43,9 @@ pub struct IrohEndpointConfig {
     pub bind_addr: Option<SocketAddr>,
     /// Disable IP/UDP transports (for hermetic relay-only tests).
     pub disable_ip_transports: bool,
+    /// Virtual IPv4 subnets (such as the mesh TUN CIDR) that iroh must never
+    /// select as direct underlay paths, preventing tunnel-in-tunnel loops.
+    pub excluded_ipv4_cidrs: Vec<Ipv4Cidr>,
     /// Additional ALPNs accepted alongside [`PEER_ALPN`] (used in M4 for bundle sync).
     pub extra_alpns: Vec<Vec<u8>>,
 }
@@ -54,6 +58,7 @@ impl std::fmt::Debug for IrohEndpointConfig {
             .field("peers", &self.peers)
             .field("bind_addr", &self.bind_addr)
             .field("disable_ip_transports", &self.disable_ip_transports)
+            .field("excluded_ipv4_cidrs", &self.excluded_ipv4_cidrs)
             .field("extra_alpns_count", &self.extra_alpns.len())
             .finish()
     }
@@ -111,7 +116,8 @@ impl IrohEndpoint {
             .alpns(alpns)
             .address_lookup(lookup.clone())
             .hooks(allowlist.clone())
-            .transport_config(transport_config);
+            .transport_config(transport_config)
+            .path_selector(Arc::new(MeshPathSelector::new(config.excluded_ipv4_cidrs)));
 
         if config.disable_ip_transports {
             builder = builder.clear_ip_transports();
@@ -196,6 +202,7 @@ mod tests {
             peers,
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
+            excluded_ipv4_cidrs: Vec::new(),
             extra_alpns: Vec::new(),
         }
     }

@@ -16,7 +16,7 @@ easytier = { workspace = true, features = ["tun", "logging", "icmp-proxy"] }
 easytier-core.workspace = true
 easytier-proto = { workspace = true, features = ["core"] }
 futures = { workspace = true, features = ["std", "async-await"] }
-iroh = "=1.6.0"
+iroh = { version = "=1.6.0", features = ["unstable-custom-transports"] }
 serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 tokio = { workspace = true, features = [

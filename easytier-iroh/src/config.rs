@@ -140,6 +140,7 @@ impl NodeConfig {
                 .collect(),
             bind_addr: self.bind_addr,
             disable_ip_transports: false,
+            excluded_ipv4_cidrs: vec![self.virtual_ipv4.network()],
             extra_alpns: Vec::new(),
         }
     }
