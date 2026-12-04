@@ -74,6 +74,14 @@ pub struct NodeConfig {
     /// `RelayMode::Custom`. Default n0 relays are never enabled.
     #[serde(default)]
     pub relay_urls: Vec<RelayUrl>,
+    /// Disable direct IP/UDP sockets and communicate exclusively via configured
+    /// `relay_urls` (useful for testing and strict relay-only deployments).
+    #[serde(default)]
+    pub relay_only: bool,
+    /// Require iroh relay protocol v3 (`iroh-relay` 1.6.0+ with `relay_urls`),
+    /// preventing a malicious relay from replaying handshake signatures.
+    #[serde(default)]
+    pub require_relay_v3: bool,
     /// Additional IPv4 CIDRs excluded from iroh direct underlay path selection
     /// (the mesh's own `virtual_ipv4` subnet is always excluded automatically;
     /// add e.g. `100.64.0.0/10` to avoid piggybacking on Tailscale's `utun`).
@@ -127,6 +135,18 @@ impl NodeConfig {
             !self.key_path.as_os_str().is_empty(),
             "key_path must not be empty"
         );
+        ensure!(
+            !self.relay_only || !self.relay_urls.is_empty(),
+            "relay_only = true requires at least one entry in relay_urls"
+        );
+        ensure!(
+            !self.relay_only || self.bind_addr.is_none(),
+            "bind_addr cannot be combined with relay_only = true"
+        );
+        ensure!(
+            !self.require_relay_v3 || !self.relay_urls.is_empty(),
+            "require_relay_v3 = true requires at least one entry in relay_urls"
+        );
         Ok(())
     }
 
@@ -151,7 +171,8 @@ impl NodeConfig {
                 })
                 .collect(),
             bind_addr: self.bind_addr,
-            disable_ip_transports: false,
+            disable_ip_transports: self.relay_only,
+            require_relay_v3: self.require_relay_v3,
             excluded_ipv4_cidrs: excluded,
             extra_alpns: Vec::new(),
         }
@@ -304,5 +325,51 @@ virtual_ipv4 = "10.77.0.1/16"
 key_path = "/tmp/device.key"
 "#;
         assert!(NodeConfig::from_toml_str(empty_host).is_err());
+    }
+
+    #[test]
+    fn validates_relay_only_and_require_relay_v3_options() {
+        // relay_only without relay_urls must fail.
+        let no_relays = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+relay_only = true
+"#;
+        assert!(NodeConfig::from_toml_str(no_relays).is_err());
+
+        // relay_only with bind_addr must fail.
+        let with_bind = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+relay_only = true
+bind_addr = "0.0.0.0:41641"
+relay_urls = ["https://relay.example.invalid"]
+"#;
+        assert!(NodeConfig::from_toml_str(with_bind).is_err());
+
+        // require_relay_v3 without relay_urls must fail.
+        let v3_no_relays = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+require_relay_v3 = true
+"#;
+        assert!(NodeConfig::from_toml_str(v3_no_relays).is_err());
+
+        // Valid relay_only + require_relay_v3 propagates to IrohEndpointConfig.
+        let ok = r#"
+hostname = "mini"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+relay_only = true
+require_relay_v3 = true
+relay_urls = ["https://relay.example.invalid"]
+"#;
+        let cfg = NodeConfig::from_toml_str(ok).unwrap();
+        let ep_cfg = cfg.to_endpoint_config(SecretKey::generate());
+        assert!(ep_cfg.disable_ip_transports);
+        assert!(ep_cfg.require_relay_v3);
     }
 }

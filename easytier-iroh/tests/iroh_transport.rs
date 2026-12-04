@@ -37,6 +37,8 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         dev_name: None,
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         relay_urls: Vec::new(),
+        relay_only: false,
+        require_relay_v3: false,
         exclude_cidrs: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "node-b".to_owned(),
@@ -59,6 +61,8 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         dev_name: None,
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         relay_urls: Vec::new(),
+        relay_only: false,
+        require_relay_v3: false,
         exclude_cidrs: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "node-a".to_owned(),
@@ -194,6 +198,8 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         dev_name: None,
         bind_addr: None,
         relay_urls: vec![relay_url.clone()],
+        relay_only: true,
+        require_relay_v3: false,
         exclude_cidrs: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "relay-b".to_owned(),
@@ -201,8 +207,7 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
             direct_addrs: Vec::new(),
         }],
     };
-    let mut ep_cfg_a: IrohEndpointConfig = cfg_a.to_endpoint_config(key_a.secret_key().clone());
-    ep_cfg_a.disable_ip_transports = true;
+    let ep_cfg_a: IrohEndpointConfig = cfg_a.to_endpoint_config(key_a.secret_key().clone());
     let iroh_a = IrohEndpoint::bind(ep_cfg_a).await.unwrap();
 
     let cfg_b = NodeConfig {
@@ -215,6 +220,8 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         dev_name: None,
         bind_addr: None,
         relay_urls: vec![relay_url],
+        relay_only: true,
+        require_relay_v3: false,
         exclude_cidrs: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "relay-a".to_owned(),
@@ -222,8 +229,7 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
             direct_addrs: Vec::new(),
         }],
     };
-    let mut ep_cfg_b: IrohEndpointConfig = cfg_b.to_endpoint_config(key_b.secret_key().clone());
-    ep_cfg_b.disable_ip_transports = true;
+    let ep_cfg_b: IrohEndpointConfig = cfg_b.to_endpoint_config(key_b.secret_key().clone());
     let iroh_b = IrohEndpoint::bind(ep_cfg_b).await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(10), iroh_a.endpoint().online())
