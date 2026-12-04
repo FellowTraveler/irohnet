@@ -31,6 +31,31 @@ routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
 
 ## Architecture
 
+### How Public Keys and Virtual IPs Work Together
+
+`irohnet` uses **public keys on the wire** and **virtual private IPs inside the tunnel**:
+
+- **Between devices (underlay):** `irohnet` connects strictly by each device's
+  Ed25519 public key (`iroh://<endpoint_id>`). You never configure real Wi-Fi,
+  home, or cellular IP addresses — iroh handles NAT hole-punching and relay
+  fallback using only the public key.
+- **Inside the tunnel (overlay):** Regular apps (`ssh`, Finder Screen Sharing,
+  browsers, `ping`) only speak IP, not iroh keys. The signed bundle gives each
+  device a stable **virtual** IPv4 in `10.77.0.0/16` (just like Tailscale's
+  `100.x.y.z` addresses) plus a `<name>.mesh` DNS name, and `MeshGuard`
+  cryptographically pins each virtual IP to its owner's Ed25519 key:
+
+```text
+ssh mac-intel.mesh
+  -> local mesh DNS resolves mac-intel.mesh -> virtual IP 10.77.0.2
+  -> OS sends packet into utun/tun0 (10.77.0.0/16)
+  -> irohnet maps 10.77.0.2 -> mac-intel's Ed25519 public key (signed bundle)
+  -> iroh delivers it over encrypted QUIC to that public key (direct or relayed)
+  -> mac-intel's MeshGuard verifies the sender's Ed25519 key owns the source IP
+```
+
+### Components
+
 - **`easytier-core` / `easytier` (minimal upstream seam):** Generic
   `NativeExternalTransport` listener/connector seam and an
   `AllowedTunnelTypes` admission gate (`["iroh"]` in mesh mode). Upstream

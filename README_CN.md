@@ -14,6 +14,24 @@
 
 ## 架构概览
 
+### 公钥与虚拟 IP 如何协同工作
+
+`irohnet` 在**底层连接上只用公钥**，在**隧道内部提供虚拟私有 IP**：
+
+- **设备之间（底层传输）**：`irohnet` 严格按设备的 Ed25519 公钥（`iroh://<endpoint_id>`）建立连接，无需配置设备的真实公网、Wi-Fi 或蜂窝网络 IP——NAT 穿透与中继回退完全由 iroh 基于公钥完成。
+- **隧道内部（应用层叠加网络）**：常规应用（`ssh`、macOS 屏幕共享、浏览器、`ping`）只能访问 IP 或域名，无法直接拨号 iroh 公钥。签名 Bundle 为每台设备分配一个 `10.77.0.0/16` 内的**虚拟** IPv4（类似 Tailscale 的 `100.x.y.z`）以及 `<name>.mesh` 域名，并由 `MeshGuard` 将每个虚拟 IP 与其所属的 Ed25519 公钥严格绑定：
+
+```text
+ssh mac-intel.mesh
+  -> 本地网格 DNS 解析 mac-intel.mesh -> 虚拟 IP 10.77.0.2
+  -> 操作系统将数据包发入 utun/tun0 (10.77.0.0/16)
+  -> irohnet 按签名 Bundle 将 10.77.0.2 映射到 mac-intel 的 Ed25519 公钥
+  -> iroh 通过加密 QUIC 隧道直连或经中继送达该公钥
+  -> mac-intel 的 MeshGuard 校验数据包源 IP 与对端 Ed25519 公钥一致后放行
+```
+
+### 模块组成
+
 - **`easytier-core` / `easytier`（极简上游接口层）**：仅添加通用的 `NativeExternalTransport` 外部传输扩展点与 `AllowedTunnelTypes` 隧道准入闸门（网格模式下限定为 `["iroh"]`）。未注册外部传输时与上游 EasyTier 行为完全一致，全部 2089 项上游测试保持通过。
 - **`easytier-iroh/`（独立 workspace crate 与 `irohnet` 可执行文件）**：
   - `key_store`：`0600` 设备与管理员 Ed25519 密钥存储、`fstat` 权限校验与守护进程互斥锁。
