@@ -27,8 +27,11 @@ use crate::{
     endpoint_url,
 };
 
-/// Default virtual interface MTU (design decision D12).
-pub const DEFAULT_MESH_MTU: u32 = 1280;
+/// Default virtual interface MTU: sized so full-MTU IPv4 packets plus EasyTier's
+/// 16-byte `PeerManagerHeader` (`1120 + 16 = 1136 B`) stay below iroh's relayed
+/// QUIC `max_datagram_size()` (~1162 B), avoiding TCP-over-TCP stream fallback on
+/// relayed paths.
+pub const DEFAULT_MESH_MTU: u32 = 1120;
 
 /// Minimum allowed virtual interface MTU (IPv4 RFC 791 minimum).
 const MIN_MESH_MTU: u32 = 576;
@@ -73,7 +76,7 @@ pub struct NodeConfig {
     /// Logical EasyTier network name (derived from the bundle in M4 mode).
     #[serde(default = "default_network_name")]
     pub network_name: String,
-    /// Virtual interface MTU (defaults to 1280, design decision D12).
+    /// Virtual interface MTU (defaults to 1120 so relayed packets stay in QUIC datagrams).
     #[serde(default = "default_mtu")]
     pub mtu: u32,
     /// Disable TUN creation (for non-root or containerized tests).

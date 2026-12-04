@@ -58,7 +58,7 @@ endpoint_id = "{peer_id}"
     assert_eq!(et.get_tcp_stun_servers(), Some(Vec::new()));
 
     let flags = et.get_flags();
-    assert_eq!(flags.mtu, 1280);
+    assert_eq!(flags.mtu, 1120);
     assert!(!flags.enable_encryption);
     assert_eq!(flags.data_compress_algo, CompressionAlgoPb::None as i32);
     assert!(!flags.enable_ipv6);
