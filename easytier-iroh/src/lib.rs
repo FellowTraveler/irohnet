@@ -8,6 +8,7 @@ use iroh::EndpointId;
 use url::Url;
 
 pub mod admission;
+pub mod endpoint;
 pub mod key_store;
 
 /// URL scheme and `TunnelInfo.tunnel_type` used by the iroh transport.
