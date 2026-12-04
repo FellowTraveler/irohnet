@@ -12,6 +12,7 @@ use iroh::EndpointId;
 use url::Url;
 
 pub mod admission;
+pub mod config;
 pub mod connector;
 pub mod endpoint;
 pub mod framing;
