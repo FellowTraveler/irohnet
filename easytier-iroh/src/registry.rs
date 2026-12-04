@@ -100,6 +100,22 @@ impl ConnectionRegistry {
         });
         map.values().map(Vec::len).sum()
     }
+
+    /// Returns a snapshot of currently open tracked connections (preferring the
+    /// most recently registered open handle per peer).
+    pub fn live_connections(&self) -> Vec<(EndpointId, Connection)> {
+        let mut map = self
+            .conns
+            .lock()
+            .expect("connection registry lock poisoned");
+        map.retain(|_, conns| {
+            conns.retain(|c| c.close_reason().is_none());
+            !conns.is_empty()
+        });
+        map.iter()
+            .filter_map(|(&id, conns)| conns.last().cloned().map(|c| (id, c)))
+            .collect()
+    }
 }
 
 fn close_connections(conns: Vec<Connection>, reason: &[u8]) -> usize {

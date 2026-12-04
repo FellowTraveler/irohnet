@@ -1,0 +1,22 @@
+# Production node.toml template for macOS LaunchDaemon (/etc/irohnet/node.toml).
+# Replace <ADMIN_PUBKEY> and place the signed bundle at /etc/irohnet/bundle.signed.
+
+key_path = "/etc/irohnet/device.key"
+admin_pubkey = "<ADMIN_PUBKEY>"
+bundle_path = "/etc/irohnet/bundle.signed"
+status_socket_path = "/var/run/irohnet.sock"
+
+# Require relay protocol v3 when relay_urls are configured in the signed bundle.
+require_relay_v3 = true
+
+# Prevent iroh underlay path selection from piggybacking on Tailscale's utun.
+exclude_cidrs = ["100.64.0.0/10"]
+
+# Authoritative loopback DNS for *.mesh (paired with /etc/resolver/mesh).
+dns_listen_addr = "127.0.0.1:10053"
+dns_tld = "mesh"
+
+# Accept signed peer subnet routes (set false to opt out).
+accept_routes = true
+# Optional: route internet traffic through an authorized exit node device name.
+# use_exit_node = "mac-home"

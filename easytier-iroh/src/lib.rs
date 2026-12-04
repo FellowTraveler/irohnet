@@ -28,6 +28,7 @@ pub mod packet_parse;
 pub mod path_selector;
 pub mod policy;
 pub mod registry;
+pub mod status;
 pub mod tunnel;
 
 /// URL scheme and `TunnelInfo.tunnel_type` used by the iroh transport.

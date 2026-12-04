@@ -19,6 +19,7 @@ easytier-proto = { workspace = true, features = ["core"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 iroh = { version = "=1.6.0", features = ["unstable-custom-transports"] }
 serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = [
     "fs",

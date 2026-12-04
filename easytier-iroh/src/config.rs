@@ -112,6 +112,10 @@ pub struct NodeConfig {
     /// `["0.0.0.0/1", "128.0.0.0/1"]` when `use_exit_node` is set).
     #[serde(default)]
     pub exit_routes: Vec<Ipv4Cidr>,
+    /// Optional Unix domain socket path for live `irohnet status` queries
+    /// (for example `/var/run/irohnet.sock`).
+    #[serde(default)]
+    pub status_socket_path: Option<PathBuf>,
     /// Allowed mesh peers in static mode (ignored in M4 bundle mode).
     #[serde(default)]
     pub peers: Vec<NodePeerConfig>,

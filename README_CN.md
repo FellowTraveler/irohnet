@@ -1,345 +1,86 @@
-# EasyTier
+# irohnet
 
-[![Github release](https://img.shields.io/github/v/tag/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/releases)
-[![GitHub](https://img.shields.io/github/license/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/blob/main/LICENSE)
-[![GitHub last commit](https://img.shields.io/github/last-commit/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/commits/main)
-[![GitHub issues](https://img.shields.io/github/issues/EasyTier/EasyTier)](https://github.com/EasyTier/EasyTier/issues)
-[![GitHub Core Actions](https://github.com/EasyTier/EasyTier/actions/workflows/core.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/core.yml)
-[![GitHub GUI Actions](https://github.com/EasyTier/EasyTier/actions/workflows/gui.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/gui.yml)
-[![GitHub Test Actions](https://github.com/EasyTier/EasyTier/actions/workflows/test.yml/badge.svg)](https://github.com/EasyTier/EasyTier/actions/workflows/test.yml)
-[<img src="https://devin.ai/assets/askdeepwiki.png" alt="Ask DeepWiki" height="20"/>](https://deepwiki.com/EasyTier/EasyTier)
+[English](README.md) | [简体中文](README_CN.md)
 
-[简体中文](/README_CN.md) | [English](/README.md)
+基于 [EasyTier](https://github.com/EasyTier/EasyTier)（`v2.7.1`）与
+[iroh](https://github.com/n0-computer/iroh)（`v1.6.0`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS 与 Linux：保留 EasyTier 的 TUN/utun、路由与用户态代理能力，同时引入 iroh 作为原生 QUIC 传输层，并以离线管理员签名的配置包作为唯一信任边界。
 
-> ✨ 一个由 Rust 和 Tokio 驱动的简单、安全、去中心化的异地组网方案
+## 核心特性
 
-<p align="center">
-<img src="assets/config-page.png" width="300" alt="配置页面">
-<img src="assets/running-page.png" width="300" alt="运行页面">
-</p>
+- **默认拒绝的身份与策略**：每台设备由独立的 Ed25519 iroh 密钥标识（密钥文件强制 `0600` 权限）。成员列表、静态虚拟 IPv4、端口访问策略、子网路由与出口节点授权统一封装在离线管理员签名的 Bundle 中，并通过持久化单调递增 `serial` 防止回滚重放。
+- **Fail-Closed 网格守卫（`MeshGuard`）**：不依赖 EasyTier 节点层作为安全边界。`easytier-iroh` 内的 `MeshGuard` 在每条隧道的入站与出站方向强制执行类 WireGuard 的加密密钥路由（源/目的 IP 严格绑定已验证的远端 Ed25519 公钥）、包类型白名单、分片丢弃、默认拒绝端口策略与有界状态连接跟踪（Conntrack），并在成员吊销时通过 `irohnet/bundle/1` 同步立即断开活跃 QUIC 连接（关闭码 `0x1003`）。
+- **私有 NAT 穿透与自建中继**：采用 iroh `presets::Minimal` 模式——完全禁用 n0 公共 DNS/pkarr 发现与公共默认中继。支持跨 NAT/CGNAT 的 UDP 直连打洞，并提供自托管 `iroh-relay 1.6.0` 模板，强制 `iroh-relay-v3`、设备白名单（`[access] allowlist`）与限速。
+- **与 Tailscale 和平共存**：默认使用 `10.77.0.0/16` 网段，在 iroh 底层路径选择中排除 Tailscale 网段（`100.64.0.0/10`），并在回环端口 `127.0.0.1:10053` 运行由签名 Bundle 驱动的权威 `.mesh` DNS 服务（配合 macOS `/etc/resolver/mesh`），完全不干扰 `100.100.100.100` 与 `*.ts.net`。
 
-📚 **[完整文档](https://easytier.cn)** | 🖥️ **[Web 控制台](https://easytier.cn/web)** | 📝 **[下载发布版本](https://github.com/EasyTier/EasyTier/releases)** | **[Nightly](https://github.com/EasyTier/EasyTier/releases/tag/nightly)** | 🧩 **[第三方工具](https://easytier.cn/guide/installation_gui.html#%E7%AC%AC%E4%B8%89%E6%96%B9%E5%9B%BE%E5%BD%A2%E7%95%8C%E9%9D%A2)** | ❤️ **[赞助](#赞助)**
+## 架构概览
 
-## 特性
+- **`easytier-core` / `easytier`（极简上游接口层）**：仅添加通用的 `NativeExternalTransport` 外部传输扩展点与 `AllowedTunnelTypes` 隧道准入闸门（网格模式下限定为 `["iroh"]`）。未注册外部传输时与上游 EasyTier 行为完全一致，全部 2089 项上游测试保持通过。
+- **`easytier-iroh/`（独立 workspace crate 与 `irohnet` 可执行文件）**：
+  - `key_store`：`0600` 设备与管理员 Ed25519 密钥存储、`fstat` 权限校验与守护进程互斥锁。
+  - `endpoint` / `path_selector` / `admission`：`presets::Minimal` 端点、`MeshPathSelector`（防止 TUN-in-TUN 路由环路与误用 Tailscale 隧道）与 `EndpointHooks` 准入白名单。
+  - `framing` / `tunnel` / `listener` / `connector`：基于 iroh QUIC Datagram 的 EasyTier `Tunnel` 实现，超 MTU 数据包自动回退至按需开启的单向 QUIC 流。
+  - `bundle` / `bundle_store` / `bundle_sync` / `registry`：严格 Ed25519 签名 Bundle、`.serial` 防回滚持久化、`irohnet/bundle/1` 节点间同步与即时吊销连接注册表。
+  - `policy` / `conntrack` / `packet_parse` / `guard`：默认拒绝策略编译器、有界回包状态跟踪、严格 IPv4/L4 解析器与 fail-closed 隧道守卫。
+  - `dns` / `status`：签名 Bundle 驱动的回环权威 DNS（`<name>.mesh`）以及无密钥只读 Unix 套接字状态查询（`irohnet status` / `meshctl status`）。
 
-### 核心特性
-
-- 🔒 **去中心化**：节点平等且独立，无需中心化服务
-- 🚀 **易于使用**：支持通过网页、客户端和命令行多种操作方式
-- 🌍 **跨平台**：支持 Win/MacOS/Linux/FreeBSD/Android 和 X86/ARM/MIPS 架构
-- 🔐 **安全**：AES-GCM 或 WireGuard 加密，防止中间人攻击
-
-### 高级功能
-
-- 🔌 **高效 NAT 穿透**：支持 UDP 和 IPv6 穿透，可在 NAT4-NAT4 网络中工作
-- 🌐 **子网代理**：节点可以共享子网供其他节点访问
-- 🔄 **智能路由**：延迟优先和自动路由选择，提供最佳网络体验
-- ⚡ **高性能**：整个链路零拷贝，支持 TCP/UDP/WSS/WG 协议
-
-### 网络优化
-
-- 📊 **UDP 丢包抗性**：KCP/QUIC 代理在高丢包环境下优化延迟和带宽
-- 🔧 **Web 管理**：通过 Web 界面轻松配置和监控
-- 🛠️ **零配置**：静态链接的可执行文件，简单部署
+详细架构、调用链与威胁模型请参阅 [docs/ARCHITECTURE-NOTES.md](docs/ARCHITECTURE-NOTES.md) 与 [SECURITY.md](SECURITY.md)。
 
 ## 快速开始
 
-### 📥 安装
+需要 Rust `1.95`（见 [rust-toolchain.toml](rust-toolchain.toml)）。
 
-选择最适合您需求的安装方式：
-
-Linux（推荐）：
-```bash
-curl -fsSL "https://github.com/EasyTier/EasyTier/blob/main/script/install.sh?raw=true" | sudo bash -s install
+```sh
+cargo build --release -p easytier-iroh --bin irohnet
 ```
 
-Homebrew（MacOS/Linux）：
-```bash
-brew tap brewforge/chinese
-brew install --cask easytier-gui
+### 1. 离线生成管理员签名密钥（切勿存放在普通节点上）
+
+```sh
+irohnet bundle keygen --out admin.key
 ```
 
-Windows（推荐，请以管理员权限运行）：
-```powershell
-irm "https://github.com/EasyTier/EasyTier/blob/main/script/install.ps1?raw=true" | iex
+### 2. 在每台设备上初始化设备密钥
+
+```sh
+sudo irohnet init --key /etc/irohnet/device.key
 ```
 
-通过 cargo 安装（最新开发版本）：
-```bash
-cargo install --git https://github.com/EasyTier/EasyTier.git easytier
+### 3. 编写并离线签名 Bundle
+
+创建 `bundle.toml`（包含成员、虚拟 IP、自建中继与策略规则），然后离线签名与校验：
+
+```sh
+irohnet bundle sign --admin-key admin.key --in bundle.toml --out bundle.signed
+irohnet bundle verify --admin-pubkey "$(cat admin.pub)" --in bundle.signed
 ```
 
-通过 [cargo-binstall](https://github.com/cargo-bins/cargo-binstall) 安装预编译命令行工具（请指定已有 release 的版本）：
-```bash
-cargo binstall --git https://github.com/EasyTier/EasyTier.git --version 2.6.4 easytier
+### 4. 配置并启动节点
+
+参考模板 [deploy/macos/node.toml.example](deploy/macos/node.toml.example) 配置 `/etc/irohnet/node.toml`，查看并启动：
+
+```sh
+irohnet info --config /etc/irohnet/node.toml
+sudo irohnet up --config /etc/irohnet/node.toml
+# 运行时非 root 查询状态：
+meshctl status
 ```
 
-此方式使用仓库中的 metadata 安装 `easytier-core` 和 `easytier-cli`，不依赖 crates.io 发布。在 Windows 上，还需将对应 release ZIP 中的 DLL 和驱动文件复制到安装后的程序旁；binstall 只安装可执行文件。
+## 运维与进阶文档
 
-[下载预编译文件](https://github.com/EasyTier/EasyTier/releases)（推荐，支持所有平台）
+- **自建 `iroh-relay` 指南**：[docs/RELAY.md](docs/RELAY.md) 与 [deploy/relay/](deploy/relay/)
+- **网格 DNS（`<name>.mesh` 与 `/etc/resolver/mesh`）**：[docs/DNS.md](docs/DNS.md)
+- **子网路由与出口节点（签名授权）**：[docs/ROUTES.md](docs/ROUTES.md)
+- **macOS/Linux 安装、日志轮转与升级运维**：[docs/OPERATIONS.md](docs/OPERATIONS.md)
+- **安全模型与模糊测试（Fuzzing）**：[SECURITY.md](SECURITY.md) 与 [fuzz/](fuzz/)
 
-需要更小的可执行文件，可使用 [easytier-mini](https://github.com/EasyTier/easytier-mini)：支持基础 TCP/UDP 组网，功能范围与使用方式见其文档。
+## 测试与检查
 
-[通过 Docker 安装](https://easytier.cn/guide/installation.html#%E5%AE%89%E8%A3%85%E6%96%B9%E5%BC%8F)
-
-[安装 OpenWrt ipk 软件包](https://github.com/EasyTier/luci-app-easytier)
-
-附加步骤：
-
-[一键注册系统服务](https://easytier.cn/guide/network/oneclick-install-as-service.html)（系统启动时自动后台运行）
-
-### 🚀 基本用法
-
-#### 使用共享节点快速组网
-
-EasyTier 支持使用共享节点快速组网。当您没有公网 IP 时，可以使用公共共享节点。节点会自动尝试 NAT 穿透并建立 P2P 连接。当 P2P 失败时，数据将通过共享节点中继。
-
-使用共享节点时，每个进入网络的节点需要提供相同的 `--network-name` 和 `--network-secret` 参数作为网络的唯一标识符。
-
-以两个节点为例（请使用更复杂的网络名称以避免冲突）：
-
-1. 在节点 A 上运行：
-
-```bash
-# 以管理员权限运行
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<共享节点IP>:11010
+```sh
+cargo test -p easytier-iroh
+cargo fmt --all -- --check
+cargo clippy -p easytier-iroh --all-targets --no-deps -- -D warnings
 ```
 
-2. 在节点 B 上运行：
+## 致谢上游与开源协议
 
-```bash
-# 以管理员权限运行
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<共享节点IP>:11010
-```
-
-执行成功后，可以使用 `easytier-cli` 检查网络状态：
-
-```text
-| ipv4         | hostname       | cost  | lat_ms | loss_rate | rx_bytes | tx_bytes | tunnel_proto | nat_type | id         | version         |
-| ------------ | -------------- | ----- | ------ | --------- | -------- | -------- | ------------ | -------- | ---------- | --------------- |
-| 10.126.126.1 | abc-1          | Local | *      | *         | *        | *        | udp          | FullCone | 439804259  | 2.6.2-70e69a38~ |
-| 10.126.126.2 | abc-2          | p2p   | 3.452  | 0         | 17.33 kB | 20.42 kB | udp          | FullCone | 390879727  | 2.6.2-70e69a38~ |
-|              | PublicServer_a | p2p   | 27.796 | 0.000     | 50.01 kB | 67.46 kB | tcp          | Unknown  | 3771642457 | 2.6.2-70e69a38~ |
-```
-
-您可以测试节点之间的连通性：
-
-```bash
-# 测试连通性
-ping 10.126.126.1
-ping 10.126.126.2
-```
-
-注意：如果无法 ping 通，可能是防火墙阻止了入站流量。请关闭防火墙或添加允许规则。
-
-为了提高可用性，您可以同时连接多个共享节点：
-
-```bash
-# 连接多个共享节点
-sudo easytier-core -d --network-name abc --network-secret abc -p tcp://<公共节点IP>:11010 -p udp://<公共节点IP>:11010
-```
-
-#### 去中心化组网
-
-EasyTier 本质上是去中心化的，没有服务器和客户端的区分。只要一个设备能与虚拟网络中的任何节点通信，它就可以加入虚拟网络。以下是如何设置去中心化网络：
-
-1. 启动第一个节点（节点 A）：
-
-```bash
-# 启动第一个节点
-sudo easytier-core -i 10.144.144.1
-```
-
-启动后，该节点将默认监听以下端口：
-- TCP：11010
-- UDP：11010
-- WebSocket：11011
-- WebSocket SSL：11012
-- WireGuard：11013
-
-2. 连接第二个节点（节点 B）：
-
-```bash
-# 使用第一个节点的公网 IP 连接
-sudo easytier-core -i 10.144.144.2 -p udp://第一个节点的公网IP:11010
-```
-
-3. 验证连接：
-
-```bash
-# 测试连通性
-ping 10.144.144.2
-
-# 查看已连接的对等节点
-easytier-cli peer
-
-# 查看路由信息
-easytier-cli route
-
-# 查看本地节点信息
-easytier-cli node
-```
-
-更多节点要加入网络，可以使用 `-p` 参数连接到网络中的任何现有节点：
-
-```bash
-# 使用任何现有节点的公网 IP 连接
-sudo easytier-core -i 10.144.144.3 -p udp://任何现有节点的公网IP:11010
-```
-
-### 🔍 高级功能
-
-#### 子网代理
-
-假设网络拓扑如下，节点 B 想要与其他节点共享其可访问的子网 10.1.1.0/24：
-
-```mermaid
-flowchart LR
-
-subgraph 节点 A 公网 IP 22.1.1.1
-nodea[EasyTier<br/>10.144.144.1]
-end
-
-subgraph 节点 B
-nodeb[EasyTier<br/>10.144.144.2]
-end
-
-id1[[10.1.1.0/24]]
-
-nodea <--> nodeb <-.-> id1
-```
-
-要共享子网，在启动 EasyTier 时添加 `-n` 参数：
-
-```bash
-# 与其他节点共享子网 10.1.1.0/24
-sudo easytier-core -i 10.144.144.2 -n 10.1.1.0/24
-```
-
-子网代理信息将自动同步到虚拟网络中的每个节点，每个节点将自动配置相应的路由。您可以验证子网代理设置：
-
-1. 检查路由信息是否已同步（proxy_cidrs 列显示代理的子网）：
-
-```bash
-# 查看路由信息
-easytier-cli route
-```
-
-![路由信息](/assets/image-3.png)
-
-2. 测试是否可以访问代理子网中的节点：
-
-```bash
-# 测试到代理子网的连通性
-ping 10.1.1.2
-```
-
-#### WireGuard 集成
-
-EasyTier 可以作为 WireGuard 服务器，允许任何安装了 WireGuard 客户端的设备（包括 iOS 和 Android）访问 EasyTier 网络。以下是设置示例：
-
-```mermaid
-flowchart LR
-
-ios[[iPhone<br/>已安装 WireGuard]]
-
-subgraph 节点 A 公网 IP 22.1.1.1
-nodea[EasyTier<br/>10.144.144.1]
-end
-
-subgraph 节点 B
-nodeb[EasyTier<br/>10.144.144.2]
-end
-
-id1[[10.1.1.0/24]]
-
-ios <-.-> nodea <--> nodeb <-.-> id1
-```
-
-1. 启动启用 WireGuard 门户的 EasyTier：
-
-```bash
-# 将一个 WireGuard 客户端注册为虚拟 peer 10.144.144.3
-sudo easytier-core -i 10.144.144.1 \
-  --network-secret portal-secret \
-  --vpn-portal wg://0.0.0.0:11013 \
-  --vpn-portal-private-key "$(wg genkey)" \
-  --vpn-portal-client phone=10.144.144.3
-```
-
-2. 获取 WireGuard 客户端配置：
-
-```bash
-# 获取 WireGuard 客户端配置
-easytier-cli vpn-portal
-```
-
-3. 如果输出配置中的 `Peer.Endpoint` 是通配地址，将其替换为 EasyTier
-   节点的公网 IP/域名后即可导入。`Interface.Address` 只是客户端本地地址，
-   可以改为任意 IPv4 地址；EasyTier 会把它转换成已注册的虚拟 peer 地址。
-
-#### 自建公共共享节点
-
-您可以运行自己的公共共享节点来帮助其他节点相互发现。公共共享节点只是一个普通的 EasyTier 网络（具有相同的网络名称和密钥），其他网络可以连接到它。
-
-要运行公共共享节点：
-
-```bash
-# 公共共享节点无需指定 IPv4 地址
-sudo easytier-core --network-name mysharednode --network-secret mysharednode
-```
-
-网络设置成功后，您可以轻松配置它以在系统启动时自动启动。请参阅 [一键注册服务指南](https://easytier.cn/en/guide/network/oneclick-install-as-service.html) 了解如何将 EasyTier 注册为系统服务。
-
-## 相关项目
-
-- [ZeroTier](https://www.zerotier.com/)：用于连接设备的全球虚拟网络。
-- [TailScale](https://tailscale.com/)：旨在简化网络配置的 VPN 解决方案。
-
-### 联系我们
-
-- 💬 **[Telegram 群组](https://t.me/easytier)**
-- 👥 **QQ 群**
-  - 一群 [949700262](https://qm.qq.com/q/wFoTUChqZW)
-  - 二群 [837676408](https://qm.qq.com/q/4V33DrfgHe)
-  - 三群 [957189589](https://qm.qq.com/q/YNyTQjwlai)
-
-## 许可证
-
-EasyTier 在 [LGPL-3.0](https://github.com/EasyTier/EasyTier/blob/main/LICENSE) 许可下发布。
-
-## 使用规范
-
-请仅将 EasyTier 用于合法用途，并遵守适用的法律法规。使用者有责任确保其已获授权连接和管理相关网络与设备。
-
-## 赞助
-
-本项目的 CDN 加速和安全防护由腾讯云 EdgeOne 赞助。
-
-<p align="center">
-<a href="https://edgeone.ai/?from=github" target="_blank">
-<img src="assets/edgeone.png" width="200">
-</a>
-</p>
-
-特别感谢 [浪浪云](https://langlangy.cn/?i26c5a5) 和 [雨云](https://www.rainyun.com/NjM0NzQ1_) 赞助我们的公共服务器。
-也感谢 [林枫云](https://www.dkdun.cn/aff/RZGBFYSW) 对 EasyTier 的支持。
-
-<p align="center">
-<a href="https://langlangy.cn/?i26c5a5" target="_blank">
-<img src="assets/langlang.png" width="200">
-</a>
-<a href="https://langlangy.cn/?i26c5a5" target="_blank">
-<img src="assets/raincloud.png" width="200">
-</a>
-<a href="https://www.dkdun.cn/aff/RZGBFYSW" target="_blank">
-<img src="assets/linfengyun.png" width="200" alt="林枫云">
-</a>
-</p>
-
-如果您觉得 EasyTier 有帮助，请考虑赞助我们。软件开发和维护需要大量的时间和精力，您的赞助将帮助我们更好地维护和改进 EasyTier。
-
-<p align="center">
-<img src="assets/wechat.png" width="200">
-<img src="assets/alipay.png" width="200">
-</p>
+`irohnet` 分叉自优秀的开源项目 [EasyTier](https://github.com/EasyTier/EasyTier) `v2.7.1`，并沿用相同的开源协议（[LICENSE](LICENSE)）。向 EasyTier 社区以及 iroh 团队致敬！我们在 `easytier-core` / `easytier` 中引入的通用外部传输扩展点保持零新增依赖，便于后续向上游 EasyTier 提交 PR。

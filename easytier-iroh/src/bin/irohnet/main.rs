@@ -2,8 +2,9 @@
 
 mod bundle_cli;
 mod dns_cli;
+mod status_cli;
 
-use std::{path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
@@ -21,6 +22,7 @@ use easytier_iroh::{
     key_store::{init_key, load_or_create_and_lock, read_endpoint_id},
     policy::CompiledPolicy,
     registry::ConnectionRegistry,
+    status::{GuardStatsSnapshot, PeerStatusEntry, StatusServer, StatusSnapshot},
 };
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
@@ -28,6 +30,7 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     bundle_cli::{BundleCommand, run_bundle_command},
     dns_cli::{DnsCommand, run_dns_command},
+    status_cli::cmd_status,
 };
 
 #[derive(Parser, Debug)]
@@ -70,6 +73,18 @@ enum Command {
         #[command(subcommand)]
         action: DnsCommand,
     },
+    /// Query live status from a running irohnet daemon without binding the device key.
+    Status {
+        /// Optional node.toml to read status_socket_path from.
+        #[arg(long, short = 'c', conflicts_with = "socket")]
+        config: Option<PathBuf>,
+        /// Direct path to the daemon's Unix status socket (default: /var/run/irohnet.sock).
+        #[arg(long, conflicts_with = "config")]
+        socket: Option<PathBuf>,
+        /// Emit raw JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -85,6 +100,11 @@ async fn main() -> anyhow::Result<()> {
         Command::Up { config } => cmd_up(config).await,
         Command::Bundle { action } => run_bundle_command(action),
         Command::Dns { action } => run_dns_command(action),
+        Command::Status {
+            config,
+            socket,
+            json,
+        } => cmd_status(config, socket, json).await,
     }
 }
 
@@ -170,6 +190,7 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
     let device_key = load_or_create_and_lock(&node_cfg.key_path)?;
     let local_id = device_key.endpoint_id();
 
+    let started_at = Instant::now();
     let bg_cancel = CancellationToken::new();
     let (iroh, et_config, transport, has_relays, bundle_runtime) = if node_cfg.is_bundle_mode() {
         let store = Arc::new(BundleStore::load(
@@ -218,6 +239,71 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         let runtime =
             BundleRuntime::with_dns(local_id, iroh.clone(), store, guard, registry, dns_catalog);
         runtime.spawn_background_tasks(bg_cancel.clone());
+
+        if let Some(ref sock_path) = node_cfg.status_socket_path {
+            let rt = runtime.clone();
+            let cfg_snap = node_cfg.clone();
+            let res_snap = resolved.clone();
+            let server = StatusServer::bind(
+                sock_path.clone(),
+                Arc::new(move || {
+                    let bundle = rt.store().current();
+                    let payload = bundle.payload();
+                    let live: HashMap<_, _> =
+                        rt.registry().live_connections().into_iter().collect();
+                    let peers = payload
+                        .devices
+                        .iter()
+                        .filter(|d| d.endpoint_id != local_id)
+                        .map(|d| match live.get(&d.endpoint_id) {
+                            Some(conn) => PeerStatusEntry::from_connection(
+                                Some(d.name.clone()),
+                                Some(d.ipv4.to_string()),
+                                conn,
+                            ),
+                            None => PeerStatusEntry {
+                                name: Some(d.name.clone()),
+                                endpoint_id: d.endpoint_id.to_string(),
+                                ipv4: Some(d.ipv4.to_string()),
+                                connected: false,
+                                path: "disconnected".to_owned(),
+                                remote_addr: None,
+                                max_datagram: None,
+                            },
+                        })
+                        .collect();
+                    StatusSnapshot {
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                        mode: "signed-bundle".to_owned(),
+                        hostname: res_snap.hostname.clone(),
+                        endpoint_id: local_id.to_string(),
+                        virtual_ipv4: res_snap.virtual_ipv4.to_string(),
+                        uptime_secs: started_at.elapsed().as_secs(),
+                        bundle_serial: Some(bundle.serial()),
+                        policy_rules: payload.policy.rules.len(),
+                        dns_listen: cfg_snap.dns_listen_addr.map(|a| a.to_string()),
+                        dns_tld: cfg_snap.dns_tld.clone(),
+                        advertise_routes: res_snap
+                            .advertise_routes
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                        peer_routes: res_snap
+                            .peer_routes
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                        exit_node: res_snap.enable_exit_node,
+                        using_exit_node: res_snap.exit_node_ip.map(|ip| ip.to_string()),
+                        guard: Some(GuardStatsSnapshot::capture(rt.guard().stats())),
+                        peers,
+                    }
+                }),
+            )?;
+            tracing::info!(socket = %server.socket_path().display(), "status IPC socket ready");
+            server.spawn(bg_cancel.clone());
+        }
+
         let transport = build_guarded_external_transport(&iroh, runtime.clone());
         let et_config = node_cfg.to_bundle_easytier_config(local_id, &resolved);
         (iroh, et_config, transport, has_relays, Some(runtime))

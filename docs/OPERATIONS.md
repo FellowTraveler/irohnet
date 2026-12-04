@@ -1,0 +1,79 @@
+# Operations & Packaging Guide (M7)
+
+## 1. Building binaries
+
+```sh
+# Apple Silicon macOS (native):
+cargo build --release -p easytier-iroh --bin irohnet
+
+# Intel macOS (cross-compile from Apple Silicon):
+rustup target add x86_64-apple-darwin
+cargo build --release --target x86_64-apple-darwin -p easytier-iroh --bin irohnet
+
+# Linux:
+cargo build --release -p easytier-iroh --bin irohnet
+```
+
+## 2. Installing on macOS (LaunchDaemon + log rotation + `meshctl`)
+
+```sh
+sudo IROHNET_BIN=./target/release/irohnet ./deploy/macos/install-macos.sh
+# Add --install-resolver to also create /etc/resolver/mesh (127.0.0.1:10053).
+```
+
+This installs:
+- `/usr/local/bin/irohnet` and symlink `/usr/local/bin/meshctl -> irohnet`
+- `/etc/irohnet/device.key` (`0600`) and `/etc/irohnet/device.pub` (`0644`) — preserved if already present
+- `/etc/irohnet/node.toml` (template; never overwrites an existing file)
+- `/Library/LaunchDaemons/com.irohnet.daemon.plist`
+- `/etc/newsyslog.d/irohnet.conf` (rotates `/var/log/irohnet/irohnet.log` at 10 MiB, keeps 5 gzipped archives)
+
+Edit `/etc/irohnet/node.toml`, copy `bundle.signed` to `/etc/irohnet/bundle.signed`, then start:
+
+```sh
+sudo launchctl bootstrap system /Library/LaunchDaemons/com.irohnet.daemon.plist
+```
+
+### Live status (non-root, D11 compliant)
+
+```sh
+meshctl status
+# or JSON output:
+meshctl status --json
+```
+
+`status` queries the daemon's read-only Unix socket (`/var/run/irohnet.sock`) without touching `device.key` or binding an iroh endpoint.
+
+### Uninstalling on macOS
+
+```sh
+sudo ./deploy/macos/uninstall-macos.sh           # keeps /etc/irohnet keys & config
+sudo ./deploy/macos/uninstall-macos.sh --purge   # removes everything
+```
+
+## 3. Rotating membership, policy, or revoking a device
+
+1. On your offline admin machine, edit `bundle.toml` and **increment `serial`**.
+2. Sign offline:
+   ```sh
+   irohnet bundle sign --admin-key admin.key --in bundle.toml --out bundle.signed
+   ```
+3. Atomically copy `bundle.signed` onto **any one online node** (`/etc/irohnet/bundle.signed.new` → `mv` to `/etc/irohnet/bundle.signed`).
+4. That node reloads within 1.5 s, updates its allowlist/guard/DNS/connections, and gossips the signed bundle to all remaining peers over `irohnet/bundle/1`. Removed peers are disconnected immediately (`CODE_PEER_REVOKED = 0x1003`).
+
+## 4. Upstream EasyTier sync
+
+```sh
+./scripts/upstream-sync.sh v2.7.2                   # dry-run overlap report
+./scripts/upstream-sync.sh v2.7.2 --create-branch   # start an integration branch
+```
+
+## 5. Manual two-Mac acceptance & benchmark checklist
+
+Once installed on both Apple Silicon and Intel Macs (Tailscale running side by side):
+- [ ] `meshctl status` shows `signed-bundle`, expected `serial`, `path="direct"` (or `relayed`), and `0` unexpected guard drops.
+- [ ] `dscacheutil -q host -a name <peer>.mesh` resolves `<peer>.mesh` → `10.77.0.x` while `*.ts.net` continues resolving via Tailscale.
+- [ ] `ping -D -s 1252 <peer>.mesh` passes (MTU 1280 DF).
+- [ ] `ssh <peer>.mesh`, macOS Screen Sharing (`open vnc://<peer>.mesh`), and a local web service all succeed on allowed ports; a non-allowed port is blocked by `MeshGuard`.
+- [ ] Sleep/wake and Wi-Fi ↔ cellular hotspot roaming recover automatically.
+- [ ] Throughput & latency comparison (`iperf3` / `ping`) vs Tailscale on the same link.
