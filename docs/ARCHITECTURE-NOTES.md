@@ -368,3 +368,47 @@ workspace member in root `Cargo.toml`.
     candidate. Added optional `exclude_cidrs` in `node.toml` (wired into
     `MeshPathSelector` alongside the automatic mesh virtual subnet) so
     deployments coexisting with Tailscale can exclude `100.64.0.0/10`.
+
+## M3 findings and test evidence (self-hosted `iroh-relay`)
+
+Added relay hardening options (`relay_only`, `require_relay_v3` →
+`Builder::min_relay_protocol_version(RelayProtocolVersion::V3)`) to
+`easytier-iroh`, plus `iroh-relay 1.6.0` deployment artifacts in
+`deploy/relay/` (`relay.toml.example`, hardened `iroh-relay.service`,
+`install-relay.sh`, optional `com.irohnet.relay.plist`) and `docs/RELAY.md`.
+
+- **Relay protocol v3 and allowlist behavior (`iroh-relay 1.6.0`):**
+  - Setting `min_protocol_version = "iroh-relay-v3"` with canonical `relay_urls`
+    on the server and `require_relay_v3 = true` on `irohnet` binds each client's
+    handshake signature to the dialed relay URL, preventing relay-to-relay
+    handshake replay.
+  - Note on `[access] allowlist` client logs: an unlisted client still receives
+    a latency probe reply and logs `home is now relay ...` before the
+    authenticated WebSocket upgrade; the relay then rejects the upgraded
+    connection (`The relay denied our authentication (not authorized)`), so the
+    unlisted endpoint never completes `endpoint.online().await`.
+- **Automated tests (macOS arm64 + Linux aarch64 `irohgate` VM):**
+  - `cargo test -p easytier-iroh`: 26 unit + 2 integration tests passed on both
+    macOS and Linux (including `relay_only` / `require_relay_v3` validation and
+    live relayed peering).
+  - `cargo clippy -p easytier-iroh --all-targets --no-deps --offline -- -D warnings`
+    clean on macOS and Linux; `cargo fmt --all -- --check` clean.
+- **Linux VM symmetric-NAT + private-relay acceptance (`ref/m3/vm-symmetric-nat-test.sh`):**
+  - **Template TLS boot:** `deploy/relay/relay.toml.example` (patched with
+    self-signed `Manual` cert and loopback ports) booted `iroh-relay 1.6.0`
+    cleanly with TLS, `iroh-relay-v3`, `[access] allowlist`, and `[limits]`;
+    `https://127.0.0.1:43443/ping` returned HTTP `200`.
+  - **Symmetric NAT (no internet / n0 relays unreachable):** Two `irohnet` nodes
+    (`m3a`, `m3b`) behind independent `iptables MASQUERADE --random-fully`
+    routers with stateful inbound `DROP` peered via our private `iroh-relay`
+    with `require_relay_v3 = true` and `access.allowlist = [ID_A, ID_B]`:
+    - Standard ping: 5/5 received (0% loss, 1.354 / 1.675 / 1.920 ms).
+    - Exact 1280B DF ping (`-M do -s 1252`): 3/3 received (0% loss, 1.733 ms avg).
+    - 64 KiB TCP transfer: matched byte-for-byte.
+    - Selected path logged `path="relayed" addr=relay:http://198.51.100.254:43342/ max_datagram=Some(1162)`.
+  - **Relay allowlist enforcement:** Unlisted 3rd node `m3c` on the WAN bridge
+    was rejected on every upgrade attempt (`The relay denied our authentication
+    (not authorized)`) and never came online.
+- **Pending manual acceptance (Task 4):** Deploy `iroh-relay` on a cloud VPS
+  with Let's Encrypt TLS and verify Apple Silicon ↔ Intel Mac over the VPS
+  relay with `require_relay_v3 = true`.

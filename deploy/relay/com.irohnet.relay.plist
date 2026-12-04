@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Optional macOS LaunchDaemon for iroh-relay (secondary option; a small cloud
+  VPS is recommended per design decision D9 so relay traffic stays off the home LAN).
+  Install to /Library/LaunchDaemons/com.irohnet.relay.plist (root:wheel, 0644).
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.irohnet.relay</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/iroh-relay</string>
+        <string>--config-path</string>
+        <string>/etc/irohnet/relay.toml</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>RUST_LOG</key>
+        <string>info,iroh_relay=info</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>WorkingDirectory</key>
+    <string>/var/lib/iroh-relay</string>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/iroh-relay.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/iroh-relay.err.log</string>
+</dict>
+</plist>

@@ -98,6 +98,8 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
             let list: Vec<String> = cfg.relay_urls.iter().map(ToString::to_string).collect();
             println!("relays:       {}", list.join(", "));
         }
+        println!("relay_only:   {}", cfg.relay_only);
+        println!("relay_v3:     {}", cfg.require_relay_v3);
         println!("peers:        {}", cfg.peers.len());
         return Ok(());
     }

@@ -1,0 +1,44 @@
+# iroh-relay 1.6.0 production configuration template for irohnet.
+# Copy to /etc/irohnet/relay.toml, replace placeholders, and chmod 0640 root:iroh-relay.
+
+enable_relay = true
+enable_quic_addr_discovery = true
+enable_metrics = false
+
+# HTTP listener for Let's Encrypt ACME HTTP-01 challenge and captive-portal checks.
+http_bind_addr = "[::]:80"
+
+# Canonical public URL(s) clients dial. Required for relay protocol v3.
+relay_urls = ["https://relay.example.com/"]
+
+# Require relay protocol v3 (binds handshake signatures to relay_urls, blocking
+# relay-to-relay replay attacks). Clients set `require_relay_v3 = true`.
+min_protocol_version = "iroh-relay-v3"
+
+[tls]
+https_bind_addr = "[::]:443"
+quic_bind_addr = "[::]:7842"
+hostname = ["relay.example.com"]
+# Use "LetsEncrypt" on a public VPS, or "Manual"/"Reloading" with cert paths.
+cert_mode = "LetsEncrypt"
+cert_dir = "/var/lib/iroh-relay/certs"
+contact = "admin@example.com"
+prod_tls = true
+
+# Deny-by-default relay access: list every enrolled device's 64-char hex EndpointId.
+# Run `irohnet info --key <path>` on each device to get its ID.
+# In M4 this can also point to a local HTTP hook fed from the signed bundle.
+[access]
+allowlist = [
+    "0000000000000000000000000000000000000000000000000000000000000000",
+]
+
+# Connection and per-client receive rate limits (token bucket).
+[limits]
+accept_conn_limit = 10.0
+accept_conn_burst = 25
+
+[limits.client.rx]
+# 25 MiB/s sustained, 10 MiB burst per connected device (tune to VPS link).
+bytes_per_second = 26214400
+max_burst_bytes = 10485760
