@@ -11,7 +11,7 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
-use cidr::Ipv4Inet;
+use cidr::{Ipv4Cidr, Ipv4Inet};
 use easytier_core::config::toml::{ConfigLoader as _, NetworkIdentity, PeerConfig, TomlConfig};
 use easytier_proto::common::CompressionAlgoPb;
 use iroh::{EndpointId, RelayUrl, SecretKey};
@@ -74,6 +74,11 @@ pub struct NodeConfig {
     /// `RelayMode::Custom`. Default n0 relays are never enabled.
     #[serde(default)]
     pub relay_urls: Vec<RelayUrl>,
+    /// Additional IPv4 CIDRs excluded from iroh direct underlay path selection
+    /// (the mesh's own `virtual_ipv4` subnet is always excluded automatically;
+    /// add e.g. `100.64.0.0/10` to avoid piggybacking on Tailscale's `utun`).
+    #[serde(default)]
+    pub exclude_cidrs: Vec<Ipv4Cidr>,
     /// Allowed mesh peers.
     #[serde(default)]
     pub peers: Vec<NodePeerConfig>,
@@ -127,6 +132,13 @@ impl NodeConfig {
 
     /// Builds the [`IrohEndpointConfig`] for this node.
     pub fn to_endpoint_config(&self, secret_key: SecretKey) -> IrohEndpointConfig {
+        let mut excluded = Vec::with_capacity(1 + self.exclude_cidrs.len());
+        excluded.push(self.virtual_ipv4.network());
+        for cidr in &self.exclude_cidrs {
+            if !excluded.contains(cidr) {
+                excluded.push(*cidr);
+            }
+        }
         IrohEndpointConfig {
             secret_key,
             relay_urls: self.relay_urls.clone(),
@@ -140,7 +152,7 @@ impl NodeConfig {
                 .collect(),
             bind_addr: self.bind_addr,
             disable_ip_transports: false,
-            excluded_ipv4_cidrs: vec![self.virtual_ipv4.network()],
+            excluded_ipv4_cidrs: excluded,
             extra_alpns: Vec::new(),
         }
     }
@@ -214,6 +226,7 @@ hostname = "mini"
 virtual_ipv4 = "10.77.0.1/16"
 key_path = "/tmp/irohnet-test/device.key"
 relay_urls = ["https://relay.example.invalid"]
+exclude_cidrs = ["100.64.0.0/10"]
 
 [[peers]]
 name = "self-entry"
@@ -234,6 +247,14 @@ endpoint_id = "{peer_id}"
         assert_eq!(node.mtu, DEFAULT_MESH_MTU);
         assert_eq!(node.network_name, DEFAULT_NETWORK_NAME);
         assert_eq!(node.relay_urls.len(), 1);
+        let ep_cfg = node.to_endpoint_config(SecretKey::generate());
+        assert_eq!(
+            ep_cfg.excluded_ipv4_cidrs,
+            vec![
+                "10.77.0.0/16".parse::<Ipv4Cidr>().unwrap(),
+                "100.64.0.0/10".parse::<Ipv4Cidr>().unwrap(),
+            ]
+        );
 
         let et = node.to_easytier_config(local_id);
         assert_eq!(et.get_listeners(), Some(vec![endpoint_url(local_id)]));

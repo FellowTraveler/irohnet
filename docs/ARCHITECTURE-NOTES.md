@@ -351,3 +351,20 @@ workspace member in root `Cargo.toml`.
       5/5 ping (1.82 ms avg), 3/3 exact 1280B DF ping, 64 KiB TCP payload
       verified byte-for-byte, `path="relayed"` logged (no loop into
       `10.77.0.0/16`).
+- **Manual two-Mac cross-network acceptance (Apple Silicon arm64 on Wi-Fi ↔
+  Intel x86_64 on cellular phone hotspot, Tailscale running side-by-side):**
+  - Ping `10.77.0.1` ↔ `10.77.0.2`: 5/5 received (0% loss, 54.5 ms min /
+    100.6 ms avg). Exact 1280B DF ping (`ping -D -s 1252`): 3/3 received (0%
+    loss).
+  - SSH (`10.77.0.1` → `10.77.0.2`) and interactive macOS Screen Sharing
+    (`open vnc://10.77.0.2`, `RFB 003.889`) both succeeded over `utun` at MTU
+    1280 while Tailscale stayed active undisturbed.
+  - Observed initial `max_datagram=Some(1162)` on the cellular path (below the
+    1280B TUN MTU + 16B header), confirming the uni-stream fallback is
+    exercised on real internet paths and handles full-MTU ICMP and Screen
+    Sharing cleanly (validates D12).
+  - iroh holepunched direct to the cellular CGNAT endpoint (`172.56.95.135`,
+    ~60 ms), and also noticed Tailscale's `utun` IP (`100.82.204.68`) as a
+    candidate. Added optional `exclude_cidrs` in `node.toml` (wired into
+    `MeshPathSelector` alongside the automatic mesh virtual subnet) so
+    deployments coexisting with Tailscale can exclude `100.64.0.0/10`.

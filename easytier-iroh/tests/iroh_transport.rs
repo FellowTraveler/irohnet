@@ -37,6 +37,7 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         dev_name: None,
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         relay_urls: Vec::new(),
+        exclude_cidrs: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "node-b".to_owned(),
             endpoint_id: id_b,
@@ -58,6 +59,7 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         dev_name: None,
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         relay_urls: Vec::new(),
+        exclude_cidrs: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "node-a".to_owned(),
             endpoint_id: id_a,
@@ -192,6 +194,7 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         dev_name: None,
         bind_addr: None,
         relay_urls: vec![relay_url.clone()],
+        exclude_cidrs: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "relay-b".to_owned(),
             endpoint_id: id_b,
@@ -212,6 +215,7 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         dev_name: None,
         bind_addr: None,
         relay_urls: vec![relay_url],
+        exclude_cidrs: Vec::new(),
         peers: vec![NodePeerConfig {
             name: "relay-a".to_owned(),
             endpoint_id: id_a,
