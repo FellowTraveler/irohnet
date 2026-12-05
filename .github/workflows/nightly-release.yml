@@ -31,13 +31,13 @@ jobs:
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           ref: main
 
       - name: Select complete main builds and prepare release notes
         id: prepare
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         env:
           BUILD_SHA: ${{ inputs.sha }}
         with:
@@ -58,7 +58,7 @@ jobs:
 
       - name: Download Core artifacts
         if: steps.prepare.outputs.ready == 'true'
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ steps.prepare.outputs.core_run_id }}
@@ -67,7 +67,7 @@ jobs:
 
       - name: Download GUI artifacts
         if: steps.prepare.outputs.ready == 'true'
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ steps.prepare.outputs.gui_run_id }}
@@ -76,7 +76,7 @@ jobs:
 
       - name: Download Mobile artifacts
         if: steps.prepare.outputs.ready == 'true'
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: ${{ steps.prepare.outputs.mobile_run_id }}
@@ -85,7 +85,7 @@ jobs:
 
       - name: Package assets like version releases
         if: steps.prepare.outputs.ready == 'true'
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const fs = require('node:fs');
@@ -96,7 +96,7 @@ jobs:
 
       - name: Update the fixed nightly prerelease
         if: steps.prepare.outputs.ready == 'true'
-        uses: actions/github-script@v8
+        uses: actions/github-script@v9
         with:
           script: |
             const { publish } = require('./.github/scripts/nightly-release.js');

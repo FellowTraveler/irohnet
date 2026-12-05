@@ -100,7 +100,7 @@ jobs:
             FEATURES: mimalloc
     runs-on: ${{ matrix.OS }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - uses: ./.github/actions/prepare-build
         with:
@@ -128,7 +128,7 @@ jobs:
         needs.pre_job.outputs.frontend_changed == 'true'
       )
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup Frontend Environment
         uses: ./.github/actions/prepare-pnpm
@@ -138,7 +138,7 @@ jobs:
 
       - name: Archive artifact
         if: needs.pre_job.outputs.full_build == 'true'
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: easytier-web-dashboard
           path: |
@@ -218,14 +218,14 @@ jobs:
       - build_web
     if: needs.pre_job.outputs.should_skip != 'true' && needs.pre_job.outputs.full_build == 'true'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Set current ref as env variable
         run: |
           echo "GIT_DESC=$(git log -1 --format=%cd.%h --date=format:%Y-%m-%d_%H:%M:%S)" >> $GITHUB_ENV
 
       - name: Download web artifact
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: easytier-web-dashboard
           path: easytier-web/frontend/dist/
@@ -345,7 +345,7 @@ jobs:
           rm -rf ./artifacts/objects/
 
       - name: Archive artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: easytier-${{ matrix.ARTIFACT_NAME }}
           path: |
@@ -365,7 +365,7 @@ jobs:
       - name: Upload unsigned SignPath test artifact
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.sign_windows && contains(matrix.TARGET, 'windows') }}
         id: signpath-upload
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: signpath-unsigned-${{ matrix.ARTIFACT_NAME }}
           path: ./signpath-artifacts/*
@@ -373,7 +373,7 @@ jobs:
 
       - name: Submit SignPath test-signing request
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.sign_windows && contains(matrix.TARGET, 'windows') }}
-        uses: signpath/github-action-submit-signing-request@v2
+        uses: signpath/github-action-submit-signing-request@v3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: 368cf38d-86d5-4bfe-a1fa-82a50dce7e9f
@@ -386,7 +386,7 @@ jobs:
 
       - name: Upload signed SignPath test artifact
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.sign_windows && contains(matrix.TARGET, 'windows') }}
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: signpath-signed-${{ matrix.ARTIFACT_NAME }}
           path: ./signpath-signed-artifacts/*
@@ -398,17 +398,17 @@ jobs:
     if: needs.pre_job.result == 'success' && needs.pre_job.outputs.should_skip != 'true' && needs.pre_job.outputs.full_build == 'true' && !cancelled()
     steps:
       - name: Checkout Code
-        uses: actions/checkout@v5  # 必须先检出代码才能获取模块配置
+        uses: actions/checkout@v7  # 必须先检出代码才能获取模块配置
 
       # 下载二进制文件到独立目录
       - name: Download Linux aarch64 binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: easytier-linux-aarch64
           path: ./downloaded-binaries/  # 独立目录避免冲突
 
       - name: Download Magisk WebUI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: easytier-web-dashboard
           path: ./downloaded-webui/
@@ -426,7 +426,7 @@ jobs:
 
       # 上传生成的模块
       - name: Upload Magisk Module
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: Easytier-Magisk
           path: |

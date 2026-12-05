@@ -20,8 +20,8 @@ jobs:
     name: Linux fmt, clippy & test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.120
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -43,8 +43,8 @@ jobs:
     name: macOS arm64 build & test
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.120
       - uses: Swatinem/rust-cache@v2
       - name: Test (easytier-iroh)
         run: cargo test --locked -p easytier-iroh
@@ -55,8 +55,8 @@ jobs:
     name: macOS x86_64 cross-compile
     runs-on: macos-14
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.120
         with:
           targets: x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
@@ -67,7 +67,7 @@ jobs:
     name: Dependency audit & cargo-deny
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check advisories bans licenses sources

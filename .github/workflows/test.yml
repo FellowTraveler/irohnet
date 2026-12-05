@@ -29,9 +29,9 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
 
@@ -88,7 +88,7 @@ jobs:
     needs: pre_job
     if: needs.pre_job.outputs.should_skip != 'true'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Prepare build environment
         uses: ./.github/actions/prepare-build
@@ -97,7 +97,7 @@ jobs:
           pnpm: ${{ needs.pre_job.outputs.full_build == 'true' }}
           token: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: actions-rust-lang/setup-rust-toolchain@v1
+      - uses: actions-rust-lang/setup-rust-toolchain@v2
         with:
           components: rustfmt,clippy
           target: wasm32-wasip1
@@ -144,7 +144,7 @@ jobs:
     needs: pre_job
     if: needs.pre_job.outputs.should_skip != 'true'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Prepare build environment
         uses: ./.github/actions/prepare-build
@@ -162,7 +162,7 @@ jobs:
           cargo nextest archive --archive-file tests.tar.zst
           --package easytier --package easytier-core --features full
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@v7
         with:
           name: tests
           path: tests.tar.zst
@@ -174,7 +174,7 @@ jobs:
     needs: [ pre_job, pre-test ]
     if: needs.pre_job.outputs.should_skip != 'true'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Setup tools for test
         run: sudo apt install bridge-utils
@@ -199,7 +199,7 @@ jobs:
       - uses: taiki-e/install-action@nextest
 
       - name: Download tests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: tests
 
