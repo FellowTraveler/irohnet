@@ -1,0 +1,107 @@
+name: Upstream Watch
+
+on:
+  schedule:
+    # Weekly upstream release check (Mondays 07:00 UTC).
+    - cron: "0 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  check-upstreams:
+    name: Check EasyTier & iroh upstream releases
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check EasyTier, iroh, and upstream PR #2935
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          # 1. Read pinned versions from this repo.
+          CURRENT_ET=$(sed -n 's/^BASE_TAG="${BASE_TAG:-\([^"]*\)}".*/\1/p' scripts/upstream-sync.sh)
+          CURRENT_IROH=$(sed -n 's/^iroh = { version = "[=~^]*\([^"]*\)".*/\1/p' easytier-iroh/Cargo.toml)
+          if [[ -z "$CURRENT_ET" || -z "$CURRENT_IROH" ]]; then
+            echo "Failed to parse pinned versions (CURRENT_ET='$CURRENT_ET', CURRENT_IROH='$CURRENT_IROH')" >&2
+            exit 1
+          fi
+
+          # 2. Query latest upstream releases and EasyTier PR #2935 status.
+          LATEST_ET=$(gh api repos/EasyTier/EasyTier/releases/latest --jq .tag_name)
+          LATEST_ET_URL=$(gh api repos/EasyTier/EasyTier/releases/latest --jq .html_url)
+          LATEST_IROH=$(gh api repos/n0-computer/iroh/releases/latest --jq .tag_name)
+          LATEST_IROH_URL=$(gh api repos/n0-computer/iroh/releases/latest --jq .html_url)
+          PR_STATE=$(gh api repos/EasyTier/EasyTier/pulls/2935 --jq '.state + (if .merged then " (merged)" else "" end)' 2>/dev/null || echo "unknown")
+
+          {
+            echo "## Upstream Status"
+            echo ""
+            echo "| Upstream | Pinned in irohnet | Latest Release | Status |"
+            echo "|---|---|---|---|"
+            echo "| EasyTier | \`$CURRENT_ET\` | [\`$LATEST_ET\`]($LATEST_ET_URL) | $( [[ "$CURRENT_ET" == "$LATEST_ET" ]] && echo 'up to date' || echo 'update available' ) |"
+            echo "| iroh | \`v$CURRENT_IROH\` | [\`$LATEST_IROH\`]($LATEST_IROH_URL) | $( [[ "v$CURRENT_IROH" == "$LATEST_IROH" ]] && echo 'up to date' || echo 'update available' ) |"
+            echo ""
+            echo "Upstream seam PR [EasyTier/EasyTier#2935](https://github.com/EasyTier/EasyTier/pull/2935): \`$PR_STATE\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          ensure_tracking_issue() {
+            local title="$1"
+            local body="$2"
+            local existing
+            existing=$(gh issue list --repo "$REPO" --state open --search "in:title \"$title\"" --json title | jq -r --arg t "$title" '.[] | select(.title == $t) | .title')
+            if [[ -n "$existing" ]]; then
+              echo "Tracking issue already open: $title"
+              return 0
+            fi
+            gh issue create --repo "$REPO" --title "$title" --body "$body"
+          }
+
+          # 3. EasyTier update check + dry-run seam overlap report.
+          if [[ "$CURRENT_ET" != "$LATEST_ET" ]]; then
+            SEAM_REPORT=$(./scripts/upstream-sync.sh "$LATEST_ET" 2>&1 || true)
+            ET_TITLE="Upstream sync: EasyTier $LATEST_ET"
+            ET_BODY=$(cat <<EOF
+          A new upstream EasyTier release is available: **$LATEST_ET** (currently based on \`$CURRENT_ET\`).
+
+          - Release notes: $LATEST_ET_URL
+          - Upstream seam PR #2935 status: \`$PR_STATE\`
+
+          ### Seam overlap dry-run (\`./scripts/upstream-sync.sh $LATEST_ET\`)
+
+          \`\`\`text
+          $SEAM_REPORT
+          \`\`\`
+
+          ### Next steps
+          \`\`\`sh
+          ./scripts/upstream-sync.sh $LATEST_ET --create-branch
+          \`\`\`
+          EOF
+          )
+            ensure_tracking_issue "$ET_TITLE" "$ET_BODY"
+          fi
+
+          # 4. iroh update check.
+          if [[ "v$CURRENT_IROH" != "$LATEST_IROH" ]]; then
+            IROH_TITLE="Upstream sync: iroh $LATEST_IROH"
+            IROH_BODY=$(cat <<EOF
+          A new upstream iroh release is available: **$LATEST_IROH** (currently pinned to \`v$CURRENT_IROH\` in \`easytier-iroh/Cargo.toml\`).
+
+          - Release notes: $LATEST_IROH_URL
+
+          ### Next steps
+          1. Update \`iroh = { version = "=${LATEST_IROH#v}", ... }\` in \`easytier-iroh/Cargo.toml\`.
+          2. Run \`cargo test -p easytier-iroh\` and \`cargo clippy -p easytier-iroh --all-targets -- -D warnings\`.
+          3. If running a self-hosted \`iroh-relay\`, upgrade the relay binary to tag \`$LATEST_IROH\` to match.
+          EOF
+          )
+            ensure_tracking_issue "$IROH_TITLE" "$IROH_BODY"
+          fi

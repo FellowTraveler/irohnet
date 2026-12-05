@@ -1,0 +1,67 @@
+version: 2
+updates:
+  # Weekly updates scoped strictly to easytier-iroh's direct dependencies
+  # (avoids PR noise from unused upstream EasyTier GUI/web workspace crates).
+  - package-ecosystem: cargo
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "07:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    allow:
+      - dependency-name: "iroh"
+      - dependency-name: "iroh-*"
+      - dependency-name: "noq*"
+      - dependency-name: "anyhow"
+      - dependency-name: "arc-swap"
+      - dependency-name: "async-trait"
+      - dependency-name: "base64"
+      - dependency-name: "bytes"
+      - dependency-name: "cidr"
+      - dependency-name: "clap"
+      - dependency-name: "futures"
+      - dependency-name: "gethostname"
+      - dependency-name: "libc"
+      - dependency-name: "qrcodegen"
+      - dependency-name: "rand"
+      - dependency-name: "serde"
+      - dependency-name: "serde_json"
+      - dependency-name: "subtle"
+      - dependency-name: "tempfile"
+      - dependency-name: "thiserror"
+      - dependency-name: "tokio"
+      - dependency-name: "tokio-util"
+      - dependency-name: "toml"
+      - dependency-name: "tracing"
+      - dependency-name: "tracing-subscriber"
+      - dependency-name: "url"
+      - dependency-name: "zeroize"
+    groups:
+      iroh-stack:
+        patterns:
+          - "iroh"
+          - "iroh-*"
+          - "noq*"
+      easytier-iroh-deps:
+        exclude-patterns:
+          - "iroh"
+          - "iroh-*"
+          - "noq*"
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      day: monday
+      time: "07:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 3
+    groups:
+      actions:
+        patterns:
+          - "*"
