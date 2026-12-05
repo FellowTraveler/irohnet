@@ -18,7 +18,7 @@
 
 ### 架构视频介绍（建议开启声音）
 
-https://github.com/user-attachments/assets/873c70a7-44e4-4246-a3fe-6ef05e43101b
+https://github.com/user-attachments/assets/7c702b4d-3420-4cc7-b54a-97275bb03057
 
 ![irohnet 网络拓扑与零信任架构：离线 Ed25519 控制面、一次性二维码入网、P2P Bundle 同步、加密 QUIC 底层传输、签名授权子网与出口路由以及 Fail-Closed MeshGuard。](docs/images/irohnet-architecture.jpg)
 

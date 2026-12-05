@@ -35,7 +35,7 @@ routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
 
 ### Overview Video (turn sound on)
 
-https://github.com/user-attachments/assets/873c70a7-44e4-4246-a3fe-6ef05e43101b
+https://github.com/user-attachments/assets/7c702b4d-3420-4cc7-b54a-97275bb03057
 
 ![irohnet Network Topology & Zero-Trust Architecture: offline Ed25519 control plane, one-time QR enrollment, peer-to-peer bundle gossip, encrypted QUIC underlay, authorized subnet/exit routing, and fail-closed MeshGuard.](docs/images/irohnet-architecture.jpg)
 
