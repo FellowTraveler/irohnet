@@ -35,10 +35,14 @@ jobs:
           fi
 
           # 2. Query latest upstream releases and EasyTier PR #2935 status.
-          LATEST_ET=$(gh api repos/EasyTier/EasyTier/releases/latest --jq .tag_name)
-          LATEST_ET_URL=$(gh api repos/EasyTier/EasyTier/releases/latest --jq .html_url)
-          LATEST_IROH=$(gh api repos/n0-computer/iroh/releases/latest --jq .tag_name)
-          LATEST_IROH_URL=$(gh api repos/n0-computer/iroh/releases/latest --jq .html_url)
+          # EasyTier marks v2.7.x releases as pre-releases (alongside a rolling "nightly" tag),
+          # so filter /releases for the newest non-draft v* tag instead of /releases/latest.
+          ET_JSON=$(gh api 'repos/EasyTier/EasyTier/releases?per_page=20' --jq '[.[] | select(.draft == false and (.tag_name | startswith("v")))][0]')
+          LATEST_ET=$(jq -r '.tag_name' <<< "$ET_JSON")
+          LATEST_ET_URL=$(jq -r '.html_url' <<< "$ET_JSON")
+          IROH_JSON=$(gh api repos/n0-computer/iroh/releases/latest)
+          LATEST_IROH=$(jq -r '.tag_name' <<< "$IROH_JSON")
+          LATEST_IROH_URL=$(jq -r '.html_url' <<< "$IROH_JSON")
           PR_STATE=$(gh api repos/EasyTier/EasyTier/pulls/2935 --jq '.state + (if .merged then " (merged)" else "" end)' 2>/dev/null || echo "unknown")
 
           {
