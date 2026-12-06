@@ -24,7 +24,7 @@ jobs:
       - name: Install Linux build dependencies (mold, protoc)
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold protobuf-compiler
+          sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
       - uses: dtolnay/rust-toolchain@1.95
       - name: Ensure rustfmt and clippy components
         run: rustup component add rustfmt clippy
@@ -74,6 +74,9 @@ jobs:
   security-audit:
     name: Dependency policy & advisory audit
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      checks: write
     steps:
       - uses: actions/checkout@v4
       - name: Enforce cargo-deny bans & sources
