@@ -21,6 +21,10 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux build dependencies (mold, protoc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold protobuf-compiler
       - uses: dtolnay/rust-toolchain@1.95
       - name: Ensure rustfmt and clippy components
         run: rustup component add rustfmt clippy
@@ -44,6 +48,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Install protoc
+        run: brew install protobuf
       - uses: dtolnay/rust-toolchain@1.95
       - uses: Swatinem/rust-cache@v2
       - name: Test (easytier-iroh)
@@ -56,6 +62,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Install protoc
+        run: brew install protobuf
       - uses: dtolnay/rust-toolchain@1.95
       - name: Add x86_64 macOS target
         run: rustup target add x86_64-apple-darwin
