@@ -74,17 +74,14 @@ jobs:
   security-audit:
     name: Dependency policy & advisory audit
     runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      checks: write
     steps:
       - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.95
       - name: Enforce cargo-deny bans & sources
         uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check bans sources
-      - name: Report RustSec advisories (informational for upstream workspace crates)
-        continue-on-error: true
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@cargo-audit
+      - name: Scoped RustSec advisory gate (easytier-iroh)
+        run: python3 scripts/audit-irohnet.py
