@@ -20,7 +20,7 @@ jobs:
     name: Linux fmt, clippy & test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install Linux build dependencies (mold, protoc)
         run: |
           sudo apt-get update
@@ -47,7 +47,7 @@ jobs:
     name: macOS arm64 build & test
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install protoc
         run: brew install protobuf
       - uses: dtolnay/rust-toolchain@1.95
@@ -61,7 +61,7 @@ jobs:
     name: macOS x86_64 cross-compile
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Install protoc
         run: brew install protobuf
       - uses: dtolnay/rust-toolchain@1.95
@@ -75,7 +75,7 @@ jobs:
     name: Dependency policy & advisory audit
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.95
       - name: Enforce cargo-deny bans & sources
         uses: EmbarkStudios/cargo-deny-action@v2
