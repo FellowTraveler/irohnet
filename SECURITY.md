@@ -1,7 +1,7 @@
 # Security Model (`irohnet`)
 
 `irohnet` is a private mesh VPN built by pairing EasyTier's virtual NIC and
-routing plane with an **iroh 1.6.0** QUIC transport and a fail-closed mesh
+routing plane with an **iroh 1.7.0** QUIC transport and a fail-closed mesh
 guard. This document describes the trust boundaries, cryptographic guarantees,
 hardening controls, and known limitations.
 
@@ -27,8 +27,9 @@ hardening controls, and known limitations.
     and never printed in logs, CLI output, or `Debug` formatting.
   - Exclusive file locking (`File::try_lock`) prevents two local daemons from
     binding the same device key simultaneously (D11).
-- **Transport encryption:** TLS 1.3 over QUIC (`iroh` 1.6.0 / `noq`) with
-  mutual Ed25519 peer authentication. EasyTier's own encryption and compression
+- **Transport encryption:** TLS 1.3 over QUIC (`iroh` 1.7.0 / `noq`) with
+  post-quantum hybrid key exchange (`X25519MLKEM768`, enabled by default via
+  `tls-ring-ml-kem`) and mutual Ed25519 peer authentication. EasyTier's own encryption and compression
   are disabled in mesh mode (D5) so `MeshGuard` can inspect plaintext IP/L4
   headers; any packet carrying `ENCRYPTED` or `COMPRESSED` flags is dropped
   fail-closed.
@@ -98,7 +99,7 @@ egress and ingress:
   - Per-tunnel queues are bounded (128 items), incoming handshakes are capped
     (32 concurrent), and QUIC transport limits cap streams at `0` bidi and `2`
     uni per connection.
-- **Relay hardening:** Production `iroh-relay 1.6.0` configuration enforces
+- **Relay hardening:** Production `iroh-relay 1.7.0` configuration enforces
   `min_protocol_version = "iroh-relay-v3"` (URL-bound handshake signatures),
   `[access] allowlist`, and token-bucket `[limits]`.
 

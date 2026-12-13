@@ -1,4 +1,4 @@
-# iroh-relay 1.6.0 production configuration template for irohnet.
+# iroh-relay 1.7.0 production configuration template for irohnet.
 # Copy to /etc/iroh-relay/relay.toml, replace placeholders, and chmod 0640 root:iroh-relay.
 
 enable_relay = true

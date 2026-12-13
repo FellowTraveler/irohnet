@@ -25,12 +25,12 @@ Mac:
    - **UDP 7842** — QUIC Address Discovery (QAD), used for NAT hole-punching
    - *(Keep metrics disabled or bound to `127.0.0.1` only.)*
 
-## 3. Build `iroh-relay` 1.6.0
+## 3. Build `iroh-relay` 1.7.0
 
-Pin to tag `v1.6.0` (matching `iroh = "=1.6.0"` in `easytier-iroh`):
+Pin to tag `v1.7.0` (matching `iroh = "=1.7.0"` in `easytier-iroh`):
 
 ```sh
-cargo install --locked --git https://github.com/n0-computer/iroh --tag v1.6.0 \
+cargo install --locked --git https://github.com/n0-computer/iroh --tag v1.7.0 \
   --features server iroh-relay
 ```
 

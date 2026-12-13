@@ -17,8 +17,8 @@ import subprocess
 import sys
 
 # Documented upstream-blocked advisories in `easytier-iroh`'s transitive graph.
-# Remove entries as upstream EasyTier upgrades `hickory-*` (0.26.2+),
-# `x25519-dalek` / `curve25519-dalek` (5.1.0+), and `url` (2.5.9+).
+# Remove entries as upstream EasyTier upgrades `hickory-*` (0.26.2+) and
+# `x25519-dalek` / `curve25519-dalek` (5.1.0+).
 UPSTREAM_BLOCKED_ADVISORIES: dict[tuple[str, str], str] = {
     # Pulled in by upstream `easytier 2.7.1`'s Magic DNS (`hickory-server 0.25.2`).
     # `irohnet` disables EasyTier Magic DNS (`accept_dns = false`) and uses our
@@ -40,11 +40,8 @@ UPSTREAM_BLOCKED_ADVISORIES: dict[tuple[str, str], str] = {
     ("RUSTSEC-2026-0550", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
     ("RUSTSEC-2026-0551", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
     # Pulled in by upstream `easytier`'s `x25519-dalek 2.0.1` (AVX-512 backend).
-    # `irohnet`'s own iroh 1.6.0 / ed25519-dalek 3.0.0 crypto runs on patched 5.1.0.
+    # `irohnet`'s own iroh 1.7.0 / ed25519-dalek 3.0.0 crypto runs on patched 5.1.0.
     ("RUSTSEC-2026-0620", "curve25519-dalek"): "upstream easytier x25519-dalek 2.0; irohnet uses 5.1.0",
-    # Stack overflow in `Url::origin()` on nested `blob:` URLs; irohnet never calls
-    # `Url::origin()` and `url 2.5.9` is not yet resolvable in Cargo.lock.
-    ("RUSTSEC-2026-0592", "url"): "Url::origin() unused in irohnet; awaiting resolvable >=2.5.9",
 }
 
 

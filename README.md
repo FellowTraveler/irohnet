@@ -7,7 +7,7 @@
 A private, deny-by-default mesh VPN for macOS and Linux built by pairing
 [EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.1`) for TUN/utun,
 routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
-(`v1.6.0`) as a native QUIC peer transport and an admin-signed trust boundary.
+(`v1.7.0`) as a native QUIC peer transport (with post-quantum hybrid `X25519MLKEM768` key exchange by default) and an admin-signed trust boundary.
 
 ## Why irohnet
 
@@ -24,7 +24,7 @@ routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
   revocation (`irohnet/bundle/1` gossip + QUIC close `0x1003`).
 - **Private NAT traversal & relay:** Uses `iroh` `presets::Minimal` — zero n0
   DNS/pkarr discovery and zero default public relays. Direct UDP hole punching
-  works across NAT/CGNAT, with a self-hosted `iroh-relay 1.6.0` fallback
+  works across NAT/CGNAT, with a self-hosted `iroh-relay 1.7.0` fallback
   enforcing `iroh-relay-v3`, `[access] allowlist`, and rate limits.
 - **Coexists cleanly with Tailscale:** Uses `10.77.0.0/16` (configurable),
   excludes Tailscale CIDRs (`100.64.0.0/10`) from iroh underlay path selection,

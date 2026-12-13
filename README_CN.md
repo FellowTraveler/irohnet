@@ -5,13 +5,13 @@
 [English](README.md) | [简体中文](README_CN.md)
 
 基于 [EasyTier](https://github.com/EasyTier/EasyTier)（`v2.7.1`）与
-[iroh](https://github.com/n0-computer/iroh)（`v1.6.0`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS 与 Linux：保留 EasyTier 的 TUN/utun、路由与用户态代理能力，同时引入 iroh 作为原生 QUIC 传输层，并以离线管理员签名的配置包作为唯一信任边界。
+[iroh](https://github.com/n0-computer/iroh)（`v1.7.0`，默认启用后量子混合密钥交换 `X25519MLKEM768`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS 与 Linux：保留 EasyTier 的 TUN/utun、路由与用户态代理能力，同时引入 iroh 作为原生 QUIC 传输层，并以离线管理员签名的配置包作为唯一信任边界。
 
 ## 核心特性
 
 - **默认拒绝的身份与策略**：每台设备由独立的 Ed25519 iroh 密钥标识（密钥文件强制 `0600` 权限）。成员列表、静态虚拟 IPv4、端口访问策略、子网路由与出口节点授权统一封装在离线管理员签名的 Bundle 中，并通过持久化单调递增 `serial` 防止回滚重放。
 - **Fail-Closed 网格守卫（`MeshGuard`）**：不依赖 EasyTier 节点层作为安全边界。`easytier-iroh` 内的 `MeshGuard` 在每条隧道的入站与出站方向强制执行类 WireGuard 的加密密钥路由（源/目的 IP 严格绑定已验证的远端 Ed25519 公钥）、包类型白名单、分片丢弃、默认拒绝端口策略与有界状态连接跟踪（Conntrack），并在成员吊销时通过 `irohnet/bundle/1` 同步立即断开活跃 QUIC 连接（关闭码 `0x1003`）。
-- **私有 NAT 穿透与自建中继**：采用 iroh `presets::Minimal` 模式——完全禁用 n0 公共 DNS/pkarr 发现与公共默认中继。支持跨 NAT/CGNAT 的 UDP 直连打洞，并提供自托管 `iroh-relay 1.6.0` 模板，强制 `iroh-relay-v3`、设备白名单（`[access] allowlist`）与限速。
+- **私有 NAT 穿透与自建中继**：采用 iroh `presets::Minimal` 模式——完全禁用 n0 公共 DNS/pkarr 发现与公共默认中继。支持跨 NAT/CGNAT 的 UDP 直连打洞，并提供自托管 `iroh-relay 1.7.0` 模板，强制 `iroh-relay-v3`、设备白名单（`[access] allowlist`）与限速。
 - **与 Tailscale 和平共存**：默认使用 `10.77.0.0/16` 网段，在 iroh 底层路径选择中排除 Tailscale 网段（`100.64.0.0/10`），并在回环端口 `127.0.0.1:10053` 运行由签名 Bundle 驱动的权威 `.mesh` DNS 服务（配合 macOS `/etc/resolver/mesh`），完全不干扰 `100.100.100.100` 与 `*.ts.net`。
 
 ## 架构概览

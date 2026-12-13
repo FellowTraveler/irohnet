@@ -10,7 +10,7 @@ cargo-fuzz = true
 [dependencies]
 bytes = "1"
 easytier-iroh = { path = "../easytier-iroh" }
-iroh = "=1.6.0"
+iroh = "=1.7.0"
 libfuzzer-sys = "0.4"
 toml = "1"
 

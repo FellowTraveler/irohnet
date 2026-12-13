@@ -1,4 +1,4 @@
-//! iroh 1.6.0 native external transport for EasyTier.
+//! iroh 1.7.0 native external transport for EasyTier.
 //!
 //! Plugs into EasyTier via M1's [`NativeExternalTransport`] seam using scheme
 //! `iroh://<endpoint-id>`.

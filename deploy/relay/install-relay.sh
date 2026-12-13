@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent Linux (systemd) installer for irohnet's self-hosted iroh-relay 1.6.0.
+# Idempotent Linux (systemd) installer for irohnet's self-hosted iroh-relay 1.7.0.
 # Usage: sudo IROH_RELAY_BIN=/path/to/iroh-relay ./install-relay.sh
 set -euo pipefail
 
@@ -18,7 +18,7 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 if [[ -z "$RELAY_BIN" || ! -f "$RELAY_BIN" || ! -x "$RELAY_BIN" ]]; then
-  echo "error: set IROH_RELAY_BIN to an executable iroh-relay 1.6.0 binary" >&2
+  echo "error: set IROH_RELAY_BIN to an executable iroh-relay 1.7.0 binary" >&2
   exit 1
 fi
 
