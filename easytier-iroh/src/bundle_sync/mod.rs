@@ -3,26 +3,30 @@
 //!
 //! Uses a single unidirectional QUIC stream per direction (keeping
 //! `MAX_CONCURRENT_BIDI_STREAMS = 0`) carrying a `u32` BE length-prefixed
-//! signed bundle capped at [`MAX_BUNDLE_BYTES`] and read incrementally in
-//! bounded chunks.
+//! signed bundle capped at [`MAX_BUNDLE_BYTES`](crate::bundle::MAX_BUNDLE_BYTES)
+//! and read incrementally in bounded chunks.
+
+mod gossip;
+mod watcher;
+mod wire;
 
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, ensure};
-use iroh::{
-    EndpointId,
-    endpoint::{Connection, RecvStream, SendStream, VarInt},
-};
+use anyhow::Context as _;
+use iroh::{EndpointId, endpoint::Connection};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use self::wire::{
+    CODE_SYNC_BUSY, CODE_SYNC_DONE, SYNC_TOTAL_TIMEOUT, recv_bundle_stream, send_bundle_stream,
+};
 use crate::{
     BUNDLE_ALPN,
-    bundle::{ApplyOutcome, BundleStore, MAX_BUNDLE_BYTES, SignedBundle},
+    bundle::{ApplyOutcome, BundleStore, SignedBundle},
     dns::{DnsCatalog, DnsCatalogHandle},
     endpoint::{IrohEndpoint, PeerHint},
     guard::MeshGuard,
@@ -30,15 +34,8 @@ use crate::{
     registry::ConnectionRegistry,
 };
 
-const SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
-const DISK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
-const PERIODIC_GOSSIP_INTERVAL: Duration = Duration::from_secs(15);
-const MAX_PEER_BACKOFF: Duration = Duration::from_secs(120);
 const MAX_CONCURRENT_INCOMING_SYNCS: usize = 16;
 const MAX_CONCURRENT_OUTBOUND_SYNCS: usize = 8;
-const BUNDLE_READ_CHUNK_BYTES: usize = 16 * 1024;
-const CODE_SYNC_DONE: VarInt = VarInt::from_u32(0);
-const CODE_SYNC_BUSY: VarInt = VarInt::from_u32(0x1004);
 
 /// Coordinates live bundle verification, serialized monotonic policy updates,
 /// peer allowlist replacement, connection revocation, and `irohnet/bundle/1`
@@ -46,7 +43,7 @@ const CODE_SYNC_BUSY: VarInt = VarInt::from_u32(0x1004);
 #[derive(Debug)]
 pub struct BundleRuntime {
     local_id: EndpointId,
-    iroh: IrohEndpoint,
+    pub(super) iroh: IrohEndpoint,
     store: Arc<BundleStore>,
     guard: Arc<MeshGuard>,
     registry: Arc<ConnectionRegistry>,
@@ -56,10 +53,10 @@ pub struct BundleRuntime {
     applied_serial: Mutex<u64>,
     incoming_sem: Arc<Semaphore>,
     incoming_peers: Mutex<HashSet<EndpointId>>,
-    outbound_sem: Arc<Semaphore>,
-    outbound_peers: Mutex<HashSet<EndpointId>>,
-    peer_backoff: Mutex<HashMap<EndpointId, (u32, Instant)>>,
-    cancel: CancellationToken,
+    pub(super) outbound_sem: Arc<Semaphore>,
+    pub(super) outbound_peers: Mutex<HashSet<EndpointId>>,
+    pub(super) peer_backoff: Mutex<HashMap<EndpointId, (u32, Instant)>>,
+    pub(super) cancel: CancellationToken,
 }
 
 impl BundleRuntime {
@@ -307,8 +304,6 @@ impl BundleRuntime {
                     );
                 }
             }
-            // Wait briefly for the responder to finish applying our bundle and close
-            // cleanly before tearing down the QUIC connection from our side.
             let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
             conn.close(CODE_SYNC_DONE, b"bundle sync done");
             send_res
@@ -321,125 +316,6 @@ impl BundleRuntime {
                 timed.context("timed out during bundle sync")?
             }
         }
-    }
-
-    /// Concurrently gossips the active signed bundle to all allowed peers
-    /// with per-peer deduplication, exponential backoff for unreachable peers,
-    /// and bounded concurrency.
-    pub fn spawn_gossip_to_peers(self: &Arc<Self>) {
-        self.spawn_gossip_inner(true);
-    }
-
-    fn spawn_gossip_inner(self: &Arc<Self>, force: bool) {
-        if self.cancel.is_cancelled() {
-            return;
-        }
-        let now = Instant::now();
-        let peers: Vec<EndpointId> = self.iroh.allowlist().snapshot().into_iter().collect();
-        for peer_id in peers {
-            if !force {
-                let backoff = self.peer_backoff.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(&(_, next_try)) = backoff.get(&peer_id)
-                    && now < next_try
-                {
-                    continue;
-                }
-            }
-            let inserted = self
-                .outbound_peers
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(peer_id);
-            if !inserted {
-                continue;
-            }
-            let rt = self.clone();
-            tokio::spawn(async move {
-                struct OutboundGuard {
-                    rt: Arc<BundleRuntime>,
-                    peer: EndpointId,
-                }
-                impl Drop for OutboundGuard {
-                    fn drop(&mut self) {
-                        self.rt
-                            .outbound_peers
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&self.peer);
-                    }
-                }
-                let _guard = OutboundGuard {
-                    rt: rt.clone(),
-                    peer: peer_id,
-                };
-                let permit = tokio::select! {
-                    biased;
-                    () = rt.cancel.cancelled() => return,
-                    p = rt.outbound_sem.clone().acquire_owned() => match p {
-                        Ok(p) => p,
-                        Err(_) => return,
-                    },
-                };
-                match rt.sync_with_peer(peer_id).await {
-                    Ok(()) => {
-                        rt.peer_backoff
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .remove(&peer_id);
-                    }
-                    Err(err) => {
-                        let mut backoff = rt.peer_backoff.lock().unwrap_or_else(|e| e.into_inner());
-                        let failures = backoff
-                            .get(&peer_id)
-                            .map_or(1, |(n, _)| n.saturating_add(1));
-                        let shift = failures.saturating_sub(1).min(4);
-                        let delay =
-                            (PERIODIC_GOSSIP_INTERVAL * (1u32 << shift)).min(MAX_PEER_BACKOFF);
-                        backoff.insert(peer_id, (failures, Instant::now() + delay));
-                        tracing::debug!(
-                            remote = %peer_id.fmt_short(),
-                            failures,
-                            next_retry_secs = delay.as_secs(),
-                            %err,
-                            "bundle gossip to peer did not complete"
-                        );
-                    }
-                }
-                drop(permit);
-            });
-        }
-    }
-
-    /// Spawns background tasks for local bundle file reload and periodic gossip.
-    pub fn spawn_background_tasks(self: &Arc<Self>, cancel: CancellationToken) {
-        let child_cancel = self.cancel.clone();
-        let parent_cancel = cancel.clone();
-        tokio::spawn(async move {
-            parent_cancel.cancelled().await;
-            child_cancel.cancel();
-        });
-
-        let rt_disk = self.clone();
-        let cancel_disk = cancel.clone();
-        tokio::spawn(async move {
-            disk_watch_loop(rt_disk, cancel_disk).await;
-        });
-
-        let rt_gossip = self.clone();
-        tokio::spawn(async move {
-            let start = tokio::time::Instant::now() + PERIODIC_GOSSIP_INTERVAL;
-            let mut interval = tokio::time::interval_at(start, PERIODIC_GOSSIP_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        rt_gossip.spawn_gossip_inner(false);
-                    }
-                }
-            }
-        });
     }
 
     async fn ingest_peer_bundle_async(self: &Arc<Self>, remote: EndpointId, peer_bytes: Vec<u8>) {
@@ -484,153 +360,4 @@ impl BundleRuntime {
             }
         }
     }
-}
-
-async fn disk_watch_loop(rt: Arc<BundleRuntime>, cancel: CancellationToken) {
-    let mut last_stamp = file_stamp(rt.store.bundle_path());
-    let mut interval = tokio::time::interval(DISK_POLL_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => break,
-            _ = interval.tick() => {
-                let path = rt.store.bundle_path().to_path_buf();
-                let stamp = tokio::task::spawn_blocking(move || file_stamp(&path))
-                    .await
-                    .ok()
-                    .flatten();
-                if stamp.is_some() && stamp != last_stamp {
-                    let store = rt.store.clone();
-                    let reload_res = match tokio::task::spawn_blocking(move || store.reload_from_disk()).await {
-                        Ok(res) => res,
-                        Err(err) => {
-                            tracing::error!(%err, "disk bundle reload task panicked");
-                            continue;
-                        }
-                    };
-                    match reload_res {
-                        Ok(ApplyOutcome::Applied(_)) => {
-                            last_stamp = stamp;
-                            if let Err(err) = rt.apply_latest_from_store() {
-                                tracing::error!(%err, "failed applying reloaded bundle from disk");
-                            } else {
-                                rt.spawn_gossip_to_peers();
-                            }
-                        }
-                        Ok(ApplyOutcome::AlreadyCurrent { .. }) => {
-                            last_stamp = stamp;
-                        }
-                        Ok(ApplyOutcome::RejectedRollback { current, offered }) => {
-                            last_stamp = stamp;
-                            tracing::warn!(current, offered, "ignoring rollback bundle on disk");
-                        }
-                        Err(err) => {
-                            // Do NOT advance `last_stamp` on transient/torn read errors so the
-                            // next tick retries once the file write completes.
-                            tracing::warn!(%err, "ignoring invalid bundle update on disk; will retry");
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FileStamp {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime: i64,
-    #[cfg(unix)]
-    ctime_nsec: i64,
-}
-
-fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
-    let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Some(FileStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-            dev: meta.dev(),
-            ino: meta.ino(),
-            ctime: meta.ctime(),
-            ctime_nsec: meta.ctime_nsec(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Some(FileStamp {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })
-    }
-}
-
-async fn send_bundle_stream(conn: &Connection, bytes: &[u8]) -> anyhow::Result<()> {
-    ensure!(
-        !bytes.is_empty() && bytes.len() <= MAX_BUNDLE_BYTES,
-        "bundle size {} out of bounds",
-        bytes.len()
-    );
-    let mut stream: SendStream = conn
-        .open_uni()
-        .await
-        .context("failed to open bundle uni stream")?;
-    let len_buf = (bytes.len() as u32).to_be_bytes();
-    stream.write_all(&len_buf).await?;
-    stream.write_all(bytes).await?;
-    stream.finish()?;
-    // Wait until the peer acknowledges the full stream + FIN so a subsequent
-    // `conn.close()` never truncates delivery of our bundle.
-    let _ = stream.stopped().await;
-    Ok(())
-}
-
-async fn recv_bundle_stream(conn: &Connection) -> anyhow::Result<Vec<u8>> {
-    let mut stream: RecvStream = conn
-        .accept_uni()
-        .await
-        .context("failed to accept peer bundle stream")?;
-    read_bundle_frame(&mut stream).await
-}
-
-async fn read_bundle_frame(stream: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    stream
-        .read_exact(&mut len_buf)
-        .await
-        .context("failed reading bundle length prefix")?;
-    let len = u32::from_be_bytes(len_buf) as usize;
-    ensure!(
-        (1..=MAX_BUNDLE_BYTES).contains(&len),
-        "peer offered bundle length {len} outside 1..={MAX_BUNDLE_BYTES}"
-    );
-    // Read incrementally in bounded chunks so a 4-byte length prefix cannot trigger
-    // a 256 KiB heap allocation before payload bytes actually arrive.
-    let mut buf = Vec::with_capacity(len.min(BUNDLE_READ_CHUNK_BYTES));
-    let mut scratch = [0u8; BUNDLE_READ_CHUNK_BYTES];
-    while buf.len() < len {
-        let want = (len - buf.len()).min(scratch.len());
-        match stream
-            .read(&mut scratch[..want])
-            .await
-            .context("failed reading bundle payload bytes")?
-        {
-            Some(0) | None => anyhow::bail!(
-                "truncated bundle payload: expected {len} bytes, got {}",
-                buf.len()
-            ),
-            Some(n) => buf.extend_from_slice(&scratch[..n]),
-        }
-    }
-    Ok(buf)
 }

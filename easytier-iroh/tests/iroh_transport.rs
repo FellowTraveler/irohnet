@@ -63,9 +63,13 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
             direct_addrs: Vec::new(),
         }],
     };
-    let iroh_a = IrohEndpoint::bind(cfg_a.to_endpoint_config(key_a.secret_key().clone()))
-        .await
-        .unwrap();
+    let iroh_a = IrohEndpoint::bind(
+        cfg_a
+            .to_endpoint_config(key_a.secret_key().clone())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
     let addr_a = iroh_a.endpoint().addr().ip_addrs().next().copied().unwrap();
 
     let cfg_b = NodeConfig {
@@ -96,26 +100,30 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
             direct_addrs: vec![addr_a],
         }],
     };
-    let iroh_b = IrohEndpoint::bind(cfg_b.to_endpoint_config(key_b.secret_key().clone()))
-        .await
-        .unwrap();
+    let iroh_b = IrohEndpoint::bind(
+        cfg_b
+            .to_endpoint_config(key_b.secret_key().clone())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
 
     // Wire both instances using the production mesh-mode config (with
     // AllowedTunnelTypes::new(["iroh"]) installed by build_external_transport).
     // Startup succeeds cleanly without any internal ring tunnels.
     let node_a = NativeInstanceFactory::new(CoreProcessRuntime::new())
         .with_external_transport(build_external_transport(&iroh_a))
-        .create(cfg_a.to_easytier_config(id_a), ())
+        .create(cfg_a.to_easytier_config(id_a).unwrap(), ())
         .unwrap();
     let node_b = NativeInstanceFactory::new(CoreProcessRuntime::new())
         .with_external_transport(build_external_transport(&iroh_b))
-        .create(cfg_b.to_easytier_config(id_b), ())
+        .create(cfg_b.to_easytier_config(id_b).unwrap(), ())
         .unwrap();
 
     node_a.start().await.unwrap();
     node_b.start().await.unwrap();
 
-    let url_a = endpoint_url(id_a);
+    let url_a = endpoint_url(id_a).unwrap();
     assert!(node_a.running_listeners().contains(&url_a));
 
     // Wait for node-b's configured iroh://<id_a> connector to connect and for
@@ -345,11 +353,11 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
 
     let node_a = NativeInstanceFactory::new(CoreProcessRuntime::new())
         .with_external_transport(build_guarded_external_transport(&iroh_a, rt_a.clone()))
-        .create(cfg_a.to_bundle_easytier_config(id_a, &res_a), ())
+        .create(cfg_a.to_bundle_easytier_config(id_a, &res_a).unwrap(), ())
         .unwrap();
     let node_b = NativeInstanceFactory::new(CoreProcessRuntime::new())
         .with_external_transport(build_guarded_external_transport(&iroh_b, rt_b.clone()))
-        .create(cfg_b.to_bundle_easytier_config(id_b, &res_b), ())
+        .create(cfg_b.to_bundle_easytier_config(id_b, &res_b).unwrap(), ())
         .unwrap();
 
     node_a.start().await.unwrap();
@@ -493,7 +501,9 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
             direct_addrs: Vec::new(),
         }],
     };
-    let ep_cfg_a: IrohEndpointConfig = cfg_a.to_endpoint_config(key_a.secret_key().clone());
+    let ep_cfg_a: IrohEndpointConfig = cfg_a
+        .to_endpoint_config(key_a.secret_key().clone())
+        .unwrap();
     let iroh_a = IrohEndpoint::bind(ep_cfg_a).await.unwrap();
 
     let cfg_b = NodeConfig {
@@ -524,7 +534,9 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
             direct_addrs: Vec::new(),
         }],
     };
-    let ep_cfg_b: IrohEndpointConfig = cfg_b.to_endpoint_config(key_b.secret_key().clone());
+    let ep_cfg_b: IrohEndpointConfig = cfg_b
+        .to_endpoint_config(key_b.secret_key().clone())
+        .unwrap();
     let iroh_b = IrohEndpoint::bind(ep_cfg_b).await.unwrap();
 
     tokio::time::timeout(Duration::from_secs(10), iroh_a.endpoint().online())
@@ -536,11 +548,11 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
 
     let node_a = NativeInstanceFactory::new(CoreProcessRuntime::new())
         .with_external_transport(build_external_transport(&iroh_a))
-        .create(cfg_a.to_easytier_config(id_a), ())
+        .create(cfg_a.to_easytier_config(id_a).unwrap(), ())
         .unwrap();
     let node_b = NativeInstanceFactory::new(CoreProcessRuntime::new())
         .with_external_transport(build_external_transport(&iroh_b))
-        .create(cfg_b.to_easytier_config(id_b), ())
+        .create(cfg_b.to_easytier_config(id_b).unwrap(), ())
         .unwrap();
 
     node_a.start().await.unwrap();

@@ -113,7 +113,7 @@ impl BundleStore {
     pub fn current(&self) -> Arc<SignedBundle> {
         self.current
             .read()
-            .expect("bundle store lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 
@@ -138,7 +138,7 @@ impl BundleStore {
 
     fn apply_inner(&self, raw: &[u8], persist_bundle_file: bool) -> anyhow::Result<ApplyOutcome> {
         let candidate = SignedBundle::verify_bytes(raw, &self.admin_pubkey)?;
-        let mut guard = self.current.write().expect("bundle store lock poisoned");
+        let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
         let current_serial = guard.serial();
         let offered_serial = candidate.serial();
 
@@ -323,7 +323,7 @@ fn create_unique_temp_file(target: &Path, mode: u32) -> anyhow::Result<(File, Pa
     for _ in 0..16 {
         let mut nonce = [0u8; 12];
         rand::thread_rng().fill_bytes(&mut nonce);
-        let suffix = encode_hex_bytes(&nonce);
+        let suffix = crate::hex::encode(&nonce);
         let mut tmp_name = target.as_os_str().to_os_string();
         tmp_name.push(format!(".tmp.{suffix}"));
         let tmp_path = PathBuf::from(tmp_name);
@@ -358,14 +358,4 @@ fn create_unique_temp_file(target: &Path, mode: u32) -> anyhow::Result<(File, Pa
         "failed to allocate unique temp file for {}",
         target.display()
     )
-}
-
-fn encode_hex_bytes(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
 }

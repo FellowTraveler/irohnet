@@ -1,30 +1,30 @@
-//! One-time invite link & QR code device enrollment (`irohnet invite` / `irohnet join`).
+//! Live invite-link & QR-code device enrollment over iroh QUIC (`ALPN irohnet/enroll/1`).
 //!
 //! Security model:
-//! - The offline admin signing key (`admin.key`) NEVER leaves the admin's machine and is
-//!   NEVER placed inside an invite URI or QR code.
-//! - Each invite spawns a fresh ephemeral [`iroh::Endpoint`] listening on [`crate::ENROLL_ALPN`]
-//!   with a 128-bit random one-time token and an explicit expiration timestamp.
-//! - The joining device dials the inviter using its persistent `device.key`, so QUIC TLS 1.3
-//!   cryptographically proves ownership of the joining device's [`iroh::EndpointId`].
-//! - The joiner verifies the signed bundle against `invite.admin_pubkey` and confirms its
-//!   own [`iroh::EndpointId`] is enrolled BEFORE closing cleanly with `CODE_ENROLL_OK`.
+//! - Invite URIs (`irohnet://invite/<base64url>`) embed a 128-bit one-time secret,
+//!   an ephemeral inviter `EndpointId`, the pinned `admin_pubkey`, expiration timestamp,
+//!   and relay/direct connection hints.
+//! - The joining device authenticates its permanent Ed25519 `EndpointId` via the iroh
+//!   QUIC TLS handshake (proof-of-possession; no manual ID copy-paste or impersonation).
+//! - The joiner verifies the returned `bundle.signed` against `invite.admin_pubkey`
+//!   before writing any files locally.
+//! - Invites expire automatically and accept at most one approved device.
 
-mod protocol;
+mod client;
 mod provisioning;
+mod server;
 mod token;
+mod wire;
 
-#[cfg(test)]
-mod tests;
+/// Default one-time invite lifetime (10 minutes).
+pub const DEFAULT_INVITE_TTL_SECS: u64 = 600;
 
-pub use protocol::{
-    ApprovalDecision, EnrolledDevice, InviteServer, InviteServerConfig, JoinOutcome, PendingJoin,
-    join_with_invite,
-};
+pub use client::{JoinOutcome, join_with_invite};
 pub use provisioning::{
     generate_node_toml, next_available_ipv4, now_unix_secs, sanitize_device_name,
 };
-pub use token::{INVITE_URI_PREFIX, InviteToken, render_qr_unicode};
+pub use server::{ApprovalDecision, EnrolledDevice, InviteServer, InviteServerConfig, PendingJoin};
+pub use token::{INVITE_URI_PREFIX, InviteToken};
 
-/// Default invite expiration window (10 minutes).
-pub const DEFAULT_INVITE_TTL_SECS: u64 = 600;
+#[cfg(test)]
+mod tests;

@@ -59,6 +59,10 @@ go.sum
 .claude/
 .mcp.json
 
+# Python bytecode caches (e.g. py_compile)
+__pycache__/
+*.pyc
+
 # macOS
 .DS_Store
 

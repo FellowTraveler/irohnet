@@ -1,0 +1,211 @@
+//! Declarative policy schema and selector/name validation helpers for signed bundles.
+
+use anyhow::{Context as _, bail, ensure};
+use cidr::Ipv4Cidr;
+use serde::{Deserialize, Serialize};
+
+/// Protocol selector in a policy rule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyProto {
+    Tcp,
+    Udp,
+    Icmp,
+    Any,
+}
+
+/// Port match specification inside a policy rule (`"*"`, `22`, `"22"`, `"8000-8080"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PortRange {
+    Any,
+    Range { start: u16, end: u16 },
+}
+
+impl PortRange {
+    pub fn matches(self, port: u16) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Range { start, end } => (start..=end).contains(&port),
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> anyhow::Result<Self> {
+        let s = raw.trim();
+        if s == "*" {
+            return Ok(Self::Any);
+        }
+        if let Some((a, b)) = s.split_once('-') {
+            let start: u16 = a
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid start port in range {raw:?}"))?;
+            let end: u16 = b
+                .trim()
+                .parse()
+                .with_context(|| format!("invalid end port in range {raw:?}"))?;
+            ensure!(
+                start >= 1 && start <= end,
+                "invalid port range {raw:?}: expected 1 <= start <= end"
+            );
+            return Ok(Self::Range { start, end });
+        }
+        let port: u16 = s
+            .parse()
+            .with_context(|| format!("invalid port specification {raw:?}"))?;
+        ensure!(port >= 1, "port 0 is not allowed in policy rule");
+        Ok(Self::Range {
+            start: port,
+            end: port,
+        })
+    }
+}
+
+impl Serialize for PortRange {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match *self {
+            Self::Any => serializer.serialize_str("*"),
+            Self::Range { start, end } if start == end => serializer.serialize_u16(start),
+            Self::Range { start, end } => serializer.serialize_str(&format!("{start}-{end}")),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PortRange {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawPort {
+            Num(u16),
+            Text(String),
+        }
+        match RawPort::deserialize(deserializer)? {
+            RawPort::Num(0) => Err(serde::de::Error::custom("port 0 is not allowed")),
+            RawPort::Num(p) => Ok(Self::Range { start: p, end: p }),
+            RawPort::Text(s) => Self::parse_str(&s).map_err(serde::de::Error::custom),
+        }
+    }
+}
+
+/// One allow rule inside `[policy]`. Traffic not matching any rule is denied.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyRuleSpec {
+    pub src: Vec<String>,
+    pub dst: Vec<String>,
+    pub proto: PolicyProto,
+    #[serde(default)]
+    pub ports: Vec<PortRange>,
+}
+
+/// Declarative mesh policy section carried inside a signed bundle.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicySpec {
+    #[serde(default)]
+    pub rules: Vec<PolicyRuleSpec>,
+}
+
+pub(crate) fn validate_policy_spec(policy: &PolicySpec) -> anyhow::Result<()> {
+    for (idx, rule) in policy.rules.iter().enumerate() {
+        ensure!(!rule.src.is_empty(), "policy rule #{idx} has empty src");
+        ensure!(!rule.dst.is_empty(), "policy rule #{idx} has empty dst");
+        for sel in &rule.src {
+            validate_src_selector(sel)
+                .with_context(|| format!("invalid src selector in rule #{idx}"))?;
+        }
+        for sel in &rule.dst {
+            validate_dst_selector(sel)
+                .with_context(|| format!("invalid dst selector in rule #{idx}"))?;
+        }
+        match rule.proto {
+            PolicyProto::Tcp | PolicyProto::Udp => {
+                ensure!(
+                    !rule.ports.is_empty(),
+                    "policy rule #{idx} ({:?}) must specify at least one port or \"*\"",
+                    rule.proto
+                );
+            }
+            PolicyProto::Icmp => {
+                ensure!(
+                    rule.ports.is_empty(),
+                    "policy rule #{idx} (icmp) must not specify ports"
+                );
+            }
+            PolicyProto::Any => {
+                ensure!(
+                    rule.ports.is_empty() || rule.ports == [PortRange::Any],
+                    "policy rule #{idx} (any) cannot restrict specific ports; use tcp/udp rules"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn cidrs_overlap(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
+    a.contains(&b.first_address()) || b.contains(&a.first_address())
+}
+
+fn validate_src_selector(sel: &str) -> anyhow::Result<()> {
+    if sel == "*" {
+        return Ok(());
+    }
+    if let Some(name) = sel.strip_prefix("device:") {
+        return validate_device_name(name);
+    }
+    if let Some(tag) = sel.strip_prefix("tag:") {
+        return validate_tag_name(tag);
+    }
+    bail!("unsupported src selector {sel:?}: expected \"*\", \"device:<name>\", or \"tag:<tag>\"")
+}
+
+fn validate_dst_selector(sel: &str) -> anyhow::Result<()> {
+    if sel == "exit" {
+        return Ok(());
+    }
+    if let Some(raw_cidr) = sel.strip_prefix("cidr:") {
+        let cidr: Ipv4Cidr = raw_cidr
+            .parse()
+            .with_context(|| format!("invalid CIDR in selector {sel:?}"))?;
+        ensure!(
+            cidr.network_length() > 0,
+            "cidr:0.0.0.0/0 is not allowed in policy; use \"exit\" instead"
+        );
+        return Ok(());
+    }
+    validate_src_selector(sel).map_err(|_| {
+        anyhow::anyhow!(
+            "unsupported dst selector {sel:?}: expected \"*\", \"device:<name>\", \"tag:<tag>\", \"cidr:<ipv4/prefix>\", or \"exit\""
+        )
+    })
+}
+
+pub(super) fn validate_device_name(name: &str) -> anyhow::Result<()> {
+    ensure!(
+        (1..=63).contains(&name.len()),
+        "device name {name:?} must be 1..=63 characters"
+    );
+    ensure!(
+        !name.starts_with('-') && !name.ends_with('-'),
+        "device name {name:?} must not start or end with '-'"
+    );
+    ensure!(
+        name.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+        "device name {name:?} must contain only lowercase ASCII letters, digits, or '-'"
+    );
+    Ok(())
+}
+
+pub(super) fn validate_tag_name(tag: &str) -> anyhow::Result<()> {
+    ensure!(
+        (1..=32).contains(&tag.len()),
+        "tag {tag:?} must be 1..=32 characters"
+    );
+    ensure!(
+        tag.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_'),
+        "tag {tag:?} must contain only lowercase ASCII letters, digits, '-', or '_'"
+    );
+    Ok(())
+}

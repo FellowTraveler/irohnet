@@ -1,0 +1,212 @@
+//! Builders translating validated [`NodeConfig`] into [`IrohEndpointConfig`] and locked-down EasyTier [`TomlConfig`].
+
+use std::{collections::BTreeSet, net::IpAddr};
+
+use anyhow::Context as _;
+use cidr::{IpCidr, Ipv4Cidr, Ipv4Inet};
+use easytier_core::config::toml::{ConfigLoader as _, NetworkIdentity, PeerConfig, TomlConfig};
+use easytier_proto::common::CompressionAlgoPb;
+use iroh::{EndpointId, RelayUrl, SecretKey};
+
+use super::{NodeConfig, NodePeerConfig, ResolvedBundleConfig};
+use crate::{
+    BUNDLE_ALPN,
+    endpoint::{IrohEndpointConfig, PeerHint},
+    endpoint_url,
+};
+
+impl NodeConfig {
+    /// Builds [`IrohEndpointConfig`] for static (M2/M3) mode.
+    pub fn to_endpoint_config(&self, secret_key: SecretKey) -> anyhow::Result<IrohEndpointConfig> {
+        let virtual_ipv4 = self
+            .virtual_ipv4
+            .ok_or_else(|| anyhow::anyhow!("static NodeConfig missing virtual_ipv4"))?;
+        Ok(self.build_endpoint_config(
+            secret_key,
+            virtual_ipv4.network(),
+            &[],
+            &self.relay_urls,
+            &self.peers,
+            Vec::new(),
+        ))
+    }
+
+    /// Builds [`IrohEndpointConfig`] for M4 signed-bundle mode (registers [`BUNDLE_ALPN`]).
+    pub fn to_bundle_endpoint_config(
+        &self,
+        secret_key: SecretKey,
+        resolved: &ResolvedBundleConfig,
+    ) -> IrohEndpointConfig {
+        let mut extra_excluded = resolved.peer_routes.clone();
+        // Exclude custom scoped exit routes (> /1) so iroh does not loop underlay traffic
+        // into the exit TUN route.
+        for &cidr in &resolved.exit_routes {
+            if cidr.network_length() > 1 && !extra_excluded.contains(&cidr) {
+                extra_excluded.push(cidr);
+            }
+        }
+        self.build_endpoint_config(
+            secret_key,
+            resolved.virtual_ipv4.network(),
+            &extra_excluded,
+            &resolved.relay_urls,
+            &resolved.peers,
+            vec![BUNDLE_ALPN.to_vec()],
+        )
+    }
+
+    fn build_endpoint_config(
+        &self,
+        secret_key: SecretKey,
+        virtual_subnet: Ipv4Cidr,
+        peer_routes: &[Ipv4Cidr],
+        relay_urls: &[RelayUrl],
+        peers: &[NodePeerConfig],
+        extra_alpns: Vec<Vec<u8>>,
+    ) -> IrohEndpointConfig {
+        let mut excluded: Vec<IpCidr> =
+            Vec::with_capacity(1 + peer_routes.len() + self.exclude_cidrs.len());
+        excluded.push(IpCidr::V4(virtual_subnet));
+        for &cidr in peer_routes {
+            let ip_cidr = IpCidr::V4(cidr);
+            if !excluded.contains(&ip_cidr) {
+                excluded.push(ip_cidr);
+            }
+        }
+        for &cidr in &self.exclude_cidrs {
+            if !excluded.contains(&cidr) {
+                excluded.push(cidr);
+            }
+        }
+        IrohEndpointConfig {
+            secret_key,
+            relay_urls: relay_urls.to_vec(),
+            peers: peers
+                .iter()
+                .map(|peer| PeerHint {
+                    id: peer.endpoint_id,
+                    direct_addrs: peer.direct_addrs.clone(),
+                })
+                .collect(),
+            bind_addr: self.bind_addr,
+            disable_ip_transports: self.relay_only,
+            require_relay_v3: self.require_relay_v3,
+            excluded_cidrs: excluded,
+            extra_alpns,
+        }
+    }
+
+    /// Generates the locked-down EasyTier [`TomlConfig`] for static (M2/M3) mode.
+    pub fn to_easytier_config(&self, local_id: EndpointId) -> anyhow::Result<TomlConfig> {
+        let virtual_ipv4 = self
+            .virtual_ipv4
+            .ok_or_else(|| anyhow::anyhow!("static NodeConfig missing virtual_ipv4"))?;
+        self.build_easytier_config(
+            local_id,
+            &self.hostname,
+            virtual_ipv4,
+            &self.network_name,
+            &self.peers,
+        )
+    }
+
+    /// Generates the locked-down EasyTier [`TomlConfig`] for M4/M6 signed-bundle mode.
+    pub fn to_bundle_easytier_config(
+        &self,
+        local_id: EndpointId,
+        resolved: &ResolvedBundleConfig,
+    ) -> anyhow::Result<TomlConfig> {
+        let config = self.build_easytier_config(
+            local_id,
+            &resolved.hostname,
+            resolved.virtual_ipv4,
+            &resolved.network_name,
+            &resolved.peers,
+        )?;
+        for &cidr in &resolved.advertise_routes {
+            config
+                .add_proxy_cidr(cidr, None)
+                .with_context(|| format!("failed to register advertise_route {cidr}"))?;
+        }
+        // Restrict OS route installation strictly to signed peer subnet routes +
+        // configured exit routes so rogue OSPF advertisements cannot add routes.
+        let mut manual_routes = resolved.peer_routes.clone();
+        for &cidr in &resolved.exit_routes {
+            if !manual_routes.contains(&cidr) {
+                manual_routes.push(cidr);
+            }
+        }
+        config.set_routes(Some(manual_routes));
+
+        if let Some(exit_ip) = resolved.exit_node_ip {
+            config.set_exit_nodes(vec![IpAddr::V4(exit_ip)]);
+        }
+
+        let mut flags = config.get_flags();
+        flags.enable_exit_node = resolved.enable_exit_node;
+        flags.use_smoltcp = !resolved.advertise_routes.is_empty() || resolved.enable_exit_node;
+        config.set_flags(flags);
+
+        Ok(config)
+    }
+
+    fn build_easytier_config(
+        &self,
+        local_id: EndpointId,
+        hostname: &str,
+        virtual_ipv4: Ipv4Inet,
+        network_name: &str,
+        peers_list: &[NodePeerConfig],
+    ) -> anyhow::Result<TomlConfig> {
+        let config = TomlConfig::default();
+        config.set_inst_name(hostname.to_owned());
+        config.set_hostname(Some(hostname.to_owned()));
+        config.set_ipv4(Some(virtual_ipv4));
+        config.set_dhcp(false);
+        config.set_dhcpv6(false);
+        config.set_listeners(vec![endpoint_url(local_id)?]);
+        // Block rogue OSPF OS route injection in both static and bundle modes
+        // (bundle mode overrides this with signed peer/exit routes).
+        config.set_routes(Some(Vec::new()));
+        config.set_stun_servers(Some(Vec::new()));
+        config.set_stun_servers_v6(Some(Vec::new()));
+        config.set_tcp_stun_servers(Some(Vec::new()));
+        config.set_network_identity(NetworkIdentity::new(network_name.to_owned(), String::new()));
+
+        let mut seen = BTreeSet::new();
+        let mut peers = Vec::new();
+        for peer in peers_list {
+            if peer.endpoint_id != local_id && seen.insert(peer.endpoint_id) {
+                peers.push(PeerConfig {
+                    uri: endpoint_url(peer.endpoint_id)?,
+                    peer_public_key: None,
+                });
+            }
+        }
+        config.set_peers(peers);
+
+        let mut flags = config.get_flags();
+        flags.mtu = self.mtu;
+        flags.no_tun = self.no_tun;
+        flags.dev_name = self.dev_name.clone().unwrap_or_default();
+        flags.enable_encryption = false;
+        flags.private_mode = true;
+        flags.data_compress_algo = CompressionAlgoPb::None as i32;
+        flags.enable_ipv6 = false;
+        flags.disable_p2p = true;
+        flags.disable_udp_hole_punching = true;
+        flags.disable_tcp_hole_punching = true;
+        flags.disable_upnp = true;
+        flags.p2p_only = true;
+        flags.disable_relay_data = true;
+        flags.enable_kcp_proxy = false;
+        flags.disable_kcp_input = true;
+        flags.disable_relay_kcp = true;
+        flags.enable_quic_proxy = false;
+        flags.disable_quic_input = true;
+        flags.disable_relay_quic = true;
+        config.set_flags(flags);
+
+        Ok(config)
+    }
+}

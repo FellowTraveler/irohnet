@@ -1,5 +1,13 @@
+use easytier_core::config::toml::{ConfigLoader as _, PeerConfig};
+use easytier_proto::common::CompressionAlgoPb;
+use iroh::SecretKey;
+
 use super::*;
-use crate::bundle::{BUNDLE_FORMAT_VERSION, BundleDevice, BundlePayload, PolicySpec};
+use crate::{
+    BUNDLE_ALPN,
+    bundle::{BUNDLE_FORMAT_VERSION, BundleDevice, BundlePayload, PolicySpec},
+    endpoint_url,
+};
 
 #[test]
 fn parses_node_toml_and_generates_locked_down_easytier_config() {
@@ -33,7 +41,7 @@ endpoint_id = "{peer_id}"
     assert_eq!(node.mtu, DEFAULT_MESH_MTU);
     assert_eq!(node.network_name, DEFAULT_NETWORK_NAME);
     assert_eq!(node.relay_urls.len(), 1);
-    let ep_cfg = node.to_endpoint_config(SecretKey::generate());
+    let ep_cfg = node.to_endpoint_config(SecretKey::generate()).unwrap();
     assert_eq!(
         ep_cfg.excluded_cidrs,
         vec![
@@ -42,12 +50,15 @@ endpoint_id = "{peer_id}"
         ]
     );
 
-    let et = node.to_easytier_config(local_id);
-    assert_eq!(et.get_listeners(), Some(vec![endpoint_url(local_id)]));
+    let et = node.to_easytier_config(local_id).unwrap();
+    assert_eq!(
+        et.get_listeners(),
+        Some(vec![endpoint_url(local_id).unwrap()])
+    );
     assert_eq!(
         et.get_peers(),
         vec![PeerConfig {
-            uri: endpoint_url(peer_id),
+            uri: endpoint_url(peer_id).unwrap(),
             peer_public_key: None,
         }]
     );
@@ -129,7 +140,7 @@ require_relay_v3 = true
 relay_urls = ["https://relay.example.invalid"]
 "#;
     let cfg = NodeConfig::from_toml_str(ok).unwrap();
-    let ep_cfg = cfg.to_endpoint_config(SecretKey::generate());
+    let ep_cfg = cfg.to_endpoint_config(SecretKey::generate()).unwrap();
     assert!(ep_cfg.disable_ip_transports);
     assert!(ep_cfg.require_relay_v3);
 }
@@ -200,7 +211,9 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
             .contains(&"198.51.100.0/24".parse().unwrap())
     );
 
-    let et_client = cfg.to_bundle_easytier_config(local_key.public(), &resolved);
+    let et_client = cfg
+        .to_bundle_easytier_config(local_key.public(), &resolved)
+        .unwrap();
     assert_eq!(
         et_client.get_routes(),
         Some(vec!["198.51.100.0/24".parse().unwrap()])
@@ -209,7 +222,9 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
 
     // Router side enables proxy_cidrs + enable_exit_node + use_smoltcp.
     let res_router = cfg.resolve_with_bundle(peer_key.public(), &signed).unwrap();
-    let et_router = cfg.to_bundle_easytier_config(peer_key.public(), &res_router);
+    let et_router = cfg
+        .to_bundle_easytier_config(peer_key.public(), &res_router)
+        .unwrap();
     assert_eq!(et_router.get_proxy_cidrs().len(), 1);
     assert!(et_router.get_flags().enable_exit_node);
     assert!(et_router.get_flags().use_smoltcp);
@@ -232,7 +247,9 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
         .resolve_with_bundle(local_key.public(), &signed)
         .unwrap();
     assert_eq!(res_exit.exit_node_ip, Some("10.77.0.2".parse().unwrap()));
-    let et_exit = cfg_exit.to_bundle_easytier_config(local_key.public(), &res_exit);
+    let et_exit = cfg_exit
+        .to_bundle_easytier_config(local_key.public(), &res_exit)
+        .unwrap();
     assert!(et_exit.get_flags().private_mode);
     assert_eq!(
         et_exit.get_exit_nodes(),
@@ -317,7 +334,9 @@ key_path = "/tmp/device.key"
 exclude_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
 "#;
     let cfg = NodeConfig::from_toml_str(ok_static).unwrap();
-    let et = cfg.to_easytier_config(SecretKey::generate().public());
+    let et = cfg
+        .to_easytier_config(SecretKey::generate().public())
+        .unwrap();
     assert_eq!(
         et.get_routes(),
         Some(Vec::new()),

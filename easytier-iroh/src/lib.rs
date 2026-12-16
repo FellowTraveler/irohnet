@@ -89,8 +89,9 @@ pub fn build_guarded_external_transport(
 }
 
 /// Formats an endpoint ID as its canonical `iroh://<endpoint-id>` URL.
-pub fn endpoint_url(id: EndpointId) -> Url {
-    Url::parse(&format!("{SCHEME}://{id}")).expect("canonical iroh endpoint URL is always valid")
+pub fn endpoint_url(id: EndpointId) -> anyhow::Result<Url> {
+    Url::parse(&format!("{SCHEME}://{id}"))
+        .with_context(|| format!("failed to format canonical endpoint URL for {id}"))
 }
 
 /// Parses an `iroh://<endpoint-id>` URL into an [`EndpointId`].
@@ -141,7 +142,7 @@ mod tests {
     #[test]
     fn endpoint_url_round_trips_generated_id() {
         let id = SecretKey::generate().public();
-        let url = endpoint_url(id);
+        let url = endpoint_url(id).unwrap();
         assert_eq!(url.scheme(), SCHEME);
         assert_eq!(url.as_str(), format!("iroh://{id}"));
         assert_eq!(parse_endpoint_url(&url).unwrap(), id);

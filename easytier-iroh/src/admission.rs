@@ -42,21 +42,21 @@ impl PeerAllowlist {
     pub fn is_allowed(&self, id: &EndpointId) -> bool {
         self.allowed
             .read()
-            .expect("peer allowlist lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .contains(id)
     }
 
     /// Atomically replaces the allowlist with `allowed`.
     pub fn replace(&self, allowed: impl IntoIterator<Item = EndpointId>) {
         let next: HashSet<EndpointId> = allowed.into_iter().collect();
-        *self.allowed.write().expect("peer allowlist lock poisoned") = next;
+        *self.allowed.write().unwrap_or_else(|e| e.into_inner()) = next;
     }
 
     /// Returns a snapshot of all currently admitted peer IDs.
     pub fn snapshot(&self) -> HashSet<EndpointId> {
         self.allowed
             .read()
-            .expect("peer allowlist lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone()
     }
 }

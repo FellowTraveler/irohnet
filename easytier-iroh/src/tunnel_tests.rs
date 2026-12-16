@@ -68,8 +68,8 @@ fn data_packet(from: u32, to: u32, payload: &[u8]) -> ZCPacket {
 #[tokio::test]
 async fn small_datagrams_and_oversized_stream_fallback_both_round_trip() {
     let (ep_a, ep_b, conn_a, conn_b) = connected_pair().await;
-    let url_a = endpoint_url(ep_a.id());
-    let url_b = endpoint_url(ep_b.id());
+    let url_a = endpoint_url(ep_a.id()).unwrap();
+    let url_b = endpoint_url(ep_b.id()).unwrap();
 
     let tunnel_a = IrohTunnel::new(conn_a, ep_a.id(), url_b.clone());
     let tunnel_b = IrohTunnel::new(conn_b, ep_b.id(), url_a.clone());
@@ -127,7 +127,7 @@ async fn small_datagrams_and_oversized_stream_fallback_both_round_trip() {
 #[tokio::test]
 async fn oversized_fallback_frame_closes_connection_with_frame_violation() {
     let (ep_a, ep_b, conn_a, conn_b) = connected_pair().await;
-    let tunnel_a = IrohTunnel::new(conn_a, ep_a.id(), endpoint_url(ep_b.id()));
+    let tunnel_a = IrohTunnel::new(conn_a, ep_a.id(), endpoint_url(ep_b.id()).unwrap());
     let (_stream_a, _sink_a) = tunnel_a.split();
 
     // Send a raw uni stream declaring frame length = MAX_FRAME_BYTES + 1.

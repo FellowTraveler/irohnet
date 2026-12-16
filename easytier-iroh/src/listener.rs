@@ -11,7 +11,10 @@ use easytier_core::{
     socket::SocketListener,
     tunnel::Tunnel,
 };
-use iroh::{Endpoint, endpoint::Connection};
+use iroh::{
+    Endpoint,
+    endpoint::{Connection, VarInt},
+};
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -288,7 +291,14 @@ async fn accept_loop(
                 return;
             }
 
-            let remote_url = endpoint_url(conn.remote_id());
+            let Ok(remote_url) = endpoint_url(conn.remote_id()) else {
+                tracing::error!(
+                    remote = %conn.remote_id().fmt_short(),
+                    "failed to format remote endpoint URL; closing incoming connection"
+                );
+                conn.close(VarInt::from_u32(0), b"invalid remote url");
+                return;
+            };
             let tunnel: Box<dyn Tunnel> = Box::new(IrohTunnel::new_with_guard(
                 conn, local_id, remote_url, mesh_guard,
             ));
@@ -327,18 +337,18 @@ mod tests {
         // Listening on a different endpoint ID must be rejected.
         let wrong_id = SecretKey::generate().public();
         let mut wrong_listener = factory.create(ExternalListenerRequest {
-            url: endpoint_url(wrong_id),
+            url: endpoint_url(wrong_id).unwrap(),
             socket_context: Default::default(),
         });
         assert!(wrong_listener.listen().await.is_err());
 
         // Listening on own endpoint ID succeeds.
         let mut ok_listener = factory.create(ExternalListenerRequest {
-            url: endpoint_url(ep.id()),
+            url: endpoint_url(ep.id()).unwrap(),
             socket_context: Default::default(),
         });
         ok_listener.listen().await.unwrap();
-        assert_eq!(ok_listener.local_url(), endpoint_url(ep.id()));
+        assert_eq!(ok_listener.local_url(), endpoint_url(ep.id()).unwrap());
 
         drop(ok_listener);
         ep.close().await;

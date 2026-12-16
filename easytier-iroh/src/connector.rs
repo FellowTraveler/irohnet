@@ -121,7 +121,7 @@ mod tests {
         assert!(!connector.supports_scheme("udp"));
 
         let err = connector
-            .connect(&endpoint_url(ep.id()))
+            .connect(&endpoint_url(ep.id()).unwrap())
             .await
             .unwrap_err()
             .to_string();

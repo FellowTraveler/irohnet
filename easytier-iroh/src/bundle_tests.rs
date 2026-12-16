@@ -1,6 +1,7 @@
 use std::fs;
 
 use super::*;
+use crate::hex::encode as encode_hex;
 
 fn sample_payload(serial: u64, id_a: EndpointId, id_b: EndpointId) -> BundlePayload {
     BundlePayload {
