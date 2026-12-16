@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     bundle::SignedBundle,
     dns::{DEFAULT_DNS_TLD, validate_dns_tld},
+    mdns::MdnsMode,
 };
 
 /// Default virtual interface MTU: sized so full-MTU IPv4 packets plus EasyTier's
@@ -93,6 +94,10 @@ pub struct NodeConfig {
     /// Require iroh relay protocol v3 (`iroh-relay` 1.6.0+ with `relay_urls`).
     #[serde(default)]
     pub require_relay_v3: bool,
+    /// Local-network mDNS discovery mode (`"listen"` default, `"advertise"` for
+    /// LAN servers, or `"off"`). Forced to `"off"` when `relay_only = true`.
+    #[serde(default)]
+    pub mdns: MdnsMode,
     /// Additional IPv4/IPv6 CIDRs excluded from iroh direct underlay path selection.
     #[serde(default)]
     pub exclude_cidrs: Vec<IpCidr>,
@@ -191,6 +196,10 @@ impl NodeConfig {
         ensure!(
             !self.relay_only || self.bind_addr.is_none(),
             "bind_addr cannot be combined with relay_only = true"
+        );
+        ensure!(
+            !self.relay_only || self.mdns != MdnsMode::Advertise,
+            "mdns = \"advertise\" cannot be combined with relay_only = true"
         );
         if let Some(dns_addr) = self.dns_listen_addr {
             ensure!(

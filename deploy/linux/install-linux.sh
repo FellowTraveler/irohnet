@@ -10,6 +10,7 @@ INSTALL_BIN="/usr/local/bin/irohnet"
 MESHCTL_LINK="/usr/local/bin/meshctl"
 CONFIG_DIR="/etc/irohnet"
 UNIT_DST="/etc/systemd/system/irohnet.service"
+TEMPLATE_UNIT_DST="/etc/systemd/system/irohnet@.service"
 
 if [[ $EUID -ne 0 ]]; then
   echo "error: run as root (sudo)" >&2
@@ -45,6 +46,7 @@ if [[ -f "$CONFIG_DIR/bundle.signed.serial" ]]; then
 fi
 
 install -m 0644 -o root -g root "$SCRIPT_DIR/irohnet.service" "$UNIT_DST"
+install -m 0644 -o root -g root "$SCRIPT_DIR/irohnet@.service" "$TEMPLATE_UNIT_DST"
 systemctl daemon-reload
 
 echo "Install complete. Next steps:"
@@ -55,3 +57,4 @@ fi
 echo "  3. Enable & start:   sudo systemctl enable --now irohnet"
 echo "  4. Check status:     meshctl status   (or: irohnet status)"
 echo "  5. Follow logs:      journalctl -u irohnet -f"
+echo "  Multi-network mode:  put configs in /etc/irohnet/<name>/node.toml and enable irohnet@<name>"

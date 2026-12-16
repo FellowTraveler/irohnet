@@ -312,7 +312,10 @@ mod tests {
     use iroh::SecretKey;
 
     use super::*;
-    use crate::endpoint::{IrohEndpoint, IrohEndpointConfig};
+    use crate::{
+        endpoint::{IrohEndpoint, IrohEndpointConfig},
+        mdns::MdnsMode,
+    };
 
     #[tokio::test]
     async fn factory_supports_only_iroh_scheme_and_checks_local_id() {
@@ -324,6 +327,7 @@ mod tests {
             disable_ip_transports: false,
             require_relay_v3: false,
             excluded_cidrs: Vec::new(),
+            mdns: MdnsMode::Off,
             extra_alpns: Vec::new(),
         })
         .await

@@ -11,7 +11,7 @@ use anyhow::{Context as _, bail, ensure};
 use iroh::PublicKey;
 use serde::Serialize;
 
-use crate::bundle::BundlePayload;
+use crate::{bundle::BundlePayload, mdns::MdnsMode};
 
 const STRIP_HOST_SUFFIXES: &[&str] = &[
     ".local",
@@ -82,6 +82,7 @@ struct GeneratedNodeToml {
     bundle_path: String,
     status_socket_path: String,
     require_relay_v3: bool,
+    mdns: MdnsMode,
     exclude_cidrs: Vec<&'static str>,
     dns_listen_addr: &'static str,
     dns_tld: String,
@@ -103,6 +104,7 @@ pub fn generate_node_toml(
         bundle_path: bundle_path.display().to_string(),
         status_socket_path: status_socket_path.display().to_string(),
         require_relay_v3,
+        mdns: MdnsMode::Listen,
         exclude_cidrs: vec!["100.64.0.0/10", "fd7a:115c:a1e0::/48"],
         dns_listen_addr: "127.0.0.1:10053",
         dns_tld: dns_tld.to_owned(),

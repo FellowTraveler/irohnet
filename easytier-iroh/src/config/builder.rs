@@ -13,6 +13,7 @@ use crate::{
     BUNDLE_ALPN,
     endpoint::{IrohEndpointConfig, PeerHint},
     endpoint_url,
+    mdns::MdnsMode,
 };
 
 impl NodeConfig {
@@ -92,6 +93,11 @@ impl NodeConfig {
             disable_ip_transports: self.relay_only,
             require_relay_v3: self.require_relay_v3,
             excluded_cidrs: excluded,
+            mdns: if self.relay_only {
+                MdnsMode::Off
+            } else {
+                self.mdns
+            },
             extra_alpns,
         }
     }

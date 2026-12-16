@@ -9,6 +9,7 @@ use crate::{
     PEER_ALPN,
     endpoint::{IrohEndpoint, IrohEndpointConfig, PeerHint},
     framing::{CODE_FRAME_VIOLATION, MAX_FRAME_BYTES, MIN_FRAME_BYTES},
+    mdns::MdnsMode,
 };
 
 async fn connected_pair() -> (IrohEndpoint, IrohEndpoint, Connection, Connection) {
@@ -28,6 +29,7 @@ async fn connected_pair() -> (IrohEndpoint, IrohEndpoint, Connection, Connection
         disable_ip_transports: false,
         require_relay_v3: false,
         excluded_cidrs: Vec::new(),
+        mdns: MdnsMode::Off,
         extra_alpns: Vec::new(),
     })
     .await
@@ -45,6 +47,7 @@ async fn connected_pair() -> (IrohEndpoint, IrohEndpoint, Connection, Connection
         disable_ip_transports: false,
         require_relay_v3: false,
         excluded_cidrs: Vec::new(),
+        mdns: MdnsMode::Off,
         extra_alpns: Vec::new(),
     })
     .await

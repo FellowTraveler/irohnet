@@ -181,6 +181,7 @@ mod tests {
     use crate::{
         PEER_ALPN,
         endpoint::{IrohEndpoint, IrohEndpointConfig, PeerHint},
+        mdns::MdnsMode,
     };
 
     #[tokio::test]
@@ -198,6 +199,7 @@ mod tests {
             disable_ip_transports: false,
             require_relay_v3: false,
             excluded_cidrs: Vec::new(),
+            mdns: MdnsMode::Off,
             extra_alpns: Vec::new(),
         })
         .await
@@ -215,6 +217,7 @@ mod tests {
             disable_ip_transports: false,
             require_relay_v3: false,
             excluded_cidrs: Vec::new(),
+            mdns: MdnsMode::Off,
             extra_alpns: Vec::new(),
         })
         .await

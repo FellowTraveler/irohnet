@@ -18,6 +18,7 @@ use easytier_iroh::{
     bundle::BundleStore,
     config::NodeConfig,
     key_store::{init_key, read_endpoint_id},
+    mdns::MdnsMode,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -161,6 +162,12 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
         println!("mtu:          {}", cfg.mtu);
         println!("relay_only:   {}", cfg.relay_only);
         println!("relay_v3:     {}", cfg.require_relay_v3);
+        let effective_mdns = if cfg.relay_only {
+            MdnsMode::Off
+        } else {
+            cfg.mdns
+        };
+        println!("mdns:         {effective_mdns}");
         match cfg.dns_listen_addr {
             Some(addr) => println!("mesh_dns:     {} (*.{})", addr, cfg.dns_tld),
             None => println!("mesh_dns:     disabled"),

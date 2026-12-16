@@ -98,6 +98,7 @@ mod tests {
     use crate::{
         endpoint::{IrohEndpoint, IrohEndpointConfig},
         endpoint_url,
+        mdns::MdnsMode,
     };
 
     #[tokio::test]
@@ -110,6 +111,7 @@ mod tests {
             disable_ip_transports: false,
             require_relay_v3: false,
             excluded_cidrs: Vec::new(),
+            mdns: MdnsMode::Off,
             extra_alpns: Vec::new(),
         })
         .await

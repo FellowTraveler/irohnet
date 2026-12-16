@@ -68,6 +68,32 @@ To remove the Linux service and binary (preserving `/etc/irohnet` unless `--purg
 sudo ./deploy/linux/uninstall-linux.sh
 ```
 
+### Multiple simultaneous networks on Linux (`irohnet@.service`)
+
+`install-linux.sh` also installs a systemd template unit (`irohnet@.service`) so one host can join multiple independent meshes (for example `work`, `home`, `family`) at the same time:
+
+1. Give each mesh a **non-overlapping `subnet`** in its `bundle.toml` (e.g. `10.77.0.0/16`, `10.78.0.0/16`, `10.79.0.0/16`).
+2. Join each network into its own directory under `/etc/irohnet/<name>`:
+   ```sh
+   sudo irohnet join 'irohnet://invite/...' --out-dir /etc/irohnet/work
+   sudo irohnet join 'irohnet://invite/...' --out-dir /etc/irohnet/home
+   ```
+3. In each `/etc/irohnet/<name>/node.toml`, set a unique `dev_name` (e.g. `iroh-work`, `iroh-home`), `status_socket_path = "/run/irohnet/<name>/irohnet.sock"`, and distinct `dns_listen_addr` / `dns_tld` (or omit `dns_listen_addr`).
+4. Fix ownership and start each instance:
+   ```sh
+   sudo chown -R irohnet:irohnet /etc/irohnet/work /etc/irohnet/home
+   sudo systemctl enable --now irohnet@work irohnet@home
+   meshctl status --socket /run/irohnet/work/irohnet.sock
+   meshctl status --socket /run/irohnet/home/irohnet.sock
+   ```
+
+### LAN direct discovery when internet is down (`mdns`)
+
+`node.toml` supports `mdns = "listen"` (default), `"advertise"`, or `"off"`:
+- **`"listen"` (default, ideal for laptops):** listens for LAN peers advertising over `_irohnet._udp.local` without broadcasting this device's own presence or IP addresses.
+- **`"advertise"` (ideal for home/office servers):** publishes only direct non-excluded LAN UDP addresses (never private relay URLs or virtual TUN/VPN subnets) so LAN clients mount NFS/SSH directly at LAN speed even when the upstream internet connection is down.
+- **`"off"`:** disables mDNS sockets completely (automatically enforced when `relay_only = true`).
+
 ## 3. Enrolling a new device via invite link / QR code
 
 On your offline admin machine (where `admin.key` and `bundle.toml` live):

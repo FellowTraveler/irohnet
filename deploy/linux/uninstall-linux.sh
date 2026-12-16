@@ -20,7 +20,10 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 systemctl disable --now irohnet >/dev/null 2>&1 || true
-rm -f /etc/systemd/system/irohnet.service /usr/local/bin/irohnet /usr/local/bin/meshctl /run/irohnet/irohnet.sock
+for unit in $(systemctl list-units --all --no-legend 'irohnet@*.service' 2>/dev/null | awk '{print $1}'); do
+  systemctl disable --now "$unit" >/dev/null 2>&1 || true
+done
+rm -f /etc/systemd/system/irohnet.service /etc/systemd/system/irohnet@.service /usr/local/bin/irohnet /usr/local/bin/meshctl /run/irohnet/irohnet.sock
 systemctl daemon-reload
 
 if [[ "$PURGE" -eq 1 ]]; then
