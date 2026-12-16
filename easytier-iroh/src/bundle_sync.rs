@@ -7,9 +7,9 @@
 //! bounded chunks.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context as _, ensure};
@@ -33,6 +33,7 @@ use crate::{
 const SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const DISK_POLL_INTERVAL: Duration = Duration::from_millis(1500);
 const PERIODIC_GOSSIP_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_PEER_BACKOFF: Duration = Duration::from_secs(120);
 const MAX_CONCURRENT_INCOMING_SYNCS: usize = 16;
 const MAX_CONCURRENT_OUTBOUND_SYNCS: usize = 8;
 const BUNDLE_READ_CHUNK_BYTES: usize = 16 * 1024;
@@ -57,6 +58,7 @@ pub struct BundleRuntime {
     incoming_peers: Mutex<HashSet<EndpointId>>,
     outbound_sem: Arc<Semaphore>,
     outbound_peers: Mutex<HashSet<EndpointId>>,
+    peer_backoff: Mutex<HashMap<EndpointId, (u32, Instant)>>,
     cancel: CancellationToken,
 }
 
@@ -92,6 +94,7 @@ impl BundleRuntime {
             incoming_peers: Mutex::new(HashSet::new()),
             outbound_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_OUTBOUND_SYNCS)),
             outbound_peers: Mutex::new(HashSet::new()),
+            peer_backoff: Mutex::new(HashMap::new()),
             cancel: CancellationToken::new(),
         })
     }
@@ -114,7 +117,7 @@ impl BundleRuntime {
         let mut last_applied = self
             .applied_serial
             .lock()
-            .expect("applied_serial lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         let latest = self.store.current();
         if latest.serial() <= *last_applied {
             return Ok(false);
@@ -130,7 +133,7 @@ impl BundleRuntime {
         let mut last_applied = self
             .applied_serial
             .lock()
-            .expect("applied_serial lock poisoned");
+            .unwrap_or_else(|e| e.into_inner());
         if bundle.serial() <= *last_applied {
             return Ok(());
         }
@@ -211,7 +214,7 @@ impl BundleRuntime {
         let inserted = self
             .incoming_peers
             .lock()
-            .expect("incoming_peers lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(remote);
         if !inserted {
             conn.close(CODE_SYNC_BUSY, b"peer sync already in flight");
@@ -225,7 +228,7 @@ impl BundleRuntime {
             fn drop(&mut self) {
                 self.set
                     .lock()
-                    .expect("incoming_peers lock poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .remove(&self.peer);
             }
         }
@@ -256,7 +259,7 @@ impl BundleRuntime {
                     tracing::debug!(remote = %remote.fmt_short(), %err, "failed sending bundle on incoming sync");
                 }
                 match recv_res {
-                    Ok(peer_bytes) => self.ingest_peer_bundle(remote, &peer_bytes),
+                    Ok(peer_bytes) => self.ingest_peer_bundle_async(remote, peer_bytes).await,
                     Err(err) => {
                         tracing::debug!(remote = %remote.fmt_short(), %err, "failed reading bundle on incoming sync");
                     }
@@ -294,8 +297,15 @@ impl BundleRuntime {
                 recv_bundle_stream(&conn)
             );
 
-            if let Ok(peer_bytes) = recv_res {
-                self.ingest_peer_bundle(peer_id, &peer_bytes);
+            match recv_res {
+                Ok(peer_bytes) => self.ingest_peer_bundle_async(peer_id, peer_bytes).await,
+                Err(err) => {
+                    tracing::debug!(
+                        remote = %peer_id.fmt_short(),
+                        %err,
+                        "failed reading bundle reply on outbound sync"
+                    );
+                }
             }
             // Wait briefly for the responder to finish applying our bundle and close
             // cleanly before tearing down the QUIC connection from our side.
@@ -314,17 +324,31 @@ impl BundleRuntime {
     }
 
     /// Concurrently gossips the active signed bundle to all allowed peers
-    /// with per-peer deduplication and bounded concurrency.
+    /// with per-peer deduplication, exponential backoff for unreachable peers,
+    /// and bounded concurrency.
     pub fn spawn_gossip_to_peers(self: &Arc<Self>) {
+        self.spawn_gossip_inner(true);
+    }
+
+    fn spawn_gossip_inner(self: &Arc<Self>, force: bool) {
         if self.cancel.is_cancelled() {
             return;
         }
+        let now = Instant::now();
         let peers: Vec<EndpointId> = self.iroh.allowlist().snapshot().into_iter().collect();
         for peer_id in peers {
+            if !force {
+                let backoff = self.peer_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(&(_, next_try)) = backoff.get(&peer_id)
+                    && now < next_try
+                {
+                    continue;
+                }
+            }
             let inserted = self
                 .outbound_peers
                 .lock()
-                .expect("outbound_peers lock poisoned")
+                .unwrap_or_else(|e| e.into_inner())
                 .insert(peer_id);
             if !inserted {
                 continue;
@@ -340,7 +364,7 @@ impl BundleRuntime {
                         self.rt
                             .outbound_peers
                             .lock()
-                            .expect("outbound_peers lock poisoned")
+                            .unwrap_or_else(|e| e.into_inner())
                             .remove(&self.peer);
                     }
                 }
@@ -356,12 +380,30 @@ impl BundleRuntime {
                         Err(_) => return,
                     },
                 };
-                if let Err(err) = rt.sync_with_peer(peer_id).await {
-                    tracing::debug!(
-                        remote = %peer_id.fmt_short(),
-                        %err,
-                        "bundle gossip to peer did not complete"
-                    );
+                match rt.sync_with_peer(peer_id).await {
+                    Ok(()) => {
+                        rt.peer_backoff
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .remove(&peer_id);
+                    }
+                    Err(err) => {
+                        let mut backoff = rt.peer_backoff.lock().unwrap_or_else(|e| e.into_inner());
+                        let failures = backoff
+                            .get(&peer_id)
+                            .map_or(1, |(n, _)| n.saturating_add(1));
+                        let shift = failures.saturating_sub(1).min(4);
+                        let delay =
+                            (PERIODIC_GOSSIP_INTERVAL * (1u32 << shift)).min(MAX_PEER_BACKOFF);
+                        backoff.insert(peer_id, (failures, Instant::now() + delay));
+                        tracing::debug!(
+                            remote = %peer_id.fmt_short(),
+                            failures,
+                            next_retry_secs = delay.as_secs(),
+                            %err,
+                            "bundle gossip to peer did not complete"
+                        );
+                    }
                 }
                 drop(permit);
             });
@@ -385,22 +427,33 @@ impl BundleRuntime {
 
         let rt_gossip = self.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(PERIODIC_GOSSIP_INTERVAL);
+            let start = tokio::time::Instant::now() + PERIODIC_GOSSIP_INTERVAL;
+            let mut interval = tokio::time::interval_at(start, PERIODIC_GOSSIP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        rt_gossip.spawn_gossip_to_peers();
+                        rt_gossip.spawn_gossip_inner(false);
                     }
                 }
             }
         });
     }
 
-    fn ingest_peer_bundle(self: &Arc<Self>, remote: EndpointId, peer_bytes: &[u8]) {
-        match self.store.apply_network_bundle(peer_bytes) {
+    async fn ingest_peer_bundle_async(self: &Arc<Self>, remote: EndpointId, peer_bytes: Vec<u8>) {
+        let store = self.store.clone();
+        let res = match tokio::task::spawn_blocking(move || store.apply_network_bundle(&peer_bytes))
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::error!(remote = %remote.fmt_short(), %err, "bundle ingest task panicked");
+                return;
+            }
+        };
+        match res {
             Ok(ApplyOutcome::Applied(new_bundle)) => match self.apply_latest_from_store() {
                 Ok(true) => self.spawn_gossip_to_peers(),
                 Ok(false) => {}
@@ -443,9 +496,21 @@ async fn disk_watch_loop(rt: Arc<BundleRuntime>, cancel: CancellationToken) {
             biased;
             () = cancel.cancelled() => break,
             _ = interval.tick() => {
-                let stamp = file_stamp(rt.store.bundle_path());
+                let path = rt.store.bundle_path().to_path_buf();
+                let stamp = tokio::task::spawn_blocking(move || file_stamp(&path))
+                    .await
+                    .ok()
+                    .flatten();
                 if stamp.is_some() && stamp != last_stamp {
-                    match rt.store.reload_from_disk() {
+                    let store = rt.store.clone();
+                    let reload_res = match tokio::task::spawn_blocking(move || store.reload_from_disk()).await {
+                        Ok(res) => res,
+                        Err(err) => {
+                            tracing::error!(%err, "disk bundle reload task panicked");
+                            continue;
+                        }
+                    };
+                    match reload_res {
                         Ok(ApplyOutcome::Applied(_)) => {
                             last_stamp = stamp;
                             if let Err(err) = rt.apply_latest_from_store() {

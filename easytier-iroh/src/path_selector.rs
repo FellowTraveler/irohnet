@@ -11,8 +11,9 @@
 //! direct IPv6 (3 ms bias) and IPv4 are primary; relays are backup; switching
 //! within the same tier requires at least a 5 ms improvement to avoid flapping.
 
-use std::{net::IpAddr, time::Duration};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
+use arc_swap::ArcSwap;
 use cidr::IpCidr;
 use iroh::endpoint::transports::{
     FourTuple, PathSelection, PathSelectionContext, PathSelectionData, PathSelector,
@@ -30,18 +31,37 @@ enum Tier {
 /// Selects the best iroh path while excluding any IP path whose remote or local
 /// address belongs to one of `excluded_cidrs` (mesh virtual subnet, peer subnet
 /// routes, and coexisting VPN CIDRs such as Tailscale IPv4/IPv6).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct MeshPathSelector {
-    excluded_cidrs: Vec<IpCidr>,
+    excluded_cidrs: Arc<ArcSwap<Vec<IpCidr>>>,
+}
+
+impl Default for MeshPathSelector {
+    fn default() -> Self {
+        Self::new(Vec::new())
+    }
 }
 
 impl MeshPathSelector {
     pub fn new(excluded_cidrs: Vec<IpCidr>) -> Self {
+        Self {
+            excluded_cidrs: Arc::new(ArcSwap::from_pointee(excluded_cidrs)),
+        }
+    }
+
+    /// Creates a selector backed by a shared hot-swappable CIDR list.
+    pub fn from_shared(excluded_cidrs: Arc<ArcSwap<Vec<IpCidr>>>) -> Self {
         Self { excluded_cidrs }
     }
 
+    /// Replaces the active excluded CIDR list atomically.
+    pub fn update_excluded_cidrs(&self, next: Vec<IpCidr>) {
+        self.excluded_cidrs.store(Arc::new(next));
+    }
+
     fn is_excluded_ip(&self, ip: IpAddr) -> bool {
-        if self.excluded_cidrs.iter().any(|cidr| cidr.contains(&ip)) {
+        let excluded = self.excluded_cidrs.load();
+        if excluded.iter().any(|cidr| cidr.contains(&ip)) {
             return true;
         }
         // Unwrap IPv4-mapped IPv6 addresses (e.g. `::ffff:10.77.0.1`) so they
@@ -50,7 +70,7 @@ impl MeshPathSelector {
             && let Some(mapped_v4) = v6.to_ipv4_mapped()
         {
             let v4 = IpAddr::V4(mapped_v4);
-            return self.excluded_cidrs.iter().any(|cidr| cidr.contains(&v4));
+            return excluded.iter().any(|cidr| cidr.contains(&v4));
         }
         false
     }
@@ -69,10 +89,12 @@ impl MeshPathSelector {
     fn sort_key(path: &FourTuple, rtt: Duration) -> (Tier, i128) {
         let rtt_ns = rtt.as_nanos() as i128;
         match path {
-            FourTuple::Ip { remote, .. } if remote.is_ipv6() => (
-                Tier::Primary,
-                rtt_ns.saturating_sub(IPV6_RTT_ADVANTAGE.as_nanos() as i128),
-            ),
+            FourTuple::Ip { remote, .. } if matches!(remote.ip(), IpAddr::V6(v6) if v6.to_ipv4_mapped().is_none()) => {
+                (
+                    Tier::Primary,
+                    rtt_ns.saturating_sub(IPV6_RTT_ADVANTAGE.as_nanos() as i128),
+                )
+            }
             FourTuple::Ip { .. } | FourTuple::Custom { .. } => (Tier::Primary, rtt_ns),
             FourTuple::Relay { .. } => (Tier::Backup, rtt_ns),
         }

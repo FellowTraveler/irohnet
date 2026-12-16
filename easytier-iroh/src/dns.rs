@@ -14,6 +14,7 @@ use std::{
 
 use anyhow::{Context as _, ensure};
 use arc_swap::ArcSwap;
+use cidr::Ipv4Cidr;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
@@ -32,7 +33,9 @@ const DNS_TTL_SECS: u32 = 30;
 const MAX_UDP_DNS_BYTES: usize = 1232;
 
 const QTYPE_A: u16 = 1;
+const QTYPE_SOA: u16 = 6;
 const QTYPE_PTR: u16 = 12;
+const QTYPE_OPT: u16 = 41;
 const QTYPE_ANY: u16 = 255;
 const QCLASS_IN: u16 = 1;
 const QCLASS_ANY: u16 = 255;
@@ -48,6 +51,7 @@ const RCODE_REFUSED: u8 = 5;
 pub struct DnsCatalog {
     by_name: HashMap<String, Ipv4Addr>,
     by_ip: HashMap<Ipv4Addr, String>,
+    subnet: Option<Ipv4Cidr>,
 }
 
 impl DnsCatalog {
@@ -60,7 +64,11 @@ impl DnsCatalog {
             by_ip.insert(dev.ipv4, lower.clone());
             by_name.insert(lower, dev.ipv4);
         }
-        Self { by_name, by_ip }
+        Self {
+            by_name,
+            by_ip,
+            subnet: Some(payload.subnet),
+        }
     }
 
     /// Builds a [`DnsCatalog`] from explicit `(name, ipv4)` pairs (tests / static mode).
@@ -72,11 +80,22 @@ impl DnsCatalog {
             by_ip.insert(ip, lower.clone());
             by_name.insert(lower, ip);
         }
-        Self { by_name, by_ip }
+        Self {
+            by_name,
+            by_ip,
+            subnet: None,
+        }
     }
 
     pub fn resolve_name(&self, name: &str) -> Option<Ipv4Addr> {
+        if let Some(&ip) = self.by_name.get(name) {
+            return Some(ip);
+        }
         self.by_name.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    pub fn contains_subnet_ip(&self, ip: Ipv4Addr) -> bool {
+        self.subnet.is_some_and(|cidr| cidr.contains(&ip))
     }
 
     pub fn resolve_ip(&self, ip: Ipv4Addr) -> Option<&str> {
@@ -215,35 +234,76 @@ pub fn handle_dns_query(packet: &[u8], tld: &str, catalog: &DnsCatalog) -> Optio
         return None;
     }
 
-    let id = [packet[0], packet[1]];
-    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    let id = [*packet.first()?, *packet.get(1)?];
+    let flags = u16::from_be_bytes([*packet.get(2)?, *packet.get(3)?]);
     // Ignore DNS response packets (QR bit set).
     if flags & 0x8000 != 0 {
         return None;
     }
     let opcode = (flags >> 11) & 0x0f;
     let rd = flags & 0x0100 != 0;
-    let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
+    let qdcount = u16::from_be_bytes([*packet.get(4)?, *packet.get(5)?]);
+    let arcount = u16::from_be_bytes([*packet.get(10)?, *packet.get(11)?]);
 
     if opcode != 0 {
-        return Some(build_error_response(id, rd, false, RCODE_NOTIMP, &[]));
+        return Some(build_error_response(
+            id,
+            rd,
+            false,
+            RCODE_NOTIMP,
+            &[],
+            None,
+            false,
+        ));
     }
     if qdcount != 1 {
-        return Some(build_error_response(id, rd, false, RCODE_FORMERR, &[]));
+        return Some(build_error_response(
+            id,
+            rd,
+            false,
+            RCODE_FORMERR,
+            &[],
+            None,
+            false,
+        ));
     }
 
     let Some((labels, qend)) = parse_question_name(packet, 12) else {
-        return Some(build_error_response(id, rd, false, RCODE_FORMERR, &[]));
+        return Some(build_error_response(
+            id,
+            rd,
+            false,
+            RCODE_FORMERR,
+            &[],
+            None,
+            false,
+        ));
     };
-    if qend + 4 > packet.len() {
-        return Some(build_error_response(id, rd, false, RCODE_FORMERR, &[]));
-    }
-    let question = &packet[12..qend + 4];
-    let qtype = u16::from_be_bytes([packet[qend], packet[qend + 1]]);
-    let qclass = u16::from_be_bytes([packet[qend + 2], packet[qend + 3]]);
+    let Some(question) = packet.get(12..qend.checked_add(4)?) else {
+        return Some(build_error_response(
+            id,
+            rd,
+            false,
+            RCODE_FORMERR,
+            &[],
+            None,
+            false,
+        ));
+    };
+    let qtype = u16::from_be_bytes([*packet.get(qend)?, *packet.get(qend + 1)?]);
+    let qclass = u16::from_be_bytes([*packet.get(qend + 2)?, *packet.get(qend + 3)?]);
+    let has_edns = arcount > 0 && has_edns_opt(packet.get(qend + 4..).unwrap_or(&[]));
 
     if qclass != QCLASS_IN && qclass != QCLASS_ANY {
-        return Some(build_error_response(id, rd, false, RCODE_REFUSED, question));
+        return Some(build_error_response(
+            id,
+            rd,
+            false,
+            RCODE_REFUSED,
+            question,
+            None,
+            has_edns,
+        ));
     }
 
     // Reverse lookup: <d>.<c>.<b>.<a>.in-addr.arpa.
@@ -252,31 +312,100 @@ pub fn handle_dns_query(packet: &[u8], tld: &str, catalog: &DnsCatalog) -> Optio
             if qtype == QTYPE_PTR || qtype == QTYPE_ANY {
                 let mut rdata = Vec::new();
                 if encode_dns_name(&mut rdata, name, tld) {
-                    return Some(build_answer_response(id, rd, question, QTYPE_PTR, &rdata));
+                    return Some(build_answer_response(
+                        id, rd, question, QTYPE_PTR, &rdata, has_edns,
+                    ));
                 }
-                return Some(build_error_response(id, rd, true, RCODE_NOERROR, question));
+                return Some(build_error_response(
+                    id,
+                    rd,
+                    true,
+                    RCODE_NOERROR,
+                    question,
+                    Some(tld),
+                    has_edns,
+                ));
             }
-            return Some(build_error_response(id, rd, true, RCODE_NOERROR, question));
+            return Some(build_error_response(
+                id,
+                rd,
+                true,
+                RCODE_NOERROR,
+                question,
+                Some(tld),
+                has_edns,
+            ));
         }
-        return Some(build_error_response(id, rd, false, RCODE_REFUSED, question));
+        if catalog.contains_subnet_ip(ip) {
+            return Some(build_error_response(
+                id,
+                rd,
+                true,
+                RCODE_NXDOMAIN,
+                question,
+                Some(tld),
+                has_edns,
+            ));
+        }
+        return Some(build_error_response(
+            id,
+            rd,
+            false,
+            RCODE_REFUSED,
+            question,
+            None,
+            has_edns,
+        ));
     }
 
     // Check if query belongs to our authoritative .<tld> zone.
     let tld_lower = tld.to_ascii_lowercase();
     if labels.last().map(String::as_str) != Some(tld_lower.as_str()) {
-        return Some(build_error_response(id, rd, false, RCODE_REFUSED, question));
+        return Some(build_error_response(
+            id,
+            rd,
+            false,
+            RCODE_REFUSED,
+            question,
+            None,
+            has_edns,
+        ));
     }
 
     if labels.len() == 1 {
-        // Apex query (`mesh.`) → authoritative NODATA.
-        return Some(build_error_response(id, rd, true, RCODE_NOERROR, question));
+        // Apex query (`mesh.`) -> authoritative NODATA (with SOA in authority section).
+        return Some(build_error_response(
+            id,
+            rd,
+            true,
+            RCODE_NOERROR,
+            question,
+            Some(&tld_lower),
+            has_edns,
+        ));
     }
-    if labels.len() > 2 {
-        return Some(build_error_response(id, rd, true, RCODE_NXDOMAIN, question));
-    }
+    let [host, _] = labels.as_slice() else {
+        return Some(build_error_response(
+            id,
+            rd,
+            true,
+            RCODE_NXDOMAIN,
+            question,
+            Some(&tld_lower),
+            has_edns,
+        ));
+    };
 
-    let Some(ip) = catalog.resolve_name(&labels[0]) else {
-        return Some(build_error_response(id, rd, true, RCODE_NXDOMAIN, question));
+    let Some(ip) = catalog.resolve_name(host) else {
+        return Some(build_error_response(
+            id,
+            rd,
+            true,
+            RCODE_NXDOMAIN,
+            question,
+            Some(&tld_lower),
+            has_edns,
+        ));
     };
 
     if qtype == QTYPE_A || qtype == QTYPE_ANY {
@@ -286,10 +415,19 @@ pub fn handle_dns_query(packet: &[u8], tld: &str, catalog: &DnsCatalog) -> Optio
             question,
             QTYPE_A,
             &ip.octets(),
+            has_edns,
         ))
     } else {
-        // Known name, other RR type (e.g. AAAA, HTTPS) → authoritative NODATA.
-        Some(build_error_response(id, rd, true, RCODE_NOERROR, question))
+        // Known name, other RR type (e.g. AAAA, HTTPS) -> authoritative NODATA with SOA.
+        Some(build_error_response(
+            id,
+            rd,
+            true,
+            RCODE_NOERROR,
+            question,
+            Some(&tld_lower),
+            has_edns,
+        ))
     }
 }
 
@@ -332,14 +470,63 @@ fn parse_strict_octet(s: &str) -> Option<u8> {
 }
 
 fn parse_in_addr_arpa(labels: &[String]) -> Option<Ipv4Addr> {
-    if labels.len() != 6 || labels[4] != "in-addr" || labels[5] != "arpa" {
+    let [d, c, b, a, in_addr, arpa] = labels else {
+        return None;
+    };
+    if in_addr != "in-addr" || arpa != "arpa" {
         return None;
     }
-    let d = parse_strict_octet(&labels[0])?;
-    let c = parse_strict_octet(&labels[1])?;
-    let b = parse_strict_octet(&labels[2])?;
-    let a = parse_strict_octet(&labels[3])?;
-    Some(Ipv4Addr::new(a, b, c, d))
+    Some(Ipv4Addr::new(
+        parse_strict_octet(a)?,
+        parse_strict_octet(b)?,
+        parse_strict_octet(c)?,
+        parse_strict_octet(d)?,
+    ))
+}
+
+fn has_edns_opt(additional: &[u8]) -> bool {
+    additional.len() >= 11
+        && additional.first() == Some(&0)
+        && additional.get(1..3) == Some(&QTYPE_OPT.to_be_bytes())
+}
+
+fn append_edns_opt(out: &mut Vec<u8>) {
+    // Root name (0x00), TYPE=OPT(41), CLASS=UDP payload size(1232), TTL=0, RDLEN=0.
+    out.push(0);
+    out.extend_from_slice(&QTYPE_OPT.to_be_bytes());
+    out.extend_from_slice(&(MAX_UDP_DNS_BYTES as u16).to_be_bytes());
+    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&0u16.to_be_bytes());
+}
+
+fn append_negative_soa(out: &mut Vec<u8>, tld: &str) -> bool {
+    if !is_valid_dns_label(tld) {
+        return false;
+    }
+    let tld_bytes = tld.as_bytes();
+    let mut rdata = Vec::with_capacity(64);
+    // MNAME: ns.<tld>.
+    if !encode_dns_name(&mut rdata, "ns", tld) {
+        return false;
+    }
+    // RNAME: hostmaster.<tld>.
+    if !encode_dns_name(&mut rdata, "hostmaster", tld) {
+        return false;
+    }
+    // SERIAL=1, REFRESH=300, RETRY=60, EXPIRE=3600, MINIMUM=DNS_TTL_SECS
+    for val in [1u32, 300, 60, 3600, DNS_TTL_SECS] {
+        rdata.extend_from_slice(&val.to_be_bytes());
+    }
+    // Owner: <tld>.
+    out.push(tld_bytes.len() as u8);
+    out.extend_from_slice(tld_bytes);
+    out.push(0);
+    out.extend_from_slice(&QTYPE_SOA.to_be_bytes());
+    out.extend_from_slice(&QCLASS_IN.to_be_bytes());
+    out.extend_from_slice(&DNS_TTL_SECS.to_be_bytes());
+    out.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+    out.extend_from_slice(&rdata);
+    true
 }
 
 fn is_valid_dns_label(label: &str) -> bool {
@@ -365,34 +552,73 @@ fn encode_dns_name(out: &mut Vec<u8>, host: &str, tld: &str) -> bool {
     true
 }
 
-fn build_header(
+struct DnsHeader {
     id: [u8; 2],
     rd: bool,
     aa: bool,
     rcode: u8,
     qdcount: u16,
     ancount: u16,
-) -> [u8; 12] {
-    let mut flags: u16 = 0x8000 | u16::from(rcode & 0x0f);
-    if aa {
-        flags |= 0x0400;
-    }
-    if rd {
-        flags |= 0x0100;
-    }
-    let mut hdr = [0u8; 12];
-    hdr[0..2].copy_from_slice(&id);
-    hdr[2..4].copy_from_slice(&flags.to_be_bytes());
-    hdr[4..6].copy_from_slice(&qdcount.to_be_bytes());
-    hdr[6..8].copy_from_slice(&ancount.to_be_bytes());
-    hdr
+    nscount: u16,
+    arcount: u16,
 }
 
-fn build_error_response(id: [u8; 2], rd: bool, aa: bool, rcode: u8, question: &[u8]) -> Vec<u8> {
+impl DnsHeader {
+    fn encode(self) -> [u8; 12] {
+        let mut flags: u16 = 0x8000 | u16::from(self.rcode & 0x0f);
+        if self.aa {
+            flags |= 0x0400;
+        }
+        if self.rd {
+            flags |= 0x0100;
+        }
+        let mut hdr = [0u8; 12];
+        hdr[0..2].copy_from_slice(&self.id);
+        hdr[2..4].copy_from_slice(&flags.to_be_bytes());
+        hdr[4..6].copy_from_slice(&self.qdcount.to_be_bytes());
+        hdr[6..8].copy_from_slice(&self.ancount.to_be_bytes());
+        hdr[8..10].copy_from_slice(&self.nscount.to_be_bytes());
+        hdr[10..12].copy_from_slice(&self.arcount.to_be_bytes());
+        hdr
+    }
+}
+
+fn build_error_response(
+    id: [u8; 2],
+    rd: bool,
+    aa: bool,
+    rcode: u8,
+    question: &[u8],
+    soa_tld: Option<&str>,
+    has_edns: bool,
+) -> Vec<u8> {
     let qdcount = u16::from(!question.is_empty());
-    let mut out = Vec::with_capacity(12 + question.len());
-    out.extend_from_slice(&build_header(id, rd, aa, rcode, qdcount, 0));
+    let mut soa_buf = Vec::new();
+    let nscount = match soa_tld {
+        Some(tld) if append_negative_soa(&mut soa_buf, tld) => 1u16,
+        _ => 0u16,
+    };
+    let arcount = u16::from(has_edns);
+    let mut out =
+        Vec::with_capacity(12 + question.len() + soa_buf.len() + if has_edns { 11 } else { 0 });
+    out.extend_from_slice(
+        &DnsHeader {
+            id,
+            rd,
+            aa,
+            rcode,
+            qdcount,
+            ancount: 0,
+            nscount,
+            arcount,
+        }
+        .encode(),
+    );
     out.extend_from_slice(question);
+    out.extend_from_slice(&soa_buf);
+    if has_edns {
+        append_edns_opt(&mut out);
+    }
     out
 }
 
@@ -402,9 +628,24 @@ fn build_answer_response(
     question: &[u8],
     rtype: u16,
     rdata: &[u8],
+    has_edns: bool,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + question.len() + 12 + rdata.len());
-    out.extend_from_slice(&build_header(id, rd, true, RCODE_NOERROR, 1, 1));
+    let arcount = u16::from(has_edns);
+    let mut out =
+        Vec::with_capacity(12 + question.len() + 12 + rdata.len() + if has_edns { 11 } else { 0 });
+    out.extend_from_slice(
+        &DnsHeader {
+            id,
+            rd,
+            aa: true,
+            rcode: RCODE_NOERROR,
+            qdcount: 1,
+            ancount: 1,
+            nscount: 0,
+            arcount,
+        }
+        .encode(),
+    );
     out.extend_from_slice(question);
     // Compressed pointer to QNAME at offset 12 (0xC00C).
     out.extend_from_slice(&[0xc0, 0x0c]);
@@ -414,6 +655,9 @@ fn build_answer_response(
     let rdlen = u16::try_from(rdata.len()).unwrap_or(u16::MAX);
     out.extend_from_slice(&rdlen.to_be_bytes());
     out.extend_from_slice(rdata);
+    if has_edns {
+        append_edns_opt(&mut out);
+    }
     out
 }
 

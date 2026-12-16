@@ -199,9 +199,7 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
 
     let started_at = Instant::now();
     let bg_cancel = CancellationToken::new();
-    let (iroh, et_config, transport, has_relays, bundle_runtime, status_handle) = if node_cfg
-        .is_bundle_mode()
-    {
+    let (iroh, et_config, transport, has_relays, bundle_ctx) = if node_cfg.is_bundle_mode() {
         let store = Arc::new(BundleStore::load(
             node_cfg.admin_pubkey.expect("bundle mode"),
             node_cfg.bundle_path.clone().expect("bundle mode"),
@@ -249,72 +247,6 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
             BundleRuntime::with_dns(local_id, iroh.clone(), store, guard, registry, dns_catalog);
         runtime.spawn_background_tasks(bg_cancel.clone());
 
-        let status_handle = if let Some(ref sock_path) = node_cfg.status_socket_path {
-            let rt = runtime.clone();
-            let cfg_snap = node_cfg.clone();
-            let res_snap = resolved.clone();
-            let server = StatusServer::bind(
-                sock_path.clone(),
-                Arc::new(move || {
-                    let bundle = rt.store().current();
-                    let payload = bundle.payload();
-                    let live: HashMap<_, _> =
-                        rt.registry().live_connections().into_iter().collect();
-                    let peers = payload
-                        .devices
-                        .iter()
-                        .filter(|d| d.endpoint_id != local_id)
-                        .map(|d| match live.get(&d.endpoint_id) {
-                            Some(conn) => PeerStatusEntry::from_connection(
-                                Some(d.name.clone()),
-                                Some(d.ipv4.to_string()),
-                                conn,
-                            ),
-                            None => PeerStatusEntry {
-                                name: Some(d.name.clone()),
-                                endpoint_id: d.endpoint_id.to_string(),
-                                ipv4: Some(d.ipv4.to_string()),
-                                connected: false,
-                                path: "disconnected".to_owned(),
-                                remote_addr: None,
-                                max_datagram: None,
-                            },
-                        })
-                        .collect();
-                    StatusSnapshot {
-                        version: env!("CARGO_PKG_VERSION").to_owned(),
-                        mode: "signed-bundle".to_owned(),
-                        hostname: res_snap.hostname.clone(),
-                        endpoint_id: local_id.to_string(),
-                        virtual_ipv4: res_snap.virtual_ipv4.to_string(),
-                        uptime_secs: started_at.elapsed().as_secs(),
-                        bundle_serial: Some(bundle.serial()),
-                        policy_rules: payload.policy.rules.len(),
-                        dns_listen: cfg_snap.dns_listen_addr.map(|a| a.to_string()),
-                        dns_tld: cfg_snap.dns_tld.clone(),
-                        advertise_routes: res_snap
-                            .advertise_routes
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect(),
-                        peer_routes: res_snap
-                            .peer_routes
-                            .iter()
-                            .map(ToString::to_string)
-                            .collect(),
-                        exit_node: res_snap.enable_exit_node,
-                        using_exit_node: res_snap.exit_node_ip.map(|ip| ip.to_string()),
-                        guard: Some(GuardStatsSnapshot::capture(rt.guard().stats())),
-                        peers,
-                    }
-                }),
-            )?;
-            tracing::info!(socket = %server.socket_path().display(), "status IPC socket ready");
-            Some(server.spawn(bg_cancel.clone()))
-        } else {
-            None
-        };
-
         let transport = build_guarded_external_transport(&iroh, runtime.clone());
         let et_config = node_cfg.to_bundle_easytier_config(local_id, &resolved);
         (
@@ -322,11 +254,12 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
             et_config,
             transport,
             has_relays,
-            Some(runtime),
-            status_handle,
+            Some((runtime, resolved)),
         )
     } else {
-        let virtual_ipv4 = node_cfg.virtual_ipv4.expect("validated static config");
+        let virtual_ipv4 = node_cfg
+            .virtual_ipv4
+            .ok_or_else(|| anyhow::anyhow!("virtual_ipv4 missing in validated static config"))?;
         if let Some(dns_addr) = node_cfg.dns_listen_addr {
             let catalog = DnsCatalogHandle::new(DnsCatalog::from_entries([(
                 node_cfg.hostname.clone(),
@@ -356,7 +289,7 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
             .context("failed to start iroh endpoint")?;
         let transport = build_external_transport(&iroh);
         let et_config = node_cfg.to_easytier_config(local_id);
-        (iroh, et_config, transport, has_relays, None, None)
+        (iroh, et_config, transport, has_relays, None)
     };
 
     if has_relays {
@@ -381,7 +314,112 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         .await
         .context("failed to start EasyTier instance")?;
 
-    if let Some(ref runtime) = bundle_runtime {
+    // Bind status socket AFTER instance.start() succeeds so startup errors
+    // never leave a stale socket on disk. Works in both signed-bundle and static modes.
+    let status_handle = if let Some(ref sock_path) = node_cfg.status_socket_path {
+        let cfg_snap = node_cfg.clone();
+        let provider: easytier_iroh::status::StatusProvider =
+            if let Some((ref rt_ref, ref initial_res)) = bundle_ctx {
+                let rt = rt_ref.clone();
+                let res_snap = initial_res.clone();
+                Arc::new(move || {
+                    let bundle = rt.store().current();
+                    let payload = bundle.payload();
+                    let live: HashMap<_, _> =
+                        rt.registry().live_connections().into_iter().collect();
+                    let local_dev = payload.device_by_id(&local_id);
+                    let hostname = local_dev
+                        .map(|d| d.name.clone())
+                        .unwrap_or_else(|| format!("{} (revoked)", res_snap.hostname));
+                    let virtual_ipv4 = local_dev
+                        .map(|d| format!("{}/{}", d.ipv4, payload.subnet.network_length()))
+                        .unwrap_or_else(|| res_snap.virtual_ipv4.to_string());
+                    let advertise_routes = local_dev
+                        .map(|d| d.advertise_routes.iter().map(ToString::to_string).collect())
+                        .unwrap_or_default();
+                    let peer_routes = if cfg_snap.accept_routes {
+                        payload
+                            .devices
+                            .iter()
+                            .filter(|d| d.endpoint_id != local_id)
+                            .flat_map(|d| d.advertise_routes.iter().map(ToString::to_string))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let exit_node = local_dev.is_some_and(|d| d.exit_node);
+                    let peers = payload
+                        .devices
+                        .iter()
+                        .filter(|d| d.endpoint_id != local_id)
+                        .map(|d| match live.get(&d.endpoint_id) {
+                            Some(conn) => PeerStatusEntry::from_connection(
+                                Some(d.name.clone()),
+                                Some(d.ipv4.to_string()),
+                                conn,
+                            ),
+                            None => PeerStatusEntry {
+                                name: Some(d.name.clone()),
+                                endpoint_id: d.endpoint_id.to_string(),
+                                ipv4: Some(d.ipv4.to_string()),
+                                connected: false,
+                                path: "disconnected".to_owned(),
+                                remote_addr: None,
+                                max_datagram: None,
+                            },
+                        })
+                        .collect();
+                    StatusSnapshot {
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                        mode: "signed-bundle".to_owned(),
+                        hostname,
+                        endpoint_id: local_id.to_string(),
+                        virtual_ipv4,
+                        uptime_secs: started_at.elapsed().as_secs(),
+                        bundle_serial: Some(bundle.serial()),
+                        policy_rules: payload.policy.rules.len(),
+                        dns_listen: cfg_snap.dns_listen_addr.map(|a| a.to_string()),
+                        dns_tld: cfg_snap.dns_tld.clone(),
+                        advertise_routes,
+                        peer_routes,
+                        exit_node,
+                        using_exit_node: res_snap.exit_node_ip.map(|ip| ip.to_string()),
+                        guard: Some(GuardStatsSnapshot::capture(rt.guard().stats())),
+                        peers,
+                    }
+                })
+            } else {
+                let vip_str = cfg_snap
+                    .virtual_ipv4
+                    .map(|v| v.to_string())
+                    .unwrap_or_default();
+                Arc::new(move || StatusSnapshot {
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    mode: "static".to_owned(),
+                    hostname: cfg_snap.hostname.clone(),
+                    endpoint_id: local_id.to_string(),
+                    virtual_ipv4: vip_str.clone(),
+                    uptime_secs: started_at.elapsed().as_secs(),
+                    bundle_serial: None,
+                    policy_rules: 0,
+                    dns_listen: cfg_snap.dns_listen_addr.map(|a| a.to_string()),
+                    dns_tld: cfg_snap.dns_tld.clone(),
+                    advertise_routes: Vec::new(),
+                    peer_routes: Vec::new(),
+                    exit_node: false,
+                    using_exit_node: None,
+                    guard: None,
+                    peers: Vec::new(),
+                })
+            };
+        let server = StatusServer::bind(sock_path.clone(), provider)?;
+        tracing::info!(socket = %server.socket_path().display(), "status IPC socket ready");
+        Some(server.spawn(bg_cancel.clone()))
+    } else {
+        None
+    };
+
+    if let Some((ref runtime, _)) = bundle_ctx {
         runtime.spawn_gossip_to_peers();
     }
 
@@ -390,6 +428,7 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         "irohnet running; press Ctrl-C to stop"
     );
 
+    const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     let endpoint_closed = iroh.endpoint().closed();
     tokio::select! {
         res = wait_for_shutdown_signal() => {
@@ -399,8 +438,8 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
             if let Some(handle) = status_handle {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
             }
-            instance.stop().await;
-            iroh.close().await;
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, instance.stop()).await;
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, iroh.close()).await;
             drop(device_key);
             Ok(())
         }
@@ -410,7 +449,7 @@ async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
             if let Some(handle) = status_handle {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
             }
-            instance.stop().await;
+            let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, instance.stop()).await;
             drop(device_key);
             bail!("iroh QUIC endpoint closed unexpectedly");
         }

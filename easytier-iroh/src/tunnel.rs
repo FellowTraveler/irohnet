@@ -12,7 +12,10 @@ use std::{
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
+
+use bytes::Bytes;
 
 use easytier_core::{
     packet::{ZCPacket, ZCPacketType},
@@ -31,7 +34,7 @@ use url::Url;
 use crate::{
     SCHEME, endpoint_url,
     framing::{
-        CODE_FRAME_VIOLATION, decode_zc_packet, encode_zc_packet, read_stream_frame,
+        CODE_FRAME_VIOLATION, FrameError, decode_zc_packet, encode_zc_packet, read_stream_frame,
         write_stream_frame,
     },
     guard::{GuardDecision, MeshGuard},
@@ -39,6 +42,12 @@ use crate::{
 
 /// Bounded outbound and inbound packet queue depth per connection (spec §6).
 const QUEUE_CAPACITY: usize = 128;
+
+/// Bounded queue for oversized fallback uni-stream frames (decoupled from datagram sends).
+const FALLBACK_QUEUE_CAPACITY: usize = 32;
+
+/// Timeout for opening or writing to the oversized fallback stream.
+const FALLBACK_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Close code used for normal local tunnel teardown.
 const CODE_NORMAL_CLOSE: VarInt = VarInt::from_u32(0);
@@ -104,11 +113,18 @@ impl IrohTunnel {
 
         let (send_tx, send_rx) = mpsc::channel(QUEUE_CAPACITY);
         let (recv_tx, recv_rx) = mpsc::channel(QUEUE_CAPACITY);
+        let (fallback_tx, fallback_rx) = mpsc::channel(FALLBACK_QUEUE_CAPACITY);
 
         tokio::spawn(writer_loop(
             conn.clone(),
             send_rx,
+            fallback_tx,
             mesh_guard.clone(),
+            cancel.clone(),
+        ));
+        tokio::spawn(fallback_writer_loop(
+            conn.clone(),
+            fallback_rx,
             cancel.clone(),
         ));
         tokio::spawn(datagram_reader_loop(
@@ -135,12 +151,21 @@ impl IrohTunnel {
 
 impl Tunnel for IrohTunnel {
     fn split(&self) -> SplitTunnel {
-        let parts = self
-            .parts
-            .lock()
-            .expect("iroh tunnel split lock poisoned")
-            .take()
-            .expect("IrohTunnel::split called more than once");
+        let Some(parts) = self.parts.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            tracing::error!("IrohTunnel::split called more than once; returning closed tunnel");
+            let (send_tx, _send_rx) = mpsc::channel(1);
+            let (_recv_tx, recv_rx) = mpsc::channel(1);
+            return (
+                Box::pin(IrohTunnelStream {
+                    rx: recv_rx,
+                    _guard: self.guard.clone(),
+                }),
+                Box::pin(IrohTunnelSink {
+                    tx: PollSender::new(send_tx),
+                    _guard: self.guard.clone(),
+                }),
+            );
+        };
 
         let stream = IrohTunnelStream {
             rx: parts.recv_rx,
@@ -207,11 +232,11 @@ impl Sink<SinkItem> for IrohTunnelSink {
 async fn writer_loop(
     conn: Connection,
     mut send_rx: mpsc::Receiver<SinkItem>,
+    fallback_tx: mpsc::Sender<Bytes>,
     mesh_guard: Option<Arc<MeshGuard>>,
     cancel: CancellationToken,
 ) {
     let remote = conn.remote_id();
-    let mut fallback_stream: Option<SendStream> = None;
 
     loop {
         let packet = tokio::select! {
@@ -253,10 +278,48 @@ async fn writer_loop(
                 }
                 Err(SendDatagramError::ConnectionLost(err)) => {
                     tracing::debug!(remote = %remote.fmt_short(), %err, "iroh connection lost on datagram send");
+                    cancel.cancel();
                     break;
                 }
             }
         }
+
+        // Non-blocking handoff to fallback uni-stream writer so Ping/Pong datagrams
+        // are never head-of-line blocked behind a stalled stream write.
+        if let Err(err) = fallback_tx.try_send(wire) {
+            match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    tracing::debug!(
+                        remote = %remote.fmt_short(),
+                        "dropping oversized outbound packet: fallback stream queue full"
+                    );
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    cancel.cancel();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+async fn fallback_writer_loop(
+    conn: Connection,
+    mut fallback_rx: mpsc::Receiver<Bytes>,
+    cancel: CancellationToken,
+) {
+    let remote = conn.remote_id();
+    let mut fallback_stream: Option<SendStream> = None;
+
+    loop {
+        let wire = tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            wire = fallback_rx.recv() => match wire {
+                Some(wire) => wire,
+                None => break,
+            },
+        };
 
         let stream = match fallback_stream.as_mut() {
             Some(stream) => stream,
@@ -264,7 +327,7 @@ async fn writer_loop(
                 let open_res = tokio::select! {
                     biased;
                     () = cancel.cancelled() => break,
-                    timed = tokio::time::timeout(std::time::Duration::from_secs(10), conn.open_uni()) => timed,
+                    timed = tokio::time::timeout(FALLBACK_STREAM_TIMEOUT, conn.open_uni()) => timed,
                 };
                 match open_res {
                     Ok(Ok(stream)) => {
@@ -295,7 +358,7 @@ async fn writer_loop(
         let write_res = tokio::select! {
             biased;
             () = cancel.cancelled() => break,
-            timed = tokio::time::timeout(std::time::Duration::from_secs(10), write_stream_frame(stream, &wire)) => timed,
+            timed = tokio::time::timeout(FALLBACK_STREAM_TIMEOUT, write_stream_frame(stream, &wire)) => timed,
         };
         match write_res {
             Ok(Ok(())) => {}
@@ -355,6 +418,7 @@ async fn datagram_reader_loop(
             },
             Err(err) => {
                 if !cancel.is_cancelled() {
+                    cancel.cancel();
                     let _ = recv_tx.try_send(Err(TunnelError::IOError(std::io::Error::other(err))));
                 }
                 break;
@@ -406,6 +470,18 @@ async fn stream_reader_loop(
                     }
                 }
                 Ok(None) => break,
+                Err(FrameError::Io(io_err)) => {
+                    tracing::debug!(
+                        remote = %remote.fmt_short(),
+                        %io_err,
+                        "iroh fallback stream closed"
+                    );
+                    if !cancel.is_cancelled() {
+                        cancel.cancel();
+                        let _ = recv_tx.try_send(Err(TunnelError::IOError(io_err)));
+                    }
+                    return;
+                }
                 Err(err) => {
                     tracing::warn!(
                         remote = %remote.fmt_short(),

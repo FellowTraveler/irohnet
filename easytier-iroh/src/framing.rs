@@ -73,8 +73,10 @@ pub async fn write_stream_frame<W: AsyncWrite + Unpin>(
 ) -> Result<(), FrameError> {
     check_frame_len(payload.len())?;
     let len = u16::try_from(payload.len()).map_err(|_| FrameError::TooLarge(payload.len()))?;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(payload).await?;
+    let mut framed = Vec::with_capacity(2 + payload.len());
+    framed.extend_from_slice(&len.to_be_bytes());
+    framed.extend_from_slice(payload);
+    writer.write_all(&framed).await?;
     Ok(())
 }
 
@@ -87,10 +89,8 @@ pub async fn read_stream_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<Option<BytesMut>, FrameError> {
     let mut len_buf = [0u8; 2];
-    match reader.read(&mut len_buf[..1]).await? {
-        0 => return Ok(None),
-        1 => {}
-        _ => unreachable!("single-byte read returned > 1 byte"),
+    if reader.read(&mut len_buf[..1]).await? == 0 {
+        return Ok(None);
     }
     if let Err(err) = reader.read_exact(&mut len_buf[1..]).await {
         return if err.kind() == std::io::ErrorKind::UnexpectedEof {

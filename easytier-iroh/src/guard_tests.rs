@@ -745,3 +745,38 @@ fn blocks_zero_forward_counter_rpc_relay_and_exit_ssrf_to_private_and_cgnat() {
         );
     }
 }
+
+#[test]
+fn admits_stateful_icmp_frag_needed_for_live_flow_and_blocks_unmatched() {
+    let (_id_a, id_b, g_a, _g_b) = make_pair_guards();
+    let ip_a: Ipv4Addr = "10.77.0.1".parse().unwrap();
+    let ip_b: Ipv4Addr = "10.77.0.2".parse().unwrap();
+
+    // Build an ICMP Type 3 Code 4 (Fragmentation Needed) from B -> A referencing
+    // an original TCP packet A:51000 -> B:22.
+    let inner_tcp = build_ipv4_tcp(ip_a, ip_b, 51000, 22, TCP_FLAG_SYN, 0);
+    let total = 20 + 8 + 28;
+    let mut frag_needed = vec![0u8; total];
+    frag_needed[0] = 0x45;
+    frag_needed[2..4].copy_from_slice(&(total as u16).to_be_bytes());
+    frag_needed[8] = 64;
+    frag_needed[9] = IP_PROTO_ICMP;
+    frag_needed[12..16].copy_from_slice(&ip_b.octets());
+    frag_needed[16..20].copy_from_slice(&ip_a.octets());
+    frag_needed[20] = 3; // Destination Unreachable
+    frag_needed[21] = 4; // Fragmentation Needed
+    frag_needed[26..28].copy_from_slice(&1120u16.to_be_bytes()); // Next-Hop MTU
+    frag_needed[28..56].copy_from_slice(&inner_tcp[..28]);
+    let pmtud_pkt = wrap_zc(PacketType::Data, &frag_needed);
+
+    // Before flow exists, PMTUD error must fail closed.
+    assert_eq!(
+        g_a.check_ingress(id_b, &pmtud_pkt),
+        GuardDecision::Deny(GuardDropReason::PolicyDenied)
+    );
+
+    // Once A initiates TCP A:51000 -> B:22, PMTUD error for that live flow is admitted.
+    let syn = wrap_zc(PacketType::Data, &inner_tcp);
+    assert_eq!(g_a.check_egress(id_b, &syn), GuardDecision::Allow);
+    assert_eq!(g_a.check_ingress(id_b, &pmtud_pkt), GuardDecision::Allow);
+}

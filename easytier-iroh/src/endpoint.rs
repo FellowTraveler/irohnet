@@ -12,10 +12,11 @@ use std::{
 };
 
 use anyhow::{Context as _, ensure};
+use arc_swap::ArcSwap;
 use cidr::IpCidr;
 use iroh::{
-    Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayProtocolVersion, RelayUrl,
-    SecretKey, TransportAddr,
+    Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayProtocolVersion,
+    RelayUrl, SecretKey, TransportAddr,
     address_lookup::memory::MemoryLookup,
     endpoint::{QuicTransportConfig, VarInt, presets},
 };
@@ -82,6 +83,7 @@ pub struct IrohEndpoint {
     allowlist: PeerAllowlist,
     relay_urls: Arc<Mutex<Vec<RelayUrl>>>,
     known_peers: Arc<Mutex<HashSet<EndpointId>>>,
+    excluded_cidrs: Arc<ArcSwap<Vec<IpCidr>>>,
 }
 
 impl IrohEndpoint {
@@ -138,6 +140,8 @@ impl IrohEndpoint {
             .datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_BYTES))
             .build();
 
+        let excluded_cidrs = Arc::new(ArcSwap::from_pointee(config.excluded_cidrs));
+
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(config.secret_key)
             .relay_mode(relay_mode)
@@ -145,7 +149,9 @@ impl IrohEndpoint {
             .address_lookup(lookup.clone())
             .hooks(allowlist.clone())
             .transport_config(transport_config)
-            .path_selector(Arc::new(MeshPathSelector::new(config.excluded_cidrs)));
+            .path_selector(Arc::new(MeshPathSelector::from_shared(
+                excluded_cidrs.clone(),
+            )));
 
         if config.require_relay_v3 {
             builder = builder.min_relay_protocol_version(RelayProtocolVersion::V3);
@@ -171,6 +177,7 @@ impl IrohEndpoint {
             allowlist,
             relay_urls: Arc::new(Mutex::new(config.relay_urls)),
             known_peers: Arc::new(Mutex::new(initial_peers)),
+            excluded_cidrs,
         })
     }
 
@@ -194,28 +201,53 @@ impl IrohEndpoint {
         &self.lookup
     }
 
+    /// Atomically updates the excluded virtual subnets used by [`MeshPathSelector`].
+    pub fn update_excluded_cidrs(&self, cidrs: Vec<IpCidr>) {
+        self.excluded_cidrs.store(Arc::new(cidrs));
+    }
+
     /// Updates a peer's addressing hints (combining `direct_addrs` with the
     /// endpoint's configured `relay_urls`).
     pub fn set_peer_addrs(&self, id: EndpointId, direct_addrs: &[SocketAddr]) {
         let relays = self
             .relay_urls
             .lock()
-            .expect("relay_urls lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .clone();
         seed_peer_lookup(&self.lookup, id, &relays, direct_addrs);
         self.known_peers
             .lock()
-            .expect("known_peers lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .insert(id);
     }
 
-    /// Refreshes addressing hints in `MemoryLookup` from an updated signed
-    /// bundle's relay URLs and member peer hints, pruning removed/revoked peers.
+    /// Refreshes addressing hints in `MemoryLookup` and hot-updates the live
+    /// `iroh::Endpoint` `RelayMap` when `relay_urls` change, pruning removed peers.
     pub fn sync_peers(&self, relay_urls: &[RelayUrl], peers: &[PeerHint]) {
-        {
-            let mut guard = self.relay_urls.lock().expect("relay_urls lock poisoned");
+        let prev_relays: HashSet<RelayUrl> = {
+            let mut guard = self.relay_urls.lock().unwrap_or_else(|e| e.into_inner());
+            let prev = guard.iter().cloned().collect();
             *guard = relay_urls.to_vec();
+            prev
+        };
+        let next_relays: HashSet<RelayUrl> = relay_urls.iter().cloned().collect();
+        if prev_relays != next_relays
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let ep = self.endpoint.clone();
+            let to_add: Vec<RelayUrl> = next_relays.difference(&prev_relays).cloned().collect();
+            let to_remove: Vec<RelayUrl> = prev_relays.difference(&next_relays).cloned().collect();
+            handle.spawn(async move {
+                for url in to_add {
+                    let cfg = Arc::new(RelayConfig::from(url.clone()));
+                    ep.insert_relay(url, cfg).await;
+                }
+                for url in to_remove {
+                    ep.remove_relay(&url).await;
+                }
+            });
         }
+
         let local_id = self.id();
         let mut next_peers = HashSet::new();
         for peer in peers {
@@ -224,7 +256,7 @@ impl IrohEndpoint {
                 next_peers.insert(peer.id);
             }
         }
-        let mut known = self.known_peers.lock().expect("known_peers lock poisoned");
+        let mut known = self.known_peers.lock().unwrap_or_else(|e| e.into_inner());
         for removed in known.difference(&next_peers) {
             self.lookup.remove_endpoint_info(*removed);
         }

@@ -21,6 +21,9 @@ pub const CODE_PEER_REVOKED: VarInt = VarInt::from_u32(0x1003);
 
 const REASON_PEER_REVOKED: &[u8] = b"peer revoked";
 
+/// Maximum concurrent active connections retained per allowed peer.
+const MAX_CONNS_PER_PEER: usize = 4;
+
 /// Thread-safe tracker of live peer QUIC connections.
 #[derive(Debug, Default)]
 pub struct ConnectionRegistry {
@@ -49,20 +52,28 @@ impl ConnectionRegistry {
     /// if the coupled [`PeerAllowlist`] no longer admits the remote peer.
     pub fn register(&self, conn: Connection) -> bool {
         let remote = conn.remote_id();
-        let mut map = self
-            .conns
-            .lock()
-            .expect("connection registry lock poisoned");
-        if let Some(ref allowlist) = self.allowlist
-            && !allowlist.is_allowed(&remote)
+        let mut evicted = Vec::new();
         {
-            drop(map);
-            conn.close(CODE_PEER_REVOKED, REASON_PEER_REVOKED);
-            return false;
+            let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref allowlist) = self.allowlist
+                && !allowlist.is_allowed(&remote)
+            {
+                drop(map);
+                conn.close(CODE_PEER_REVOKED, REASON_PEER_REVOKED);
+                return false;
+            }
+            let list = map.entry(remote).or_default();
+            list.retain(|existing| existing.close_reason().is_none());
+            while list.len() >= MAX_CONNS_PER_PEER {
+                evicted.push(list.remove(0));
+            }
+            list.push(conn);
         }
-        let list = map.entry(remote).or_default();
-        list.retain(|existing| existing.close_reason().is_none());
-        list.push(conn);
+        for old in evicted {
+            if old.close_reason().is_none() {
+                old.close(VarInt::from_u32(0), b"superseded by newer connection");
+            }
+        }
         true
     }
 
@@ -71,7 +82,7 @@ impl ConnectionRegistry {
         let removed = self
             .conns
             .lock()
-            .expect("connection registry lock poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .remove(peer)
             .unwrap_or_default();
         close_connections(removed, REASON_PEER_REVOKED)
@@ -82,10 +93,7 @@ impl ConnectionRegistry {
     pub fn retain_allowed(&self, allowed: &HashSet<EndpointId>) -> usize {
         let mut to_close = Vec::new();
         {
-            let mut map = self
-                .conns
-                .lock()
-                .expect("connection registry lock poisoned");
+            let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
             map.retain(|id, conns| {
                 if allowed.contains(id) {
                     conns.retain(|c| c.close_reason().is_none());
@@ -102,10 +110,7 @@ impl ConnectionRegistry {
     /// Closes every tracked connection (used when the local device is revoked).
     pub fn close_all(&self, reason: &[u8]) -> usize {
         let drained: Vec<Connection> = {
-            let mut map = self
-                .conns
-                .lock()
-                .expect("connection registry lock poisoned");
+            let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().flat_map(|(_, conns)| conns).collect()
         };
         close_connections(drained, reason)
@@ -113,10 +118,7 @@ impl ConnectionRegistry {
 
     /// Returns the number of currently open tracked connections.
     pub fn active_count(&self) -> usize {
-        let mut map = self
-            .conns
-            .lock()
-            .expect("connection registry lock poisoned");
+        let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, conns| {
             conns.retain(|c| c.close_reason().is_none());
             !conns.is_empty()
@@ -124,20 +126,37 @@ impl ConnectionRegistry {
         map.values().map(Vec::len).sum()
     }
 
-    /// Returns a snapshot of currently open tracked connections (preferring the
-    /// most recently registered open handle per peer).
+    /// Returns a snapshot of currently open tracked connections, preferring the
+    /// best active handle per peer (`direct` > `relayed` > `connecting`).
     pub fn live_connections(&self) -> Vec<(EndpointId, Connection)> {
-        let mut map = self
-            .conns
-            .lock()
-            .expect("connection registry lock poisoned");
+        let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         map.retain(|_, conns| {
             conns.retain(|c| c.close_reason().is_none());
             !conns.is_empty()
         });
         map.iter()
-            .filter_map(|(&id, conns)| conns.last().cloned().map(|c| (id, c)))
+            .filter_map(|(&id, conns)| {
+                conns
+                    .iter()
+                    .max_by_key(|c| conn_path_rank(c))
+                    .cloned()
+                    .map(|c| (id, c))
+            })
             .collect()
+    }
+}
+
+fn conn_path_rank(conn: &Connection) -> u8 {
+    let paths = conn.paths();
+    let Some(selected) = paths.iter().find(|p| p.is_selected()) else {
+        return 0;
+    };
+    if selected.is_ip() {
+        2
+    } else if selected.is_relay() {
+        1
+    } else {
+        0
     }
 }
 

@@ -1,6 +1,6 @@
 //! Outbound [`ExternalTunnelConnector`] for dialling `iroh://<endpoint-id>`.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context as _, ensure};
 use async_trait::async_trait;
@@ -43,10 +43,18 @@ impl IrohConnector {
     }
 }
 
+/// Default connect timeout budget for `iroh://` dials (covers relay setup,
+/// QUIC + PQ TLS 1.3 handshake, and EasyTier peer handshake).
+pub const IROH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
 #[async_trait]
 impl ExternalTunnelConnector for IrohConnector {
     fn supports_scheme(&self, scheme: &str) -> bool {
         scheme == SCHEME
+    }
+
+    fn connect_timeout(&self, scheme: &str) -> Option<Duration> {
+        (scheme == SCHEME).then_some(IROH_CONNECT_TIMEOUT)
     }
 
     async fn connect(&self, url: &Url) -> anyhow::Result<Box<dyn Tunnel>> {
@@ -56,11 +64,13 @@ impl ExternalTunnelConnector for IrohConnector {
             "refusing to dial own iroh endpoint ID {remote_id}"
         );
 
-        let conn = self
-            .endpoint
-            .connect(remote_id, PEER_ALPN)
-            .await
-            .with_context(|| format!("failed to connect to iroh peer {url}"))?;
+        let conn = tokio::time::timeout(
+            IROH_CONNECT_TIMEOUT,
+            self.endpoint.connect(remote_id, PEER_ALPN),
+        )
+        .await
+        .with_context(|| format!("timed out connecting to iroh peer {url}"))?
+        .with_context(|| format!("failed to connect to iroh peer {url}"))?;
 
         if let Some(ref reg) = self.registry {
             ensure!(

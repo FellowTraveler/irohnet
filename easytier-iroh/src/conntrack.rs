@@ -3,11 +3,11 @@
 //! When policy allows `A -> B:22` (and not `B -> A:*`), both nodes track the
 //! active flow so return packets (`B:22 -> A:<ephemeral>`) pass the guard
 //! without requiring permissive reverse rules. Entries expire by protocol TTL,
-//! are fenced by policy serial, enforce per-peer quotas so one peer cannot
-//! evict another peer's flows, and bound reply-only lifetime.
+//! are fenced by policy serial, shard per peer for O(1) amortized quota
+//! eviction without scanning other peers' flows, and bound reply-only lifetime.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::Ipv4Addr,
     time::{Duration, Instant},
 };
@@ -25,7 +25,10 @@ pub const DEFAULT_MAX_ENTRIES_PER_PEER: usize = 512;
 /// Idle timeout for tracked TCP flows.
 pub const TCP_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Shortened timeout once a TCP FIN or RST has been observed.
+/// Half-close timeout after a single TCP `FIN` is observed.
+pub const TCP_FIN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Shortened timeout once a TCP `RST` (or closing signal) has been observed.
 pub const TCP_CLOSING_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Idle timeout for tracked UDP flows.
@@ -34,10 +37,32 @@ pub const UDP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Idle timeout for tracked ICMP echo request/reply flows.
 pub const ICMP_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Maximum duration responder-only packets can keep a flow alive after the last
-/// initiator packet (prevents a compromised responder from holding a dead pinhole
-/// open indefinitely while allowing live bidirectional TCP ACKs to refresh normally).
+/// Maximum duration responder-only packets can extend a flow past the last
+/// initiator packet (capped by each protocol's native timeout so ICMP is never
+/// extended past `ICMP_TIMEOUT`).
 pub const MAX_REPLY_ONLY_EXTENSION: Duration = Duration::from_secs(60);
+
+/// How a TCP packet affects flow closing state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpCloseState {
+    Open,
+    Fin,
+    Rst,
+}
+
+impl TcpCloseState {
+    fn from_bool(is_closing: bool) -> Self {
+        if is_closing { Self::Rst } else { Self::Open }
+    }
+
+    fn timeout(self) -> Option<Duration> {
+        match self {
+            Self::Open => None,
+            Self::Fin => Some(TCP_FIN_TIMEOUT),
+            Self::Rst => Some(TCP_CLOSING_TIMEOUT),
+        }
+    }
+}
 
 /// Which side initiated the policy-permitted flow.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,17 +91,84 @@ pub struct FlowKey {
 struct FlowState {
     expires_at: Instant,
     last_initiator_activity: Instant,
-    closing: bool,
+    close_state: TcpCloseState,
+    generation: u64,
 }
 
-/// Bounded, expiring, policy-serial-fenced connection tracking table.
+#[derive(Debug, Default)]
+struct PeerTable {
+    entries: HashMap<FlowKey, FlowState>,
+    order: VecDeque<(FlowKey, u64)>,
+}
+
+impl PeerTable {
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn pop_oldest_live(&mut self) -> Option<FlowKey> {
+        while let Some((key, epoch)) = self.order.pop_front() {
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|st| st.generation == epoch)
+            {
+                self.entries.remove(&key);
+                return Some(key);
+            }
+        }
+        if let Some(oldest) = self
+            .entries
+            .iter()
+            .min_by_key(|(_, st)| st.expires_at)
+            .map(|(k, _)| *k)
+        {
+            self.entries.remove(&oldest);
+            return Some(oldest);
+        }
+        None
+    }
+
+    fn prune_expired_head(&mut self, now: Instant) -> usize {
+        let mut removed = 0usize;
+        while let Some(&(key, epoch)) = self.order.front() {
+            match self.entries.get(&key) {
+                Some(st) if st.generation == epoch && st.expires_at <= now => {
+                    self.order.pop_front();
+                    self.entries.remove(&key);
+                    removed += 1;
+                }
+                Some(st) if st.generation != epoch => {
+                    self.order.pop_front();
+                }
+                None => {
+                    self.order.pop_front();
+                }
+                Some(_) => break,
+            }
+        }
+        removed
+    }
+
+    fn push_order(&mut self, key: FlowKey, generation: u64) {
+        self.order.push_back((key, generation));
+        // Compact stale queue entries if tombstones ever exceed 4x live entries.
+        if self.order.len() > self.entries.len().saturating_mul(4).max(64) {
+            self.order
+                .retain(|(k, g)| self.entries.get(k).is_some_and(|st| st.generation == *g));
+        }
+    }
+}
+
+/// Bounded, expiring, policy-serial-fenced, per-peer-sharded connection tracker.
 #[derive(Debug)]
 pub struct Conntrack {
     max_entries: usize,
     max_entries_per_peer: usize,
     policy_serial: u64,
-    entries: HashMap<FlowKey, FlowState>,
-    peer_counts: HashMap<EndpointId, usize>,
+    total_entries: usize,
+    next_gen: u64,
+    peers: HashMap<EndpointId, PeerTable>,
 }
 
 impl Default for Conntrack {
@@ -98,21 +190,22 @@ impl Conntrack {
             max_entries,
             max_entries_per_peer,
             policy_serial: 0,
-            entries: HashMap::new(),
-            peer_counts: HashMap::new(),
+            total_entries: 0,
+            next_gen: 1,
+            peers: HashMap::new(),
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.total_entries
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.total_entries == 0
     }
 
     pub fn peer_len(&self, peer: &EndpointId) -> usize {
-        self.peer_counts.get(peer).copied().unwrap_or(0)
+        self.peers.get(peer).map_or(0, PeerTable::len)
     }
 
     pub fn policy_serial(&self) -> u64 {
@@ -122,7 +215,7 @@ impl Conntrack {
     /// Inserts or refreshes a flow permitted by policy (un-fenced convenience wrapper).
     pub fn record(&mut self, key: FlowKey, now: Instant) {
         let serial = self.policy_serial;
-        self.record_for_serial(serial, key, now, false);
+        self.record_for_serial_detailed(serial, key, now, false, TcpCloseState::Open);
     }
 
     /// Inserts or refreshes a flow only if `serial >= self.policy_serial`.
@@ -134,60 +227,84 @@ impl Conntrack {
         now: Instant,
         is_closing: bool,
     ) -> bool {
+        self.record_for_serial_detailed(
+            serial,
+            key,
+            now,
+            false,
+            TcpCloseState::from_bool(is_closing),
+        )
+    }
+
+    /// Detailed flow insertion/refresh handling pure TCP `SYN` 5-tuple reuse and
+    /// separate `FIN` (half-close) vs `RST` timeouts.
+    pub fn record_for_serial_detailed(
+        &mut self,
+        serial: u64,
+        key: FlowKey,
+        now: Instant,
+        is_pure_syn: bool,
+        close_state: TcpCloseState,
+    ) -> bool {
         if serial < self.policy_serial {
             return false;
         }
-        let ttl = if is_closing {
-            TCP_CLOSING_TIMEOUT
-        } else {
-            timeout_for(key.proto)
-        };
+        let ttl = close_state
+            .timeout()
+            .unwrap_or_else(|| timeout_for(key.proto));
         let expires_at = now + ttl;
+        let epoch = self.alloc_gen();
 
-        if let Some(slot) = self.entries.get_mut(&key) {
-            slot.last_initiator_activity = now;
-            if is_closing {
-                slot.closing = true;
-                slot.expires_at = slot.expires_at.min(now + TCP_CLOSING_TIMEOUT);
-            } else if !slot.closing {
+        if let Some(table) = self.peers.get_mut(&key.peer)
+            && let Some(slot) = table.entries.get_mut(&key)
+        {
+            if slot.expires_at <= now || is_pure_syn {
+                // Expired slot or fresh TCP SYN reusing a 5-tuple: reset completely.
+                slot.last_initiator_activity = now;
+                slot.close_state = close_state;
                 slot.expires_at = expires_at;
+                slot.generation = epoch;
+                table.push_order(key, epoch);
+                return true;
             }
+            slot.last_initiator_activity = now;
+            apply_close_transition(slot, close_state, now, expires_at);
+            slot.generation = epoch;
+            table.push_order(key, epoch);
             return true;
         }
 
-        // Enforce per-peer quota first so one peer can never evict another peer's flows.
-        let peer_count = self.peer_counts.get(&key.peer).copied().unwrap_or(0);
-        if peer_count >= self.max_entries_per_peer {
-            self.evict_expired_for_peer(&key.peer, now);
-            let peer_count_after = self.peer_counts.get(&key.peer).copied().unwrap_or(0);
-            if peer_count_after >= self.max_entries_per_peer {
-                self.evict_oldest_for_peer(&key.peer);
+        // Enforce per-peer quota in O(1) amortized time without scanning other peers.
+        if let Some(table) = self.peers.get_mut(&key.peer)
+            && table.len() >= self.max_entries_per_peer
+        {
+            let pruned = table.prune_expired_head(now);
+            self.total_entries = self.total_entries.saturating_sub(pruned);
+            if table.len() >= self.max_entries_per_peer && table.pop_oldest_live().is_some() {
+                self.total_entries = self.total_entries.saturating_sub(1);
             }
         }
 
         // Enforce global table bound.
-        if self.entries.len() >= self.max_entries {
+        if self.total_entries >= self.max_entries {
             self.evict_expired(now);
         }
-        if self.entries.len() >= self.max_entries
-            && let Some(oldest_key) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, st)| st.expires_at)
-                .map(|(k, _)| *k)
-        {
-            self.remove_key(&oldest_key);
+        if self.total_entries >= self.max_entries {
+            self.evict_global_oldest();
         }
 
-        self.entries.insert(
+        let table = self.peers.entry(key.peer).or_default();
+        table.entries.insert(
             key,
             FlowState {
                 expires_at,
                 last_initiator_activity: now,
-                closing: is_closing,
+                close_state,
+                generation: epoch,
             },
         );
-        *self.peer_counts.entry(key.peer).or_insert(0) += 1;
+        table.push_order(key, epoch);
+        self.total_entries += 1;
         true
     }
 
@@ -199,30 +316,51 @@ impl Conntrack {
         now: Instant,
         is_closing: bool,
     ) -> bool {
+        self.refresh_existing_initiator_detailed(
+            serial,
+            key,
+            now,
+            TcpCloseState::from_bool(is_closing),
+        )
+    }
+
+    /// Refreshes an existing initiator flow with explicit `TcpCloseState`.
+    pub fn refresh_existing_initiator_detailed(
+        &mut self,
+        serial: u64,
+        key: &FlowKey,
+        now: Instant,
+        close_state: TcpCloseState,
+    ) -> bool {
         if serial < self.policy_serial {
             return false;
         }
-        let Some(state) = self.entries.get_mut(key) else {
+        let epoch = self.alloc_gen();
+        let Some(table) = self.peers.get_mut(&key.peer) else {
+            return false;
+        };
+        let Some(state) = table.entries.get_mut(key) else {
             return false;
         };
         if state.expires_at <= now {
-            self.remove_key(key);
+            table.entries.remove(key);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            if table.entries.is_empty() {
+                self.peers.remove(&key.peer);
+            }
             return false;
         }
         state.last_initiator_activity = now;
-        if is_closing {
-            state.closing = true;
-            state.expires_at = state.expires_at.min(now + TCP_CLOSING_TIMEOUT);
-        } else if !state.closing {
-            state.expires_at = now + timeout_for(key.proto);
-        }
+        apply_close_transition(state, close_state, now, now + timeout_for(key.proto));
+        state.generation = epoch;
+        table.push_order(*key, epoch);
         true
     }
 
     /// Returns `true` (and refreshes TTL) if `key` matches a live tracked flow.
     pub fn check_and_refresh(&mut self, key: &FlowKey, now: Instant) -> bool {
         let serial = self.policy_serial;
-        self.check_and_refresh_for_serial(serial, key, now, false)
+        self.check_and_refresh_for_serial_detailed(serial, key, now, TcpCloseState::Open)
     }
 
     /// Returns `true` if `key` matches a live tracked flow and `serial >= self.policy_serial`.
@@ -233,90 +371,167 @@ impl Conntrack {
         now: Instant,
         is_closing: bool,
     ) -> bool {
+        self.check_and_refresh_for_serial_detailed(
+            serial,
+            key,
+            now,
+            TcpCloseState::from_bool(is_closing),
+        )
+    }
+
+    /// Detailed reply check separating `FIN` half-close from `RST` teardown and
+    /// bounding responder-only lifetime cleanly per protocol.
+    pub fn check_and_refresh_for_serial_detailed(
+        &mut self,
+        serial: u64,
+        key: &FlowKey,
+        now: Instant,
+        close_state: TcpCloseState,
+    ) -> bool {
         if serial < self.policy_serial {
             return false;
         }
-        let Some(state) = self.entries.get_mut(key) else {
+        let Some(table) = self.peers.get_mut(&key.peer) else {
+            return false;
+        };
+        let Some(state) = table.entries.get_mut(key) else {
             return false;
         };
         if state.expires_at <= now {
-            self.remove_key(key);
+            table.entries.remove(key);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            if table.entries.is_empty() {
+                self.peers.remove(&key.peer);
+            }
             return false;
         }
-        if is_closing {
-            state.closing = true;
-            state.expires_at = state.expires_at.min(now + TCP_CLOSING_TIMEOUT);
-        } else if !state.closing {
-            let max_reply_cap = state.last_initiator_activity
-                + timeout_for(key.proto).max(MAX_REPLY_ONLY_EXTENSION);
-            let desired = now + timeout_for(key.proto);
-            state.expires_at = desired.min(max_reply_cap);
+        match close_state {
+            TcpCloseState::Rst => {
+                state.close_state = TcpCloseState::Rst;
+                state.expires_at = state.expires_at.min(now + TCP_CLOSING_TIMEOUT);
+            }
+            TcpCloseState::Fin => {
+                if state.close_state == TcpCloseState::Open {
+                    state.close_state = TcpCloseState::Fin;
+                    state.expires_at = state.expires_at.min(now + TCP_FIN_TIMEOUT);
+                }
+            }
+            TcpCloseState::Open => {
+                if state.close_state == TcpCloseState::Open {
+                    // Responder traffic may keep a flow alive up to the protocol's
+                    // idle timeout (bounded by MAX_REPLY_ONLY_EXTENSION past the
+                    // protocol timeout on TCP, never exceeding ICMP_TIMEOUT on ICMP).
+                    let proto_ttl = timeout_for(key.proto);
+                    let cap_window = if key.proto == IpProto::Tcp {
+                        proto_ttl + MAX_REPLY_ONLY_EXTENSION
+                    } else {
+                        proto_ttl.min(MAX_REPLY_ONLY_EXTENSION)
+                    };
+                    let max_reply_cap = state.last_initiator_activity + cap_window;
+                    let desired =
+                        (now + proto_ttl.min(MAX_REPLY_ONLY_EXTENSION)).min(max_reply_cap);
+                    state.expires_at = state.expires_at.max(desired).min(max_reply_cap);
+                }
+            }
         }
         true
     }
 
+    /// Read-only lookup checking whether `key` is currently live (used for PMTUD ICMP).
+    pub fn contains_live(&self, serial: u64, key: &FlowKey, now: Instant) -> bool {
+        if serial < self.policy_serial {
+            return false;
+        }
+        self.peers
+            .get(&key.peer)
+            .and_then(|table| table.entries.get(key))
+            .is_some_and(|st| st.expires_at > now)
+    }
+
     /// Removes all tracked flows associated with `peer` (for revocation).
     pub fn remove_peer(&mut self, peer: &EndpointId) {
-        self.entries.retain(|key, _| &key.peer != peer);
-        self.peer_counts.remove(peer);
+        if let Some(removed) = self.peers.remove(peer) {
+            self.total_entries = self.total_entries.saturating_sub(removed.len());
+        }
     }
 
-    /// Clears all tracked flows (called when a new signed bundle changes policy).
+    /// Clears all tracked flows (called on policy updates).
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.peer_counts.clear();
+        self.peers.clear();
+        self.total_entries = 0;
     }
 
-    /// Advances the policy serial fence and clears all tracked flows atomically.
-    pub fn clear_for_serial(&mut self, new_serial: u64) {
-        if new_serial > self.policy_serial {
-            self.policy_serial = new_serial;
+    /// Advances the policy-serial fence and clears all tracked flows so concurrent
+    /// packets evaluated against an older policy snapshot cannot repopulate conntrack.
+    pub fn clear_for_serial(&mut self, next_serial: u64) {
+        if next_serial > self.policy_serial {
+            self.policy_serial = next_serial;
         }
         self.clear();
     }
 
-    fn remove_key(&mut self, key: &FlowKey) {
-        if self.entries.remove(key).is_some()
-            && let Some(cnt) = self.peer_counts.get_mut(&key.peer)
-        {
-            *cnt = cnt.saturating_sub(1);
-            if *cnt == 0 {
-                self.peer_counts.remove(&key.peer);
-            }
-        }
+    fn alloc_gen(&mut self) -> u64 {
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        g
     }
 
     fn evict_expired(&mut self, now: Instant) {
-        let expired: Vec<FlowKey> = self
-            .entries
-            .iter()
-            .filter_map(|(k, st)| (st.expires_at <= now).then_some(*k))
-            .collect();
-        for key in expired {
-            self.remove_key(&key);
-        }
+        let mut removed = 0usize;
+        self.peers.retain(|_, table| {
+            let before = table.entries.len();
+            table.entries.retain(|_, st| st.expires_at > now);
+            removed += before - table.entries.len();
+            !table.entries.is_empty()
+        });
+        self.total_entries = self.total_entries.saturating_sub(removed);
     }
 
-    fn evict_expired_for_peer(&mut self, peer: &EndpointId, now: Instant) {
-        let expired: Vec<FlowKey> = self
-            .entries
+    fn evict_global_oldest(&mut self) {
+        let oldest = self
+            .peers
             .iter()
-            .filter_map(|(k, st)| (&k.peer == peer && st.expires_at <= now).then_some(*k))
-            .collect();
-        for key in expired {
-            self.remove_key(&key);
-        }
-    }
-
-    fn evict_oldest_for_peer(&mut self, peer: &EndpointId) {
-        if let Some(oldest_key) = self
-            .entries
-            .iter()
-            .filter(|(k, _)| &k.peer == peer)
-            .min_by_key(|(_, st)| st.expires_at)
-            .map(|(k, _)| *k)
+            .filter_map(|(&peer, table)| {
+                table
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, st)| st.expires_at)
+                    .map(|(&k, st)| (peer, k, st.expires_at))
+            })
+            .min_by_key(|(_, _, exp)| *exp);
+        if let Some((peer, key, _)) = oldest
+            && let Some(table) = self.peers.get_mut(&peer)
+            && table.entries.remove(&key).is_some()
         {
-            self.remove_key(&oldest_key);
+            self.total_entries = self.total_entries.saturating_sub(1);
+            if table.entries.is_empty() {
+                self.peers.remove(&peer);
+            }
+        }
+    }
+}
+
+fn apply_close_transition(
+    slot: &mut FlowState,
+    close_state: TcpCloseState,
+    now: Instant,
+    open_expires_at: Instant,
+) {
+    match close_state {
+        TcpCloseState::Rst => {
+            slot.close_state = TcpCloseState::Rst;
+            slot.expires_at = slot.expires_at.min(now + TCP_CLOSING_TIMEOUT);
+        }
+        TcpCloseState::Fin => {
+            if slot.close_state == TcpCloseState::Open {
+                slot.close_state = TcpCloseState::Fin;
+                slot.expires_at = slot.expires_at.min(now + TCP_FIN_TIMEOUT);
+            }
+        }
+        TcpCloseState::Open => {
+            if slot.close_state == TcpCloseState::Open {
+                slot.expires_at = open_expires_at;
+            }
         }
     }
 }
@@ -330,110 +545,5 @@ fn timeout_for(proto: IpProto) -> Duration {
 }
 
 #[cfg(test)]
-mod tests {
-    use iroh::SecretKey;
-
-    use super::*;
-
-    fn sample_key(peer: EndpointId, local_port: u16, proto: IpProto) -> FlowKey {
-        FlowKey {
-            peer,
-            proto,
-            local_ip: "10.77.0.1".parse().unwrap(),
-            remote_ip: "10.77.0.2".parse().unwrap(),
-            local_port,
-            remote_port: 22,
-            direction: FlowDirection::Outbound,
-        }
-    }
-
-    #[test]
-    fn tracks_refreshes_and_expires_flows() {
-        let peer = SecretKey::generate().public();
-        let mut ct = Conntrack::with_capacity(8);
-        let t0 = Instant::now();
-        let key = sample_key(peer, 50000, IpProto::Udp);
-
-        assert!(!ct.check_and_refresh(&key, t0));
-        ct.record(key, t0);
-        assert!(ct.check_and_refresh(&key, t0 + Duration::from_secs(30)));
-        // Initiator refreshes at t0+35, extending cap to t0+95.
-        assert!(ct.refresh_existing_initiator(0, &key, t0 + Duration::from_secs(35), false));
-        assert!(ct.check_and_refresh(&key, t0 + Duration::from_secs(80)));
-        // Expired after cap (t0+95).
-        assert!(!ct.check_and_refresh(&key, t0 + Duration::from_secs(96)));
-        assert!(ct.is_empty());
-    }
-
-    #[test]
-    fn enforces_strict_capacity_bound_and_peer_removal() {
-        let peer_a = SecretKey::generate().public();
-        let peer_b = SecretKey::generate().public();
-        let mut ct = Conntrack::with_capacity(2);
-        let t0 = Instant::now();
-
-        let k1 = sample_key(peer_a, 1001, IpProto::Tcp);
-        let k2 = sample_key(peer_b, 1002, IpProto::Tcp);
-        let k3 = sample_key(peer_b, 1003, IpProto::Tcp);
-
-        ct.record(k1, t0);
-        ct.record(k2, t0 + Duration::from_secs(1));
-        assert_eq!(ct.len(), 2);
-
-        // Inserting k3 must evict k1 (earliest expiry) and stay at capacity 2.
-        ct.record(k3, t0 + Duration::from_secs(2));
-        assert_eq!(ct.len(), 2);
-        assert!(!ct.check_and_refresh(&k1, t0 + Duration::from_secs(3)));
-        assert!(ct.check_and_refresh(&k2, t0 + Duration::from_secs(3)));
-        assert!(ct.check_and_refresh(&k3, t0 + Duration::from_secs(3)));
-
-        ct.remove_peer(&peer_b);
-        assert!(ct.is_empty());
-    }
-
-    #[test]
-    fn per_peer_quota_prevents_one_peer_from_evicting_another_and_fences_serial() {
-        let peer_a = SecretKey::generate().public();
-        let peer_b = SecretKey::generate().public();
-        let mut ct = Conntrack::with_limits(8, 2);
-        let t0 = Instant::now();
-
-        let ka = sample_key(peer_a, 1001, IpProto::Udp);
-        assert!(ct.record_for_serial(1, ka, t0, false));
-
-        // Peer B floods 5 flows; its quota (2) evicts only Peer B's own oldest flows.
-        for port in 2000..2005 {
-            assert!(ct.record_for_serial(
-                1,
-                sample_key(peer_b, port, IpProto::Tcp),
-                t0 + Duration::from_secs(u64::from(port - 1999)),
-                false,
-            ));
-        }
-        assert_eq!(ct.peer_len(&peer_b), 2);
-        assert_eq!(ct.peer_len(&peer_a), 1);
-        assert!(ct.check_and_refresh_for_serial(1, &ka, t0 + Duration::from_secs(10), false));
-
-        // Advancing policy serial clears flows and rejects stale-serial insertions.
-        ct.clear_for_serial(2);
-        assert!(ct.is_empty());
-        assert!(!ct.record_for_serial(1, ka, t0 + Duration::from_secs(11), false));
-        assert!(ct.is_empty());
-        assert!(ct.record_for_serial(2, ka, t0 + Duration::from_secs(11), false));
-        assert_eq!(ct.len(), 1);
-    }
-
-    #[test]
-    fn closing_tcp_flag_shortens_flow_ttl() {
-        let peer = SecretKey::generate().public();
-        let mut ct = Conntrack::with_capacity(8);
-        let t0 = Instant::now();
-        let key = sample_key(peer, 50000, IpProto::Tcp);
-
-        assert!(ct.record_for_serial(1, key, t0, false));
-        assert!(ct.check_and_refresh_for_serial(1, &key, t0 + Duration::from_secs(10), true));
-        // Still alive 4s after FIN/RST, expired 6s after FIN/RST.
-        assert!(ct.check_and_refresh_for_serial(1, &key, t0 + Duration::from_secs(14), false));
-        assert!(!ct.check_and_refresh_for_serial(1, &key, t0 + Duration::from_secs(16), false));
-    }
-}
+#[path = "conntrack_tests.rs"]
+mod tests;

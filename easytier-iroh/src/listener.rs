@@ -130,6 +130,11 @@ impl SocketListener for IrohSocketListener {
             "iroh listener {} is already listening",
             self.local_url
         );
+        ensure!(
+            !self.endpoint.is_closed(),
+            "iroh endpoint is closed; cannot listen on {}",
+            self.local_url
+        );
         let requested_id = parse_endpoint_url(&self.local_url)?;
         let actual_id = self.endpoint.id();
         ensure!(
@@ -199,6 +204,11 @@ async fn accept_loop(
             continue;
         };
 
+        const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+        const ACCEPT_QUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        const CODE_UNEXPECTED_ALPN: iroh::endpoint::VarInt =
+            iroh::endpoint::VarInt::from_u32(0x1005);
+
         let tx = tx.clone();
         let mesh_guard = mesh_guard.clone();
         let registry = registry.clone();
@@ -210,7 +220,7 @@ async fn accept_loop(
                 tokio::select! {
                     biased;
                     () = cancel.cancelled() => return,
-                    timed = tokio::time::timeout(std::time::Duration::from_secs(10), incoming) => match timed {
+                    timed = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => match timed {
                         Ok(Ok(conn)) => conn,
                         Ok(Err(err)) => {
                             tracing::debug!(%err, "ignoring failed or rejected incoming iroh connection");
@@ -230,8 +240,9 @@ async fn accept_loop(
                 } else {
                     tracing::debug!(
                         remote = %conn.remote_id().fmt_short(),
-                        "ignoring incoming bundle sync connection (no handler configured)"
+                        "closing incoming bundle sync connection (no handler configured)"
                     );
+                    conn.close(CODE_UNEXPECTED_ALPN, b"bundle sync disabled");
                 }
                 return;
             }
@@ -240,10 +251,32 @@ async fn accept_loop(
                 tracing::debug!(
                     remote = %conn.remote_id().fmt_short(),
                     alpn = %String::from_utf8_lossy(conn.alpn()),
-                    "ignoring incoming iroh connection with unexpected ALPN"
+                    "closing incoming iroh connection with unexpected ALPN"
                 );
+                conn.close(CODE_UNEXPECTED_ALPN, b"unexpected alpn");
                 return;
             }
+
+            // Reserve a queue slot BEFORE registering and spawning tunnel tasks
+            // so backpressure cannot park unbounded tasks or leak connections.
+            let slot = tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    conn.close(iroh::endpoint::VarInt::from_u32(0), b"listener shutting down");
+                    return;
+                }
+                res = tokio::time::timeout(ACCEPT_QUEUE_TIMEOUT, tx.reserve()) => match res {
+                    Ok(Ok(slot)) => slot,
+                    _ => {
+                        tracing::warn!(
+                            remote = %conn.remote_id().fmt_short(),
+                            "dropping incoming iroh peer connection: accept queue full or closed"
+                        );
+                        conn.close(iroh::endpoint::VarInt::from_u32(0), b"accept queue full");
+                        return;
+                    }
+                },
+            };
 
             if let Some(ref reg) = registry
                 && !reg.register(conn.clone())
@@ -259,11 +292,7 @@ async fn accept_loop(
             let tunnel: Box<dyn Tunnel> = Box::new(IrohTunnel::new_with_guard(
                 conn, local_id, remote_url, mesh_guard,
             ));
-            tokio::select! {
-                biased;
-                () = cancel.cancelled() => {}
-                _ = tx.send(tunnel) => {}
-            }
+            slot.send(tunnel);
         });
     }
 }

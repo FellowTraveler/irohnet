@@ -21,7 +21,7 @@ use easytier_core::packet::{PacketType, ZCPacket};
 use iroh::EndpointId;
 
 use crate::{
-    conntrack::{Conntrack, FlowDirection, FlowKey},
+    conntrack::{Conntrack, FlowDirection, FlowKey, TcpCloseState},
     policy::{CompiledPolicy, IpProto},
 };
 
@@ -312,7 +312,7 @@ impl MeshGuard {
                 let mut buckets = self
                     .control_buckets
                     .lock()
-                    .expect("control_buckets lock poisoned");
+                    .unwrap_or_else(|e| e.into_inner());
                 let bucket = buckets
                     .entry(remote_id)
                     .or_insert_with(|| ControlBucket::new(now));
@@ -380,23 +380,33 @@ impl MeshGuard {
                 src_port,
                 dst_port,
                 is_pure_syn,
-                is_closing,
-            } => self.check_port_flow(
-                policy,
-                remote_id,
-                scope,
-                IpProto::Tcp,
-                local_ip,
-                remote_ip,
-                src_port,
-                dst_port,
-                is_egress,
-                is_pure_syn,
-                is_closing,
-                init_dir,
-                reply_dir,
-                now,
-            ),
+                has_fin,
+                has_rst,
+            } => {
+                let close_state = if has_rst {
+                    TcpCloseState::Rst
+                } else if has_fin {
+                    TcpCloseState::Fin
+                } else {
+                    TcpCloseState::Open
+                };
+                self.check_port_flow(
+                    policy,
+                    remote_id,
+                    scope,
+                    IpProto::Tcp,
+                    local_ip,
+                    remote_ip,
+                    src_port,
+                    dst_port,
+                    is_egress,
+                    is_pure_syn,
+                    close_state,
+                    init_dir,
+                    reply_dir,
+                    now,
+                )
+            }
             ParsedL4::Udp { src_port, dst_port } => self.check_port_flow(
                 policy,
                 remote_id,
@@ -408,7 +418,7 @@ impl MeshGuard {
                 dst_port,
                 is_egress,
                 false,
-                false,
+                TcpCloseState::Open,
                 init_dir,
                 reply_dir,
                 now,
@@ -434,7 +444,7 @@ impl MeshGuard {
                     if self
                         .conntrack
                         .lock()
-                        .expect("conntrack lock poisoned")
+                        .unwrap_or_else(|e| e.into_inner())
                         .record_for_serial(policy.serial(), key, now, false)
                     {
                         return Ok(());
@@ -456,7 +466,7 @@ impl MeshGuard {
                 if self
                     .conntrack
                     .lock()
-                    .expect("conntrack lock poisoned")
+                    .unwrap_or_else(|e| e.into_inner())
                     .check_and_refresh_for_serial(policy.serial(), &reply_key, now, false)
                     || (matches!(scope, RouteScope::MeshDevice)
                         && self.scope_allows_initiation(
@@ -471,6 +481,46 @@ impl MeshGuard {
                     return Ok(());
                 }
                 Err(GuardDropReason::PolicyDenied)
+            }
+            ParsedL4::IcmpFragNeeded {
+                orig_src_ip,
+                orig_dst_ip,
+                orig_proto,
+                orig_src_port,
+                orig_dst_port,
+            } => {
+                // Stateful PMTUD: outer ICMP dst must match the original packet's sender,
+                // and the embedded 5-tuple must match an already-live conntrack flow.
+                let outer_dst = if is_egress { remote_ip } else { local_ip };
+                if orig_src_ip != outer_dst {
+                    return Err(GuardDropReason::AddressSpoof);
+                }
+                let (ct_orig_local_ip, ct_orig_remote_ip, ct_orig_local_port, ct_orig_remote_port) =
+                    if is_egress {
+                        (orig_dst_ip, orig_src_ip, orig_dst_port, orig_src_port)
+                    } else {
+                        (orig_src_ip, orig_dst_ip, orig_src_port, orig_dst_port)
+                    };
+                let ct = self.conntrack.lock().unwrap_or_else(|e| e.into_inner());
+                let matches_live = [FlowDirection::Outbound, FlowDirection::Inbound]
+                    .into_iter()
+                    .any(|direction| {
+                        let key = FlowKey {
+                            peer: remote_id,
+                            proto: orig_proto,
+                            local_ip: ct_orig_local_ip,
+                            remote_ip: ct_orig_remote_ip,
+                            local_port: ct_orig_local_port,
+                            remote_port: ct_orig_remote_port,
+                            direction,
+                        };
+                        ct.contains_live(policy.serial(), &key, now)
+                    });
+                if matches_live {
+                    Ok(())
+                } else {
+                    Err(GuardDropReason::PolicyDenied)
+                }
             }
         }
     }
@@ -487,8 +537,8 @@ impl MeshGuard {
         src_port: u16,
         dst_port: u16,
         is_egress: bool,
-        block_reply: bool,
-        is_closing: bool,
+        is_pure_syn: bool,
+        close_state: TcpCloseState,
         init_dir: FlowDirection,
         reply_dir: FlowDirection,
         now: Instant,
@@ -498,39 +548,6 @@ impl MeshGuard {
         } else {
             (dst_port, src_port)
         };
-        if self.scope_allows_initiation(policy, remote_id, scope, proto, Some(dst_port), is_egress)
-        {
-            let key = FlowKey {
-                peer: remote_id,
-                proto,
-                local_ip,
-                remote_ip,
-                local_port,
-                remote_port,
-                direction: init_dir,
-            };
-            let mut ct = self.conntrack.lock().unwrap_or_else(|e| e.into_inner());
-            // Do not allow bare FIN/RST to open a brand-new conntrack pinhole; if a flow
-            // already exists, shorten its TTL cleanly. Still fail closed on stale policy serial.
-            let ok = if proto == IpProto::Tcp && is_closing {
-                if policy.serial() < ct.policy_serial() {
-                    false
-                } else {
-                    ct.refresh_existing_initiator(policy.serial(), &key, now, true);
-                    true
-                }
-            } else {
-                ct.record_for_serial(policy.serial(), key, now, is_closing)
-            };
-            return if ok {
-                Ok(())
-            } else {
-                Err(GuardDropReason::PolicyDenied)
-            };
-        }
-        if block_reply {
-            return Err(GuardDropReason::PolicyDenied);
-        }
         let reply_key = FlowKey {
             peer: remote_id,
             proto,
@@ -540,11 +557,56 @@ impl MeshGuard {
             remote_port,
             direction: reply_dir,
         };
+        if self.scope_allows_initiation(policy, remote_id, scope, proto, Some(dst_port), is_egress)
+        {
+            let mut ct = self.conntrack.lock().unwrap_or_else(|e| e.into_inner());
+            // Under symmetric policies, reuse an existing reverse conntrack entry
+            // for non-SYN packets instead of double-counting one flow as two entries.
+            if !is_pure_syn
+                && ct.check_and_refresh_for_serial_detailed(
+                    policy.serial(),
+                    &reply_key,
+                    now,
+                    close_state,
+                )
+            {
+                return Ok(());
+            }
+            let key = FlowKey {
+                peer: remote_id,
+                proto,
+                local_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                direction: init_dir,
+            };
+            // Do not allow bare FIN/RST to open a brand-new conntrack pinhole; if a flow
+            // already exists, shorten its TTL cleanly. Still fail closed on stale policy serial.
+            let ok = if proto == IpProto::Tcp && close_state != TcpCloseState::Open {
+                if policy.serial() < ct.policy_serial() {
+                    false
+                } else {
+                    ct.refresh_existing_initiator_detailed(policy.serial(), &key, now, close_state);
+                    true
+                }
+            } else {
+                ct.record_for_serial_detailed(policy.serial(), key, now, is_pure_syn, close_state)
+            };
+            return if ok {
+                Ok(())
+            } else {
+                Err(GuardDropReason::PolicyDenied)
+            };
+        }
+        if is_pure_syn {
+            return Err(GuardDropReason::PolicyDenied);
+        }
         if self
             .conntrack
             .lock()
-            .expect("conntrack lock poisoned")
-            .check_and_refresh_for_serial(policy.serial(), &reply_key, now, is_closing)
+            .unwrap_or_else(|e| e.into_inner())
+            .check_and_refresh_for_serial_detailed(policy.serial(), &reply_key, now, close_state)
         {
             Ok(())
         } else {
