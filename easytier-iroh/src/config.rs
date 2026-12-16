@@ -210,9 +210,24 @@ impl NodeConfig {
                 !self.hostname.trim().is_empty(),
                 "hostname must not be empty"
             );
+            let vip = self.virtual_ipv4.ok_or_else(|| {
+                anyhow::anyhow!("virtual_ipv4 is required when not using a signed bundle")
+            })?;
             ensure!(
-                self.virtual_ipv4.is_some(),
-                "virtual_ipv4 is required when not using a signed bundle"
+                (1..=30).contains(&vip.network_length()),
+                "virtual_ipv4 {} must have prefix length 1..=30",
+                vip
+            );
+            ensure!(
+                vip.address() != vip.first_address() && vip.address() != vip.last_address(),
+                "virtual_ipv4 {} must be a host address (not network or broadcast)",
+                vip
+            );
+            ensure!(
+                self.use_exit_node.is_none()
+                    && self.exit_routes.is_empty()
+                    && self.serial_state_path.is_none(),
+                "use_exit_node, exit_routes, and serial_state_path are only valid in signed-bundle mode"
             );
             ensure!(
                 !self.network_name.trim().is_empty(),
@@ -294,25 +309,26 @@ impl NodeConfig {
                 "device {exit_name:?} is not authorized as an exit_node in signed bundle serial {}",
                 bundle.serial()
             );
-            let routes = if self.exit_routes.is_empty() {
-                vec![
-                    "0.0.0.0/1".parse().expect("valid CIDR"),
-                    "128.0.0.0/1".parse().expect("valid CIDR"),
-                ]
-            } else {
-                for &cidr in &self.exit_routes {
-                    ensure!(
-                        cidr.network_length() > 0,
-                        "exit_routes must not contain 0.0.0.0/0; omit exit_routes to use 0.0.0.0/1 + 128.0.0.0/1"
-                    );
-                    ensure!(
-                        !cidrs_overlap_v4(cidr, payload.subnet),
-                        "exit_route {cidr} overlaps mesh subnet {}",
-                        payload.subnet
-                    );
-                }
-                self.exit_routes.clone()
-            };
+            ensure!(
+                !self.exit_routes.is_empty(),
+                "use_exit_node requires explicit non-underlay exit_routes (default 0.0.0.0/1 + 128.0.0.0/1 full-tunnel capture is disabled until underlay socket binding is implemented)"
+            );
+            for &cidr in &self.exit_routes {
+                ensure!(
+                    cidr.network_length() > 1,
+                    "exit_route {cidr} is too broad (prefix length must be >= 2 so iroh underlay sockets are not blackholed)"
+                );
+                ensure!(
+                    !cidrs_overlap_v4(cidr, payload.subnet),
+                    "exit_route {cidr} overlaps mesh subnet {}",
+                    payload.subnet
+                );
+                ensure!(
+                    !peer_routes.iter().any(|&pr| cidrs_overlap_v4(cidr, pr)),
+                    "exit_route {cidr} overlaps an advertised peer subnet route"
+                );
+            }
+            let routes = self.exit_routes.clone();
             (Some(exit_dev.ipv4), routes)
         } else {
             ensure!(
@@ -509,6 +525,7 @@ impl NodeConfig {
         flags.no_tun = self.no_tun;
         flags.dev_name = self.dev_name.clone().unwrap_or_default();
         flags.enable_encryption = false;
+        flags.private_mode = true;
         flags.data_compress_algo = CompressionAlgoPb::None as i32;
         flags.enable_ipv6 = false;
         flags.disable_p2p = true;

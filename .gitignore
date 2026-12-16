@@ -55,8 +55,9 @@ go.sum
 # Rust build output
 /target/
 
-# Per-machine Claude Code settings (local MCP approvals etc.)
-.claude/settings.local.json
+# Local editor / AI tooling settings (never committed)
+.claude/
+.mcp.json
 
 # macOS
 .DS_Store

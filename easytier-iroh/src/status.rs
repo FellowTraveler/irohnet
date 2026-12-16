@@ -43,6 +43,12 @@ pub struct GuardStatsSnapshot {
     pub total_dropped: u64,
     pub policy_denied: u64,
     pub address_spoof: u64,
+    #[serde(default)]
+    pub local_multicast_egress: u64,
+    #[serde(default)]
+    pub dropped_ingress: u64,
+    #[serde(default)]
+    pub dropped_egress: u64,
     pub forbidden_flags: u64,
     pub fragmented_ip: u64,
     pub disallowed_packet_type: u64,
@@ -56,6 +62,9 @@ impl GuardStatsSnapshot {
             total_dropped: stats.total_dropped(),
             policy_denied: stats.policy_denied.load(Ordering::Relaxed),
             address_spoof: stats.address_spoof.load(Ordering::Relaxed),
+            local_multicast_egress: stats.local_multicast_egress.load(Ordering::Relaxed),
+            dropped_ingress: stats.dropped_ingress.load(Ordering::Relaxed),
+            dropped_egress: stats.dropped_egress.load(Ordering::Relaxed),
             forbidden_flags: stats.forbidden_flags.load(Ordering::Relaxed),
             fragmented_ip: stats.fragmented_ip.load(Ordering::Relaxed),
             disallowed_packet_type: stats.disallowed_packet_type.load(Ordering::Relaxed),
@@ -128,6 +137,7 @@ type SnapshotCache = Arc<Mutex<Option<(Instant, Arc<Vec<u8>>)>>>;
 pub struct StatusServer {
     listener: UnixListener,
     socket_path: PathBuf,
+    bound_identity: (u64, u64),
     provider: StatusProvider,
 }
 
@@ -166,9 +176,33 @@ impl StatusServer {
                     "refusing to remove non-socket path at status_socket_path {}",
                     socket_path.display()
                 );
-                fs::remove_file(&socket_path).with_context(|| {
-                    format!("failed to remove stale socket {}", socket_path.display())
-                })?;
+                // Probe whether another live daemon owns this socket before unlinking.
+                match std::os::unix::net::UnixStream::connect(&socket_path) {
+                    Ok(_) => {
+                        anyhow::bail!(
+                            "status socket {} is already served by another running irohnet daemon",
+                            socket_path.display()
+                        );
+                    }
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        fs::remove_file(&socket_path).with_context(|| {
+                            format!("failed to remove stale socket {}", socket_path.display())
+                        })?;
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!(
+                                "failed to probe existing status socket {}",
+                                socket_path.display()
+                            )
+                        });
+                    }
+                }
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
@@ -204,6 +238,7 @@ impl StatusServer {
         Ok(Self {
             listener,
             socket_path,
+            bound_identity: (bound_meta.dev(), bound_meta.ino()),
             provider,
         })
     }
@@ -243,19 +278,17 @@ impl StatusServer {
                     let _permit = permit;
                     let payload = {
                         let now = Instant::now();
-                        let guard = cache.lock().expect("status cache lock poisoned");
+                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some((at, ref bytes)) = *guard
                             && now.saturating_duration_since(at) < SNAPSHOT_CACHE_TTL
                         {
                             Some(bytes.clone())
                         } else {
-                            drop(guard);
                             let snapshot = provider();
                             if let Ok(mut bytes) = serde_json::to_vec(&snapshot) {
                                 bytes.push(b'\n');
                                 let arc = Arc::new(bytes);
-                                *cache.lock().expect("status cache lock poisoned") =
-                                    Some((Instant::now(), arc.clone()));
+                                *guard = Some((Instant::now(), arc.clone()));
                                 Some(arc)
                             } else {
                                 None
@@ -271,9 +304,9 @@ impl StatusServer {
                     }
                 });
             }
-            if fs::symlink_metadata(&self.socket_path)
-                .is_ok_and(|meta| meta.file_type().is_socket())
-            {
+            if fs::symlink_metadata(&self.socket_path).is_ok_and(|meta| {
+                meta.file_type().is_socket() && (meta.dev(), meta.ino()) == self.bound_identity
+            }) {
                 let _ = fs::remove_file(&self.socket_path);
             }
         })
@@ -337,6 +370,9 @@ mod tests {
                 total_dropped: 2,
                 policy_denied: 1,
                 address_spoof: 1,
+                local_multicast_egress: 0,
+                dropped_ingress: 2,
+                dropped_egress: 0,
                 forbidden_flags: 0,
                 fragmented_ip: 0,
                 disallowed_packet_type: 0,
@@ -360,6 +396,10 @@ mod tests {
 
         let got = query_status(&sock).await.unwrap();
         assert_eq!(got, expected);
+
+        // Second bind on an active socket must fail instead of stealing it.
+        let snap_clone2 = expected.clone();
+        assert!(StatusServer::bind(sock.clone(), Arc::new(move || snap_clone2.clone())).is_err());
 
         cancel.cancel();
         tokio::time::sleep(Duration::from_millis(50)).await;

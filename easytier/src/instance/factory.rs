@@ -138,14 +138,16 @@ impl NativeInstanceFactory {
         }
     }
 
-    /// Plugs an external transport (for example iroh) into every instance
-    /// this factory creates.
+    /// Plugs an external transport into every instance this factory creates.
     pub fn with_external_transport(mut self, transport: NativeExternalTransport) -> Self {
         self.external_transport = Some(transport);
         self
     }
 
-    #[cfg(feature = "logging")]
+    #[cfg(all(
+        feature = "logging",
+        any(feature = "management", feature = "management-rpc")
+    ))]
     fn with_cli_event_logging(mut self) -> Self {
         self.log_cli_events = true;
         self

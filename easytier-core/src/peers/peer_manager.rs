@@ -2727,25 +2727,27 @@ impl PeerOutboundPacketRouter {
     }
 
     fn is_all_peers_broadcast_ipv4(&self, ipv4_addr: &Ipv4Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv4()
-            .map(|x| x.network_length())
-            .unwrap_or(24);
-        let ipv4_inet = cidr::Ipv4Inet::new(*ipv4_addr, network_length).unwrap();
-        ipv4_addr.is_broadcast()
-            || ipv4_addr.is_multicast()
-            || *ipv4_addr == ipv4_inet.last_address()
+        if ipv4_addr.is_broadcast() || ipv4_addr.is_multicast() {
+            return true;
+        }
+        let Some(local_inet) = self.context.ipv4() else {
+            return false;
+        };
+        local_inet.network_length() < 31
+            && local_inet.contains(ipv4_addr)
+            && *ipv4_addr == local_inet.last_address()
     }
 
     fn is_all_peers_broadcast_ipv6(&self, ipv6_addr: &Ipv6Addr) -> bool {
-        let network_length = self
-            .context
-            .ipv6()
-            .map(|x| x.network_length())
-            .unwrap_or(64);
-        let ipv6_inet = cidr::Ipv6Inet::new(*ipv6_addr, network_length).unwrap();
-        ipv6_addr.is_multicast() || *ipv6_addr == ipv6_inet.last_address()
+        if ipv6_addr.is_multicast() {
+            return true;
+        }
+        let Some(local_inet) = self.context.ipv6() else {
+            return false;
+        };
+        local_inet.network_length() < 127
+            && local_inet.contains(ipv6_addr)
+            && *ipv6_addr == local_inet.last_address()
     }
 
     fn select_ipv4_broadcast_peers<'a>(
@@ -2802,6 +2804,9 @@ impl PeerOutboundPacketRouter {
     }
 
     pub async fn get_msg_dst_peer_ipv6(&self, ipv6_addr: &Ipv6Addr) -> (Vec<PeerId>, bool) {
+        if !self.context.flags().enable_ipv6 {
+            return (Vec::new(), false);
+        }
         let mut is_exit_node = false;
         let mut dst_peers = vec![];
         if self.is_all_peers_broadcast_ipv6(ipv6_addr) {

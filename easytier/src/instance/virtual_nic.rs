@@ -1075,7 +1075,7 @@ impl NicCtx {
         let flags = global_ctx.get_flags();
         let mut mtu = flags.mtu;
         if flags.enable_encryption {
-            mtu -= easytier_core::packet::StandardAeadTail::SIZE as u32;
+            mtu = mtu.saturating_sub(easytier_core::packet::StandardAeadTail::SIZE as u32);
         }
         if flags.enable_udp_fec {
             mtu = mtu

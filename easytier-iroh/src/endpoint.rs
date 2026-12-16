@@ -126,9 +126,16 @@ impl IrohEndpoint {
         alpns.push(PEER_ALPN.to_vec());
         alpns.extend(config.extra_alpns);
 
+        // Cap datagram buffers so saturated relayed links drop stale packets
+        // instead of queuing seconds of bufferbloat ahead of 2s EasyTier pings.
+        const DATAGRAM_SEND_BUFFER_BYTES: usize = 128 * 1024;
+        const DATAGRAM_RECV_BUFFER_BYTES: usize = 256 * 1024;
+
         let transport_config = QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS))
             .max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS))
+            .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
+            .datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_BYTES))
             .build();
 
         let mut builder = Endpoint::builder(presets::Minimal)

@@ -214,22 +214,45 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
     assert!(et_router.get_flags().enable_exit_node);
     assert!(et_router.get_flags().use_smoltcp);
 
-    // Selecting an authorized exit node wires set_exit_nodes + default /1 routes.
+    // Selecting an exit node WITHOUT explicit exit_routes must fail closed
+    // so iroh's own underlay sockets are not blackholed by /1 routes.
+    let mut cfg_exit_default = cfg.clone();
+    cfg_exit_default.use_exit_node = Some("intel".to_owned());
+    assert!(
+        cfg_exit_default
+            .resolve_with_bundle(local_key.public(), &signed)
+            .is_err()
+    );
+
+    // Selecting an authorized exit node with explicit non-underlay exit_routes works.
     let mut cfg_exit = cfg.clone();
     cfg_exit.use_exit_node = Some("intel".to_owned());
+    cfg_exit.exit_routes = vec!["203.0.113.0/24".parse().unwrap()];
     let res_exit = cfg_exit
         .resolve_with_bundle(local_key.public(), &signed)
         .unwrap();
     assert_eq!(res_exit.exit_node_ip, Some("10.77.0.2".parse().unwrap()));
     let et_exit = cfg_exit.to_bundle_easytier_config(local_key.public(), &res_exit);
+    assert!(et_exit.get_flags().private_mode);
     assert_eq!(
         et_exit.get_exit_nodes(),
         vec![std::net::IpAddr::V4("10.77.0.2".parse().unwrap())]
     );
 
+    // exit_routes overlapping advertised peer_routes must fail closed.
+    let mut cfg_overlap = cfg.clone();
+    cfg_overlap.use_exit_node = Some("intel".to_owned());
+    cfg_overlap.exit_routes = vec!["198.51.100.0/25".parse().unwrap()];
+    assert!(
+        cfg_overlap
+            .resolve_with_bundle(local_key.public(), &signed)
+            .is_err()
+    );
+
     // Selecting a non-exit device must fail closed.
     let mut cfg_bad_exit = cfg.clone();
     cfg_bad_exit.use_exit_node = Some("arm".to_owned());
+    cfg_bad_exit.exit_routes = vec!["203.0.113.0/24".parse().unwrap()];
     assert!(
         cfg_bad_exit
             .resolve_with_bundle(peer_key.public(), &signed)

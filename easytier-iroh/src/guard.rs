@@ -11,7 +11,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -40,6 +40,7 @@ pub enum GuardDropReason {
     UnsupportedIpProto,
     MalformedL4,
     AddressSpoof,
+    LocalMulticastEgress,
     PolicyDenied,
     ControlRateLimited,
 }
@@ -66,12 +67,15 @@ pub struct GuardStats {
     pub unsupported_ip_proto: AtomicU64,
     pub malformed_l4: AtomicU64,
     pub address_spoof: AtomicU64,
+    pub local_multicast_egress: AtomicU64,
     pub policy_denied: AtomicU64,
     pub control_rate_limited: AtomicU64,
+    pub dropped_ingress: AtomicU64,
+    pub dropped_egress: AtomicU64,
 }
 
 impl GuardStats {
-    fn record_drop(&self, reason: GuardDropReason) {
+    fn record_drop(&self, reason: GuardDropReason, is_egress: bool) {
         let counter = match reason {
             GuardDropReason::MalformedHeader => &self.malformed_header,
             GuardDropReason::NotAMember => &self.not_a_member,
@@ -83,10 +87,16 @@ impl GuardStats {
             GuardDropReason::UnsupportedIpProto => &self.unsupported_ip_proto,
             GuardDropReason::MalformedL4 => &self.malformed_l4,
             GuardDropReason::AddressSpoof => &self.address_spoof,
+            GuardDropReason::LocalMulticastEgress => &self.local_multicast_egress,
             GuardDropReason::PolicyDenied => &self.policy_denied,
             GuardDropReason::ControlRateLimited => &self.control_rate_limited,
         };
         counter.fetch_add(1, Ordering::Relaxed);
+        if is_egress {
+            self.dropped_egress.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.dropped_ingress.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn total_dropped(&self) -> u64 {
@@ -100,6 +110,7 @@ impl GuardStats {
             + self.unsupported_ip_proto.load(Ordering::Relaxed)
             + self.malformed_l4.load(Ordering::Relaxed)
             + self.address_spoof.load(Ordering::Relaxed)
+            + self.local_multicast_egress.load(Ordering::Relaxed)
             + self.policy_denied.load(Ordering::Relaxed)
             + self.control_rate_limited.load(Ordering::Relaxed)
     }
@@ -143,6 +154,9 @@ impl ControlBucket {
 #[derive(Debug)]
 pub struct MeshGuard {
     local_id: EndpointId,
+    /// Local EasyTier `peer_id` learned on the first outbound `HandShake` (or set explicitly).
+    /// Enforces zero multi-hop forwarding across peers for `RpcReq`/`RpcResp`/`Data`.
+    local_easytier_peer_id: AtomicU32,
     policy: ArcSwap<CompiledPolicy>,
     conntrack: Mutex<Conntrack>,
     control_buckets: Mutex<HashMap<EndpointId, ControlBucket>>,
@@ -155,10 +169,20 @@ impl MeshGuard {
         ct.clear_for_serial(initial_policy.serial());
         Self {
             local_id,
+            local_easytier_peer_id: AtomicU32::new(0),
             policy: ArcSwap::from(initial_policy),
             conntrack: Mutex::new(ct),
             control_buckets: Mutex::new(HashMap::new()),
             stats: Arc::new(GuardStats::default()),
+        }
+    }
+
+    /// Explicitly binds this guard's local EasyTier `peer_id` for strict
+    /// zero-forwarding checks on routed packet types (`RpcReq`/`RpcResp`/`Data`).
+    pub fn set_local_easytier_peer_id(&self, peer_id: u32) {
+        if peer_id != 0 {
+            self.local_easytier_peer_id
+                .store(peer_id, Ordering::Release);
         }
     }
 
@@ -213,7 +237,7 @@ impl MeshGuard {
                 GuardDecision::Allow
             }
             Err(reason) => {
-                self.stats.record_drop(reason);
+                self.stats.record_drop(reason, is_egress);
                 GuardDecision::Deny(reason)
             }
         }
@@ -245,12 +269,41 @@ impl MeshGuard {
 
         // D4: no multi-hop peer forwarding for either control or data packets. EasyTier sets
         // `forward_counter = 1` on creation and increments once to `2` on direct send.
-        if hdr.forward_counter > 2 {
+        // Reject 0 (spoofed counter) as well as > 2 (multi-hop).
+        if hdr.forward_counter == 0 || hdr.forward_counter > 2 {
             return Err(GuardDropReason::ForwardedData);
         }
 
         let is_exit_flag = hdr.is_exit_node();
         let ptype = hdr.packet_type;
+
+        // Learn local EasyTier peer_id from our own outbound HandShake and enforce
+        // zero multi-hop forwarding on routed packet types (RpcReq, RpcResp, Data).
+        if is_egress && ptype == PacketType::HandShake as u8 {
+            let from_id = hdr.from_peer_id.get();
+            if from_id != 0 {
+                let _ = self.local_easytier_peer_id.compare_exchange(
+                    0,
+                    from_id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+        }
+        let is_routed_type = ptype == PacketType::Data as u8
+            || ptype == PacketType::RpcReq as u8
+            || ptype == PacketType::RpcResp as u8;
+        if is_routed_type {
+            let local_et_id = self.local_easytier_peer_id.load(Ordering::Acquire);
+            if local_et_id != 0 {
+                if is_egress && hdr.from_peer_id.get() != local_et_id {
+                    return Err(GuardDropReason::ForwardedData);
+                }
+                if !is_egress && hdr.to_peer_id.get() != local_et_id {
+                    return Err(GuardDropReason::ForwardedData);
+                }
+            }
+        }
         if is_allowed_control_type(ptype) {
             if is_exit_flag {
                 return Err(GuardDropReason::ForbiddenFlags);
@@ -456,12 +509,16 @@ impl MeshGuard {
                 remote_port,
                 direction: init_dir,
             };
-            let mut ct = self.conntrack.lock().expect("conntrack lock poisoned");
+            let mut ct = self.conntrack.lock().unwrap_or_else(|e| e.into_inner());
             // Do not allow bare FIN/RST to open a brand-new conntrack pinhole; if a flow
-            // already exists, shorten its TTL cleanly.
+            // already exists, shorten its TTL cleanly. Still fail closed on stale policy serial.
             let ok = if proto == IpProto::Tcp && is_closing {
-                ct.refresh_existing_initiator(policy.serial(), &key, now, true);
-                true
+                if policy.serial() < ct.policy_serial() {
+                    false
+                } else {
+                    ct.refresh_existing_initiator(policy.serial(), &key, now, true);
+                    true
+                }
             } else {
                 ct.record_for_serial(policy.serial(), key, now, is_closing)
             };
@@ -563,6 +620,16 @@ fn classify_route_scope(
         };
     }
 
+    // Benign local OS multicast/broadcast noise emitted on utun (e.g., mDNS/SSDP)
+    // is still dropped fail-closed on egress, but counted separately from spoofing.
+    if is_egress
+        && !is_exit_flag
+        && src_ip == expected_mesh_src
+        && (dst_ip.is_multicast() || dst_ip.is_broadcast() || dst_ip == subnet.last_address())
+    {
+        return Err(GuardDropReason::LocalMulticastEgress);
+    }
+
     // Forward direction: mesh device -> external subnet or exit node.
     if src_ip == expected_mesh_src && !subnet.contains(&dst_ip) {
         if is_exit_flag {
@@ -606,14 +673,19 @@ fn classify_route_scope(
 
 fn is_forbidden_subnet_dest(ip: Ipv4Addr) -> bool {
     ip.is_loopback()
-        || ip.is_unspecified()
+        || ip.octets()[0] == 0
         || ip.is_multicast()
         || ip.is_broadcast()
         || ip.octets()[0] >= 240
 }
 
+fn is_cgnat_v4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
 fn is_non_routable_external_dest(ip: Ipv4Addr) -> bool {
-    is_forbidden_subnet_dest(ip) || ip.is_link_local()
+    is_forbidden_subnet_dest(ip) || ip.is_link_local() || ip.is_private() || is_cgnat_v4(ip)
 }
 
 fn is_allowed_control_type(packet_type: u8) -> bool {

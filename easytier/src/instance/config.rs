@@ -50,7 +50,13 @@ pub(crate) fn runtime_core_host_config() -> CoreInstanceHostConfig {
             feature = "public-ipv6-provider"
         )),
         gateway_enabled: cfg!(feature = "socks5"),
-        proxy_enabled: cfg!(any(feature = "kcp", feature = "quic")),
+        proxy_enabled: cfg!(any(
+            feature = "smoltcp",
+            feature = "icmp-proxy",
+            feature = "magic-dns",
+            feature = "kcp",
+            feature = "quic"
+        )),
         vpn_portal_enabled: cfg!(feature = "wireguard"),
         magic_dns_enabled: cfg!(feature = "magic-dns"),
         kcp_enabled: cfg!(feature = "kcp"),

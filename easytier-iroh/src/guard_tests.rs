@@ -35,6 +35,20 @@ fn build_ipv4_tcp(
     pkt
 }
 
+fn build_ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, src_port: u16, dst_port: u16) -> Vec<u8> {
+    let mut pkt = vec![0u8; 28];
+    pkt[0] = 0x45;
+    pkt[2..4].copy_from_slice(&28u16.to_be_bytes());
+    pkt[8] = 64;
+    pkt[9] = crate::packet_parse::IP_PROTO_UDP;
+    pkt[12..16].copy_from_slice(&src.octets());
+    pkt[16..20].copy_from_slice(&dst.octets());
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
+    pkt[24..26].copy_from_slice(&8u16.to_be_bytes());
+    pkt
+}
+
 fn build_ipv4_icmp(src: Ipv4Addr, dst: Ipv4Addr, icmp_type: u8, echo_id: u16) -> Vec<u8> {
     let mut pkt = vec![0u8; 28];
     pkt[0] = 0x45;
@@ -619,4 +633,115 @@ fn rejects_control_forwarding_control_flood_ipv4_options_port_zero_and_bad_tcp_f
         }
     }
     assert!(hit_limit, "expected control-plane flood to hit rate limit");
+}
+
+#[test]
+fn blocks_zero_forward_counter_rpc_relay_and_exit_ssrf_to_private_and_cgnat() {
+    let (id_a, id_b, g_a, g_b) = make_pair_guards();
+    let ip_a: Ipv4Addr = "10.77.0.1".parse().unwrap();
+
+    // forward_counter == 0 must be dropped on all packets.
+    let mut zero_fc = wrap_zc(PacketType::RpcReq, b"rpc");
+    zero_fc.mut_peer_manager_header().unwrap().forward_counter = 0;
+    assert_eq!(
+        g_b.check_ingress(id_a, &zero_fc),
+        GuardDecision::Deny(GuardDropReason::ForwardedData)
+    );
+
+    // Learn local EasyTier peer_id via outbound HandShake (peer 42) and verify
+    // multi-hop RpcReq forwarding is blocked on BOTH ingress and egress.
+    let mut hs = wrap_zc(PacketType::HandShake, b"hs");
+    hs.fill_peer_manager_hdr(42, 0, PacketType::HandShake as u8);
+    assert_eq!(g_b.check_egress(id_a, &hs), GuardDecision::Allow);
+
+    let mut relay_in = wrap_zc(PacketType::RpcReq, b"rpc");
+    relay_in.fill_peer_manager_hdr(10, 99, PacketType::RpcReq as u8);
+    assert_eq!(
+        g_b.check_ingress(id_a, &relay_in),
+        GuardDecision::Deny(GuardDropReason::ForwardedData)
+    );
+    assert_eq!(
+        g_b.check_egress(id_a, &relay_in),
+        GuardDecision::Deny(GuardDropReason::ForwardedData)
+    );
+
+    // Direct RpcReq addressed to local peer 42 passes.
+    let mut direct_in = wrap_zc(PacketType::RpcReq, b"rpc");
+    direct_in.fill_peer_manager_hdr(10, 42, PacketType::RpcReq as u8);
+    assert_eq!(g_b.check_ingress(id_a, &direct_in), GuardDecision::Allow);
+
+    // Local multicast/broadcast egress is classified separately from address_spoof.
+    let mcast = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_udp(ip_a, "224.0.0.251".parse().unwrap(), 5353, 5353),
+    );
+    assert_eq!(
+        g_a.check_egress(id_b, &mcast),
+        GuardDecision::Deny(GuardDropReason::LocalMulticastEgress)
+    );
+    assert_eq!(g_a.stats().address_spoof.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        g_a.stats().local_multicast_egress.load(Ordering::Relaxed),
+        1
+    );
+
+    // Exit-node SSRF to RFC 1918, CGNAT (Tailscale 100.64/10), and 0.0.0.1 must fail closed.
+    let id_client = SecretKey::generate().public();
+    let id_router = SecretKey::generate().public();
+    let payload = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "irohnet".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![
+            BundleDevice {
+                name: "client".to_owned(),
+                endpoint_id: id_client,
+                ipv4: "10.77.0.1".parse().unwrap(),
+                tags: vec!["clients".to_owned()],
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "exit".to_owned(),
+                endpoint_id: id_router,
+                ipv4: "10.77.0.2".parse().unwrap(),
+                tags: vec!["routers".to_owned()],
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: true,
+            },
+        ],
+        policy: PolicySpec {
+            rules: vec![PolicyRuleSpec {
+                src: vec!["tag:clients".to_owned()],
+                dst: vec!["exit".to_owned()],
+                proto: PolicyProto::Tcp,
+                ports: vec![PortRange::Any],
+            }],
+        },
+    };
+    let compiled = Arc::new(CompiledPolicy::compile(&payload).unwrap());
+    let g_exit = MeshGuard::new(id_router, compiled);
+    for blocked in [
+        "0.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "100.64.0.1",
+        "100.100.100.100",
+    ] {
+        let mut pkt = wrap_zc(
+            PacketType::Data,
+            &build_ipv4_tcp(ip_a, blocked.parse().unwrap(), 50000, 443, TCP_FLAG_SYN, 0),
+        );
+        pkt.mut_peer_manager_header().unwrap().set_exit_node(true);
+        assert_eq!(
+            g_exit.check_ingress(id_client, &pkt),
+            GuardDecision::Deny(GuardDropReason::AddressSpoof),
+            "expected exit SSRF to {blocked} to be blocked"
+        );
+    }
 }

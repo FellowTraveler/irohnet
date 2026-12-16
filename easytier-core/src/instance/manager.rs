@@ -212,6 +212,7 @@ struct InstanceStateChanges {
 }
 
 impl InstanceStateChanges {
+    #[cfg(feature = "web-client")]
     fn generation(&self) -> usize {
         self.generation.load(Ordering::Acquire)
     }
@@ -221,6 +222,7 @@ impl InstanceStateChanges {
         self.notify.notify_waiters();
     }
 
+    #[cfg(feature = "web-client")]
     async fn wait_for_change(&self, generation: usize) -> usize {
         loop {
             let notified = self.notify.notified();
@@ -347,10 +349,12 @@ impl<F: InstanceFactory> InstanceManager<F> {
         }
     }
 
+    #[cfg(feature = "web-client")]
     pub(crate) fn instance_state_generation(&self) -> usize {
         self.instance_state_changes.generation()
     }
 
+    #[cfg(feature = "web-client")]
     pub(crate) async fn wait_for_instance_state_change(&self, generation: usize) -> usize {
         self.instance_state_changes
             .wait_for_change(generation)

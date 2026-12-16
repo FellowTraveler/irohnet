@@ -1,6 +1,5 @@
 //! Two native instances peer over an external transport plugged in from
-//! outside the crate, the way the iroh crate does, with an admission policy
-//! that admits only that transport.
+//! outside the crate, with an admission policy that admits only that transport.
 
 use std::{
     collections::HashMap,

@@ -234,6 +234,9 @@ where
     }
 
     pub fn run(&self) {
+        if self.data.peer_manager.p2p_policy_flags().disable_p2p {
+            return;
+        }
         self.run_as_server();
         self.run_as_client();
     }
@@ -1083,6 +1086,22 @@ where
         let (listener_port, connector_addrs, preferred_src_ipv6) =
             connector_addrs_from_request(request)?;
         let peer_manager = self.peer_manager.as_ref().and_then(Weak::upgrade);
+        if let Some(peer_manager) = peer_manager.as_deref() {
+            let policy = peer_manager.p2p_policy_flags();
+            if policy.disable_p2p || policy.disable_udp_hole_punching {
+                return Err(anyhow::anyhow!("UDP hole punching is disabled").into());
+            }
+        }
+        let has_matching_udp_listener = self
+            .running_listeners
+            .local_listener_urls()
+            .into_iter()
+            .any(|url| url.scheme() == "udp" && url.port() == Some(listener_port));
+        if !has_matching_udp_listener {
+            return Err(
+                anyhow::anyhow!("no running local UDP listener on port {listener_port}").into(),
+            );
+        }
         let preferred_source = match preferred_src_ipv6.map(Ipv6Addr::from) {
             Some(ip) => {
                 if self.foreign_network {

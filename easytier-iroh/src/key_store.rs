@@ -68,10 +68,10 @@ impl fmt::Debug for DeviceKey {
 /// Path to the sibling public endpoint ID file (for example `device.pub` next
 /// to `device.key`). Contains only the public [`EndpointId`].
 pub fn public_id_path(key_path: &Path) -> PathBuf {
-    let mut os = key_path.as_os_str().to_os_string();
-    if key_path.extension().is_some() {
+    if key_path.extension().and_then(|ext| ext.to_str()) == Some("key") {
         key_path.with_extension("pub")
     } else {
+        let mut os = key_path.as_os_str().to_os_string();
         os.push(".pub");
         PathBuf::from(os)
     }
@@ -88,14 +88,27 @@ pub fn init_key(key_path: &Path) -> anyhow::Result<EndpointId> {
 /// verifies permissions via `fstat`, acquires an exclusive non-blocking lock,
 /// refreshes the sibling `.pub` file, and returns [`DeviceKey`].
 pub fn load_or_create_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
-    if !key_path.exists() {
-        create_new_key_file(key_path)?;
+    ensure!(
+        key_path.extension().and_then(|ext| ext.to_str()) != Some("pub"),
+        "refusing to use a .pub path ({}) as a secret key file",
+        key_path.display()
+    );
+    match fs::symlink_metadata(key_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            create_new_key_file(key_path)?;
+        }
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to inspect key path {}", key_path.display()));
+        }
     }
     load_and_lock(key_path)
 }
 
 /// Loads an existing `key_path`, verifies that no group/other permission bits
-/// are set, acquires an exclusive non-blocking lock, and refreshes `.pub`.
+/// are set, acquires an exclusive non-blocking lock, and refreshes `.pub` when
+/// missing or stale.
 pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
     let mut file = open_and_check_permissions(key_path)?;
     match file.try_lock() {
@@ -114,7 +127,20 @@ pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
 
     let secret_key = read_secret_from_file(&mut file, key_path)?;
     let id = secret_key.public();
-    write_public_id_file(&public_id_path(key_path), id)?;
+    let pub_path = public_id_path(key_path);
+    if pub_path != key_path {
+        let already_matches = fs::read_to_string(&pub_path)
+            .ok()
+            .and_then(|s| EndpointId::from_str(s.trim()).ok())
+            .is_some_and(|existing| existing == id);
+        if !already_matches && let Err(err) = write_public_id_file(&pub_path, id) {
+            tracing::warn!(
+                path = %pub_path.display(),
+                %err,
+                "could not refresh sibling public ID file (continuing with loaded secret key)"
+            );
+        }
+    }
     Ok(DeviceKey {
         secret_key,
         _lock: file,
@@ -205,7 +231,15 @@ fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
     let _ = fs::remove_file(&tmp_path);
     match link_res {
         Ok(()) => {
-            write_public_id_file(&public_id_path(key_path), secret.public())?;
+            if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty())
+                && let Ok(dir) = File::open(parent)
+            {
+                let _ = dir.sync_all();
+            }
+            let pub_path = public_id_path(key_path);
+            if pub_path != key_path {
+                write_public_id_file(&pub_path, secret.public())?;
+            }
             Ok(())
         }
         Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
@@ -254,9 +288,14 @@ fn verify_file_permissions(file: &File, key_path: &Path) -> anyhow::Result<()> {
 
 fn read_secret_from_file(file: &mut File, key_path: &Path) -> anyhow::Result<SecretKey> {
     let mut raw = Zeroizing::new(String::new());
-    file.take(256)
+    file.take(257)
         .read_to_string(&mut raw)
         .with_context(|| format!("failed to read device key {}", key_path.display()))?;
+    ensure!(
+        raw.len() <= 256,
+        "malformed device key in {}: file exceeds 256 bytes",
+        key_path.display()
+    );
     let trimmed = raw.trim();
     ensure!(
         trimmed.len() == SECRET_HEX_LEN && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),

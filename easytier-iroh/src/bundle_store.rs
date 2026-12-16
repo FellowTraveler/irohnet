@@ -149,6 +149,12 @@ impl BundleStore {
             });
         }
         if offered_serial == current_serial {
+            if candidate.signature() != guard.signature() {
+                tracing::warn!(
+                    serial = current_serial,
+                    "ignoring equivocating signed bundle with same serial but different signature"
+                );
+            }
             return Ok(ApplyOutcome::AlreadyCurrent {
                 serial: current_serial,
             });
@@ -171,8 +177,17 @@ impl BundleStore {
 
 /// Reads a regular file with a strict upper bound before allocating memory.
 pub fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result<Vec<u8>> {
-    let file =
-        File::open(path).with_context(|| format!("failed to open file {}", path.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        // Open with O_NONBLOCK so a FIFO/named pipe cannot hang open() before is_file() rejects it.
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("failed to open file {}", path.display()))?;
     let meta = file
         .metadata()
         .with_context(|| format!("failed to stat file {}", path.display()))?;
@@ -200,10 +215,44 @@ pub fn read_bounded_file(path: &Path, max_bytes: usize) -> anyhow::Result<Vec<u8
 }
 
 fn read_serial_state(path: &Path) -> anyhow::Result<Option<u64>> {
-    if !path.exists() {
-        return Ok(None);
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NONBLOCK);
     }
-    let bytes = read_bounded_file(path, 64)?;
+    let file = match opts.open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to open serial state {}", path.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat serial state {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "serial state path {} is not a regular file",
+        path.display()
+    );
+    ensure!(
+        meta.len() <= 64,
+        "serial state {} size {} exceeds 64 bytes",
+        path.display(),
+        meta.len()
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(65)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("failed to read serial state {}", path.display()))?;
+    ensure!(
+        bytes.len() <= 64,
+        "serial state {} exceeded 64 bytes while reading",
+        path.display()
+    );
     let raw = String::from_utf8(bytes)
         .with_context(|| format!("corrupt UTF-8 in serial state {}", path.display()))?;
     let serial: u64 = raw
@@ -289,10 +338,12 @@ fn create_unique_temp_file(target: &Path, mode: u32) -> anyhow::Result<(File, Pa
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt as _;
-                    file.set_permissions(fs::Permissions::from_mode(mode))
-                        .with_context(|| {
+                    if let Err(err) = file.set_permissions(fs::Permissions::from_mode(mode)) {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err).with_context(|| {
                             format!("failed to set mode on temp file {}", tmp_path.display())
-                        })?;
+                        });
+                    }
                 }
                 return Ok((file, tmp_path));
             }
