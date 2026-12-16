@@ -45,16 +45,36 @@ UPSTREAM_BLOCKED_ADVISORIES: dict[tuple[str, str], str] = {
 }
 
 
+SUPPORTED_TARGETS: tuple[str, ...] = (
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-gnu",
+)
+
+
 def get_irohnet_packages() -> set[tuple[str, str]]:
-    out = subprocess.check_output(
-        ["cargo", "tree", "-p", "easytier-iroh", "--prefix", "none", "--format", "{p}"],
-        text=True,
-    )
     pkgs: set[tuple[str, str]] = set()
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            pkgs.add((parts[0], parts[1].lstrip("v")))
+    for target in SUPPORTED_TARGETS:
+        out = subprocess.check_output(
+            [
+                "cargo",
+                "tree",
+                "-p",
+                "easytier-iroh",
+                "--target",
+                target,
+                "--prefix",
+                "none",
+                "--format",
+                "{p}",
+            ],
+            text=True,
+        )
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                pkgs.add((parts[0], parts[1].lstrip("v")))
     return pkgs
 
 

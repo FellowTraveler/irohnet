@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Idempotent macOS installer for the irohnet LaunchDaemon, CLI, and log rotation.
+# Idempotent macOS installer for the irohnet LaunchDaemon and CLI.
 # Usage:
 #   sudo IROHNET_BIN=/path/to/irohnet ./install-macos.sh [--install-resolver]
 set -euo pipefail
@@ -10,9 +10,10 @@ INSTALL_BIN="/usr/local/bin/irohnet"
 MESHCTL_LINK="/usr/local/bin/meshctl"
 CONFIG_DIR="/etc/irohnet"
 CONFIG_DST="$CONFIG_DIR/node.toml"
+CONFIG_EXAMPLE="$CONFIG_DIR/node.toml.example"
 LOG_DIR="/var/log/irohnet"
 PLIST_DST="/Library/LaunchDaemons/com.irohnet.daemon.plist"
-NEWSYSLOG_DST="/etc/newsyslog.d/irohnet.conf"
+LEGACY_NEWSYSLOG="/etc/newsyslog.d/irohnet.conf"
 INSTALL_RESOLVER=0
 
 for arg in "$@"; do
@@ -36,10 +37,13 @@ if [[ -z "$SRC_BIN" || ! -f "$SRC_BIN" || ! -x "$SRC_BIN" ]]; then
 fi
 
 install -d -m 0755 /usr/local/bin
-install -d -m 0755 -o root -g wheel "$CONFIG_DIR" /etc/newsyslog.d
-install -d -m 0750 -o root -g wheel "$LOG_DIR"
+install -d -m 0755 -o root -g wheel "$CONFIG_DIR"
+install -d -m 0755 -o root -g wheel "$LOG_DIR"
 install -m 0755 -o root -g wheel "$SRC_BIN" "$INSTALL_BIN"
 ln -sfn "$INSTALL_BIN" "$MESHCTL_LINK"
+
+# Remove legacy newsyslog rule (irohnet up --log-file rotates logs in-process).
+rm -f "$LEGACY_NEWSYSLOG"
 
 if [[ ! -f "$CONFIG_DIR/device.key" ]]; then
   "$INSTALL_BIN" init --key "$CONFIG_DIR/device.key"
@@ -48,15 +52,17 @@ else
   "$INSTALL_BIN" info --key "$CONFIG_DIR/device.key"
 fi
 
-if [[ ! -f "$CONFIG_DST" ]]; then
-  install -m 0644 -o root -g wheel "$SCRIPT_DIR/node.toml.example" "$CONFIG_DST"
-  echo "Installed template $CONFIG_DST — set admin_pubkey and copy bundle.signed before loading daemon."
-else
+# Install the example template alongside node.toml without pre-creating a placeholder
+# node.toml that would block `sudo irohnet join`.
+install -m 0644 -o root -g wheel "$SCRIPT_DIR/node.toml.example" "$CONFIG_EXAMPLE"
+if [[ -f "$CONFIG_DST" ]]; then
   echo "Keeping existing $CONFIG_DST (not overwritten)."
+else
+  echo "Installed template $CONFIG_EXAMPLE."
+  echo "Run \`sudo irohnet join 'irohnet://invite/...'\` (or copy $CONFIG_EXAMPLE to $CONFIG_DST) before starting the daemon."
 fi
 
 install -m 0644 -o root -g wheel "$SCRIPT_DIR/com.irohnet.daemon.plist" "$PLIST_DST"
-install -m 0644 -o root -g wheel "$SCRIPT_DIR/irohnet.newsyslog.conf" "$NEWSYSLOG_DST"
 
 if [[ "$INSTALL_RESOLVER" -eq 1 ]]; then
   install -d -m 0755 -o root -g wheel /etc/resolver
@@ -70,7 +76,13 @@ if [[ "$INSTALL_RESOLVER" -eq 1 ]]; then
 fi
 
 echo "Install complete. Next steps:"
-echo "  1. Edit $CONFIG_DST and place the admin-signed bundle at $CONFIG_DIR/bundle.signed."
-echo "  2. Start daemon: sudo launchctl bootstrap system $PLIST_DST"
-echo "  3. Check status: meshctl status   (or: irohnet status)"
-echo "  4. Tail logs:    tail -f $LOG_DIR/irohnet.log"
+if [[ ! -f "$CONFIG_DST" ]]; then
+  echo "  1. Join a mesh:  sudo irohnet join 'irohnet://invite/...'"
+fi
+if launchctl print system/com.irohnet.daemon >/dev/null 2>&1; then
+  echo "  2. Restart daemon: sudo launchctl kickstart -k system/com.irohnet.daemon"
+else
+  echo "  2. Start daemon:   sudo launchctl bootstrap system $PLIST_DST"
+fi
+echo "  3. Check status:   meshctl status   (or: irohnet status)"
+echo "  4. Tail logs:      tail -f $LOG_DIR/irohnet.log"

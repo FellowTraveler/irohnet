@@ -1,0 +1,137 @@
+use std::net::Ipv4Addr;
+
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use iroh::SecretKey;
+
+use super::*;
+use crate::bundle::{BundleDevice, BundlePayload, PolicySpec};
+
+fn sample_payload() -> BundlePayload {
+    BundlePayload {
+        version: 1,
+        serial: 3,
+        network_name: "irohnet".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: vec!["https://use1-1.relay.n0.iroh.link.".parse().unwrap()],
+        devices: vec![
+            BundleDevice {
+                name: "mac-arm".to_owned(),
+                endpoint_id: SecretKey::generate().public(),
+                ipv4: Ipv4Addr::new(10, 77, 0, 1),
+                tags: vec!["workstations".to_owned()],
+                direct_addrs: vec![],
+                advertise_routes: vec![],
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "mac-intel".to_owned(),
+                endpoint_id: SecretKey::generate().public(),
+                ipv4: Ipv4Addr::new(10, 77, 0, 2),
+                tags: vec!["workstations".to_owned()],
+                direct_addrs: vec![],
+                advertise_routes: vec![],
+                exit_node: false,
+            },
+        ],
+        policy: PolicySpec::default(),
+    }
+}
+
+#[test]
+fn invite_uri_round_trips_relays_direct_addrs_and_wrapped_whitespace() {
+    let token = InviteToken {
+        inviter: SecretKey::generate().public(),
+        admin_pubkey: SecretKey::generate().public(),
+        secret: [0xAB; 16],
+        expires_at: 1_900_000_000,
+        relay_urls: vec!["https://use1-1.relay.n0.iroh.link.".parse().unwrap()],
+        direct_addrs: vec![
+            "192.168.87.41:41642".parse().unwrap(),
+            "[::1]:41642".parse().unwrap(),
+        ],
+        network_name: "irohnet".to_owned(),
+        suggested_name: Some("macbook-air".to_owned()),
+    };
+
+    let uri = token.encode_uri().unwrap();
+    assert!(uri.starts_with(INVITE_URI_PREFIX));
+    let decoded = InviteToken::decode_uri(&uri).unwrap();
+    assert_eq!(decoded, token);
+
+    // Line-wrapped URI pasted from chat/email must still decode cleanly.
+    let wrapped = format!("  {}\n  {}\n", &uri[..40], &uri[40..]);
+    assert_eq!(InviteToken::decode_uri(&wrapped).unwrap(), token);
+
+    let qr_light = token.render_qr_terminal(false).unwrap();
+    let qr_dark = token.render_qr_terminal(true).unwrap();
+    assert!(qr_light.contains('█') || qr_light.contains('▀') || qr_light.contains('▄'));
+    assert!(qr_dark.lines().count() >= 15);
+}
+
+#[test]
+fn invite_decode_rejects_bad_prefix_and_trailing_bytes() {
+    assert!(InviteToken::decode_uri("https://example.com/invite").is_err());
+    assert!(InviteToken::decode_uri("irohnet://invite/").is_err());
+
+    let token = InviteToken {
+        inviter: SecretKey::generate().public(),
+        admin_pubkey: SecretKey::generate().public(),
+        secret: [1u8; 16],
+        expires_at: 100,
+        relay_urls: vec![],
+        direct_addrs: vec![],
+        network_name: "net".to_owned(),
+        suggested_name: None,
+    };
+    let uri = token.encode_uri().unwrap();
+    let mut raw = URL_SAFE_NO_PAD
+        .decode(uri.strip_prefix(INVITE_URI_PREFIX).unwrap())
+        .unwrap();
+    raw.push(0xff);
+    let tampered = format!("{INVITE_URI_PREFIX}{}", URL_SAFE_NO_PAD.encode(raw));
+    assert!(InviteToken::decode_uri(&tampered).is_err());
+}
+
+#[test]
+fn next_available_ipv4_skips_used_and_handles_full_subnet() {
+    let mut payload = sample_payload();
+    assert_eq!(
+        next_available_ipv4(&payload).unwrap(),
+        Ipv4Addr::new(10, 77, 0, 3)
+    );
+
+    payload.subnet = "10.77.0.0/30".parse().unwrap();
+    assert!(next_available_ipv4(&payload).is_err());
+}
+
+#[test]
+fn sanitize_device_name_preserves_internal_dots_and_strips_local_suffixes() {
+    assert_eq!(
+        sanitize_device_name("Chris's MacBook-Air.local").unwrap(),
+        "chris-s-macbook-air"
+    );
+    assert_eq!(sanitize_device_name("mac-mini.lan").unwrap(), "mac-mini");
+    assert_eq!(
+        sanitize_device_name("john.doe-mbp.local").unwrap(),
+        "john-doe-mbp"
+    );
+    assert!(sanitize_device_name("...").is_err());
+}
+
+#[test]
+fn debug_redacts_invite_secret() {
+    let token = InviteToken {
+        inviter: SecretKey::generate().public(),
+        admin_pubkey: SecretKey::generate().public(),
+        secret: [0xDE; 16],
+        expires_at: 100,
+        relay_urls: vec![],
+        direct_addrs: vec![],
+        network_name: "irohnet".to_owned(),
+        suggested_name: None,
+    };
+    let dbg = format!("{token:?}");
+    assert!(dbg.contains("secret: \"<redacted>\""));
+    assert!(!dbg.contains("222, 222"));
+    assert!(!dbg.contains("dededede"));
+}

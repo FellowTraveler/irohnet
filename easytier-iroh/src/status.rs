@@ -29,6 +29,11 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 use crate::{guard::GuardStats, tunnel::path_kind_label};
 
 /// Default Unix socket path used by installed daemons and `irohnet status`.
+#[cfg(target_os = "linux")]
+pub const DEFAULT_STATUS_SOCKET: &str = "/run/irohnet/irohnet.sock";
+
+/// Default Unix socket path used by installed daemons and `irohnet status`.
+#[cfg(not(target_os = "linux"))]
 pub const DEFAULT_STATUS_SOCKET: &str = "/var/run/irohnet.sock";
 
 const MAX_STATUS_BYTES: usize = 256 * 1024;

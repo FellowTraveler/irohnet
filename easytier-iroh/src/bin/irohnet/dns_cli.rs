@@ -35,8 +35,14 @@ pub fn run_dns_command(cmd: DnsCommand) -> Result<()> {
             listen,
             tld,
         } => {
-            let (cfg_listen, cfg_tld) = if let Some(path) = config {
-                let cfg = NodeConfig::from_file(&path)?;
+            let (cfg_listen, cfg_tld) = if let Some(ref path) = config {
+                let cfg = NodeConfig::from_file(path)?;
+                if listen.is_none() && cfg.dns_listen_addr.is_none() {
+                    anyhow::bail!(
+                        "mesh DNS is disabled in {} (dns_listen_addr is unset; set dns_listen_addr = \"127.0.0.1:{DEFAULT_DNS_PORT}\" or pass --listen)",
+                        path.display()
+                    );
+                }
                 (cfg.dns_listen_addr, Some(cfg.dns_tld))
             } else {
                 (None, None)
@@ -60,7 +66,7 @@ pub fn run_dns_command(cmd: DnsCommand) -> Result<()> {
             validate_dns_tld(&tld)?;
 
             let resolver_path = format!("/etc/resolver/{tld}");
-            println!("# File: {resolver_path}");
+            println!("# macOS file: {resolver_path}");
             println!("nameserver {}", addr.ip());
             println!("port {}", addr.port());
             println!();
@@ -72,12 +78,18 @@ pub fn run_dns_command(cmd: DnsCommand) -> Result<()> {
                 addr.port()
             );
             println!();
-            println!("# Verify:");
+            println!("# Verify on macOS:");
             println!("scutil --dns | grep -A4 'domain   : {tld}'");
             println!("dscacheutil -q host -a name <device>.{tld}");
             println!();
-            println!("# Uninstall:");
+            println!("# Uninstall on macOS:");
             println!("sudo rm -f {resolver_path}");
+            println!();
+            println!("# Linux (systemd-resolved per-link split-DNS — does NOT alter global DNS):");
+            println!("# Replace <tun> with the irohnet TUN interface name (e.g. tun0):");
+            println!("sudo resolvectl dns <tun> {}:{}", addr.ip(), addr.port());
+            println!("sudo resolvectl domain <tun> '~{tld}'");
+            println!("resolvectl query <device>.{tld}");
             Ok(())
         }
     }

@@ -46,5 +46,12 @@ fuzz_target!(|data: &[u8]| {
         let _ = compiled.allows(id_a, id_b, easytier_iroh::policy::IpProto::Tcp, Some(22));
         let _ = compiled.allows(id_b, id_a, easytier_iroh::policy::IpProto::Udp, Some(53));
         let _ = compiled.allows(id_a, id_b, easytier_iroh::policy::IpProto::Icmp, None);
+        let _ = compiled.allows_cidr(
+            id_a,
+            "198.51.100.10".parse().unwrap(),
+            easytier_iroh::policy::IpProto::Tcp,
+            Some(443),
+        );
+        let _ = compiled.allows_exit(id_a, easytier_iroh::policy::IpProto::Tcp, Some(443));
     }
 });

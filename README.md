@@ -170,6 +170,7 @@ Create `/etc/irohnet/node.toml`:
 key_path = "/etc/irohnet/device.key"
 admin_pubkey = "<ADMIN_PUBKEY>"
 bundle_path = "/etc/irohnet/bundle.signed"
+status_socket_path = "/var/run/irohnet.sock" # Linux systemd: "/run/irohnet/irohnet.sock"
 require_relay_v3 = true
 exclude_cidrs = ["100.64.0.0/10"]
 dns_listen_addr = "127.0.0.1:10053"
@@ -225,6 +226,8 @@ cargo clippy -p easytier-iroh --all-targets --no-deps -- -D warnings
 cargo +nightly fuzz run framing -- -max_total_time=60
 cargo +nightly fuzz run bundle -- -max_total_time=60
 cargo +nightly fuzz run policy -- -max_total_time=60
+cargo +nightly fuzz run dns -- -max_total_time=60
+cargo +nightly fuzz run invite -- -max_total_time=60
 ```
 
 ## Upstream Relationship & License

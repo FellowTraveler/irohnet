@@ -55,8 +55,10 @@ pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
     match cmd {
         BundleCommand::Keygen { out } => {
             let pubkey = init_key(&out)?;
+            let pub_path = easytier_iroh::key_store::public_id_path(&out);
             println!("admin_pubkey: {pubkey}");
             println!("key_path:     {}", out.display());
+            println!("pub_path:     {}", pub_path.display());
             Ok(())
         }
         BundleCommand::Sign {

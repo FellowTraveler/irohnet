@@ -5,7 +5,7 @@ enable_relay = true
 enable_quic_addr_discovery = true
 enable_metrics = false
 
-# HTTP listener for Let's Encrypt ACME HTTP-01 challenge and captive-portal checks.
+# HTTP listener for captive-portal checks (TLS-ALPN-01 ACME runs on TCP 443).
 http_bind_addr = "[::]:80"
 
 # Canonical public URL(s) clients dial. Required for relay protocol v3.

@@ -22,6 +22,7 @@ pub mod dns;
 pub mod endpoint;
 pub mod framing;
 pub mod guard;
+pub(crate) mod hex;
 pub mod invite;
 pub mod key_store;
 pub mod listener;

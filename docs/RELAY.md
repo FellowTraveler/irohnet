@@ -20,8 +20,8 @@ Mac:
 1. Point a DNS `A` (and optionally `AAAA`) record at the VPS public IP, e.g.
    `relay.example.com`.
 2. Open only these inbound ports on the VPS firewall:
-   - **TCP 80** — Let's Encrypt ACME HTTP-01 challenge + captive-portal check
-   - **TCP 443** — HTTPS relay WebSocket/HTTP upgrade endpoint
+   - **TCP 80** — Captive-portal check (optional if only HTTPS is needed)
+   - **TCP 443** — HTTPS relay WebSocket/HTTP upgrade endpoint + Let's Encrypt **TLS-ALPN-01** ACME challenge
    - **UDP 7842** — QUIC Address Discovery (QAD), used for NAT hole-punching
    - *(Keep metrics disabled or bound to `127.0.0.1` only.)*
 
@@ -42,7 +42,7 @@ cargo install --locked --git https://github.com/n0-computer/iroh --tag v1.7.0 \
 sudo IROH_RELAY_BIN=/path/to/iroh-relay ./deploy/relay/install-relay.sh
 ```
 
-Edit `/etc/irohnet/relay.toml` (template in [relay.toml.example](../deploy/relay/relay.toml.example)):
+Edit `/etc/iroh-relay/relay.toml` (template in [relay.toml.example](../deploy/relay/relay.toml.example)):
 
 - Set `relay_urls = ["https://relay.example.com/"]`
 - Set `tls.hostname = ["relay.example.com"]` and `tls.contact = "you@example.com"`
@@ -67,7 +67,7 @@ In each Mac's `node.toml`:
 hostname = "mac-arm"
 virtual_ipv4 = "10.77.0.1/16"
 key_path = "/etc/irohnet/device.key"
-mtu = 1280
+mtu = 1120
 relay_urls = ["https://relay.example.com/"]
 require_relay_v3 = true
 # Optional when coexisting with Tailscale so iroh never hops onto Tailscale's utun:
@@ -87,5 +87,4 @@ and n0 DNS/pkarr discovery are completely disabled**.
 
 If you must run `iroh-relay` on a Mac instead of a VPS, a template plist is
 provided at [com.irohnet.relay.plist](../deploy/relay/com.irohnet.relay.plist).
-You will need port forwarding (TCP 443, UDP 7842, and TCP 80 for ACME or
-`cert_mode = "Manual"`) and should isolate the host from trusted LAN services.
+You will need port forwarding (TCP 443 for HTTPS + TLS-ALPN-01 ACME, UDP 7842 for QAD, and optional TCP 80 for captive-portal checks) and non-privileged bind ports behind a reverse proxy or `pf` redirect if running as an unprivileged user, and should isolate the host from trusted LAN services.

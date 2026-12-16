@@ -15,11 +15,23 @@ pub async fn cmd_status(
     let sock_path = if let Some(path) = socket {
         path
     } else if let Some(cfg_path) = config {
-        NodeConfig::from_file(&cfg_path)?
-            .status_socket_path
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_STATUS_SOCKET))
+        let cfg = NodeConfig::from_file(&cfg_path)?;
+        cfg.status_socket_path.ok_or_else(|| {
+            anyhow::anyhow!(
+                "status_socket_path is not set in {} (add status_socket_path = {:?} or pass --socket)",
+                cfg_path.display(),
+                DEFAULT_STATUS_SOCKET
+            )
+        })?
     } else {
-        PathBuf::from(DEFAULT_STATUS_SOCKET)
+        let primary = PathBuf::from(DEFAULT_STATUS_SOCKET);
+        if primary.exists() {
+            primary
+        } else if cfg!(target_os = "linux") && PathBuf::from("/var/run/irohnet.sock").exists() {
+            PathBuf::from("/var/run/irohnet.sock")
+        } else {
+            primary
+        }
     };
 
     let snap = query_status(&sock_path).await?;
@@ -77,17 +89,32 @@ fn print_human_status(s: &StatusSnapshot) {
         println!("  using_exit:   {}", sanitize_terminal(exit));
     }
     if let Some(ref g) = s.guard {
-        println!(
-            "  guard:        allowed(data={}, ctrl={}) dropped(total={}, policy={}, spoof={}, flags={}, frag={}, type={})",
-            g.allowed_data,
-            g.allowed_control,
-            g.total_dropped,
-            g.policy_denied,
-            g.address_spoof,
-            g.forbidden_flags,
-            g.fragmented_ip,
-            g.disallowed_packet_type,
-        );
+        if g.local_multicast_egress > 0 {
+            println!(
+                "  guard:        allowed(data={}, ctrl={}) dropped(total={}, policy={}, spoof={}, mcast={}, flags={}, frag={}, type={})",
+                g.allowed_data,
+                g.allowed_control,
+                g.total_dropped,
+                g.policy_denied,
+                g.address_spoof,
+                g.local_multicast_egress,
+                g.forbidden_flags,
+                g.fragmented_ip,
+                g.disallowed_packet_type,
+            );
+        } else {
+            println!(
+                "  guard:        allowed(data={}, ctrl={}) dropped(total={}, policy={}, spoof={}, flags={}, frag={}, type={})",
+                g.allowed_data,
+                g.allowed_control,
+                g.total_dropped,
+                g.policy_denied,
+                g.address_spoof,
+                g.forbidden_flags,
+                g.fragmented_ip,
+                g.disallowed_packet_type,
+            );
+        }
     }
     println!("  peers ({}):", s.peers.len());
     for peer in &s.peers {

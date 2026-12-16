@@ -35,13 +35,22 @@ jobs:
         run: cargo clippy --locked -p easytier-iroh --all-targets --no-deps -- -D warnings
       - name: Test (easytier-iroh)
         run: cargo test --locked -p easytier-iroh
-      - name: Shell script lint & syntax check
+      - name: Shell & Python script lint & syntax check
         run: |
           bash -n deploy/macos/install-macos.sh
           bash -n deploy/macos/uninstall-macos.sh
+          bash -n deploy/linux/install-linux.sh
+          bash -n deploy/linux/uninstall-linux.sh
           bash -n deploy/relay/install-relay.sh
           bash -n scripts/upstream-sync.sh
-          shellcheck deploy/macos/install-macos.sh deploy/macos/uninstall-macos.sh deploy/relay/install-relay.sh scripts/upstream-sync.sh
+          shellcheck \
+            deploy/macos/install-macos.sh \
+            deploy/macos/uninstall-macos.sh \
+            deploy/linux/install-linux.sh \
+            deploy/linux/uninstall-linux.sh \
+            deploy/relay/install-relay.sh \
+            scripts/upstream-sync.sh
+          python3 -m py_compile scripts/audit-irohnet.py
 
   macos-arm64:
     name: macOS arm64 build & test

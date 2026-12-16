@@ -12,6 +12,8 @@
     <string>up</string>
     <string>--config</string>
     <string>/etc/irohnet/node.toml</string>
+    <string>--log-file</string>
+    <string>/var/log/irohnet/irohnet.log</string>
   </array>
 
   <key>RunAtLoad</key>
@@ -38,11 +40,10 @@
     <integer>65536</integer>
   </dict>
 
-  <key>StandardOutPath</key>
-  <string>/var/log/irohnet/irohnet.log</string>
-
+  <!-- In-process size-bounded rotation writes /var/log/irohnet/irohnet.log (.1..5).
+       StandardErrorPath only captures fatal pre-logger startup errors. -->
   <key>StandardErrorPath</key>
-  <string>/var/log/irohnet/irohnet.log</string>
+  <string>/var/log/irohnet/irohnet.stderr.log</string>
 
   <key>EnvironmentVariables</key>
   <dict>

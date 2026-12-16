@@ -1,8 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Optional macOS LaunchDaemon for iroh-relay (secondary option; a small cloud
-  VPS is recommended per design decision D9 so relay traffic stays off the home LAN).
+  Optional macOS LaunchDaemon for iroh-relay (a Linux VPS with systemd is
+  recommended so relay traffic stays off the home LAN).
+  Note: macOS has no CAP_NET_BIND_SERVICE, so an unprivileged UserName cannot
+  bind TCP 80/443 directly. Configure non-privileged bind ports in relay.toml
+  behind a reverse proxy/pf redirect, ensure /var/lib/iroh-relay and
+  /var/log/iroh-relay are writable by the service user, and chmod 0640 the
+  config to that user's group.
   Install to /Library/LaunchDaemons/com.irohnet.relay.plist (root:wheel, 0644).
 -->
 <plist version="1.0">

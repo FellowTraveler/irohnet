@@ -68,16 +68,15 @@ Uninstall cleanly:
 sudo rm -f /etc/resolver/mesh
 ```
 
-## 3. Linux (`systemd-resolved`) split-DNS
+## 3. Linux (`systemd-resolved`) per-link split-DNS
 
-On Linux nodes with `systemd-resolved`, route only `~mesh` to the loopback
-responder (using `127.0.0.1:53` or a `resolved.conf.d` drop-in):
+On Linux nodes with `systemd-resolved`, attach the mesh responder **per-link**
+to the `irohnet` TUN interface (do **not** set it in global `resolved.conf`,
+because `irohnet` returns `REFUSED` for non-`.mesh` domains):
 
-```ini
-# /etc/systemd/resolved.conf.d/irohnet-mesh.conf
-[Resolve]
-DNS=127.0.0.1:10053
-Domains=~mesh
+```sh
+# Replace <tun> with the irohnet TUN interface name (e.g. tun0):
+sudo resolvectl dns <tun> 127.0.0.1:10053
+sudo resolvectl domain <tun> '~mesh'
+resolvectl query mac-intel.mesh
 ```
-
-Then reload with `sudo systemctl restart systemd-resolved`.

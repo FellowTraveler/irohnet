@@ -2,7 +2,9 @@
 
 mod bundle_cli;
 mod dns_cli;
-mod invite_cli;
+mod invite_cmd;
+mod join_cmd;
+mod log_rotator;
 mod status_cli;
 
 use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
@@ -31,12 +33,18 @@ use tracing_subscriber::EnvFilter;
 use crate::{
     bundle_cli::{BundleCommand, run_bundle_command},
     dns_cli::{DnsCommand, run_dns_command},
-    invite_cli::{InviteArgs, JoinArgs, cmd_invite, cmd_join},
+    invite_cmd::{InviteArgs, cmd_invite},
+    join_cmd::{JoinArgs, cmd_join},
+    log_rotator::{DEFAULT_LOG_KEEP, DEFAULT_LOG_MAX_BYTES, RotatingFileWriter},
     status_cli::cmd_status,
 };
 
 #[derive(Parser, Debug)]
-#[command(name = "irohnet", about = "Private mesh VPN over iroh (EasyTier fork)")]
+#[command(
+    name = "irohnet",
+    version,
+    about = "Private mesh VPN over iroh (EasyTier fork)"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -64,6 +72,15 @@ enum Command {
     Up {
         #[arg(long, short = 'c')]
         config: PathBuf,
+        /// Optional rotating log file path (in-process rotation avoids unlinked-inode leaks).
+        #[arg(long)]
+        log_file: Option<PathBuf>,
+        /// Maximum log file size in bytes before rotation (used with --log-file).
+        #[arg(long, default_value_t = DEFAULT_LOG_MAX_BYTES)]
+        log_max_bytes: u64,
+        /// Number of rotated log files to retain (used with --log-file).
+        #[arg(long, default_value_t = DEFAULT_LOG_KEEP)]
+        log_keep: usize,
     },
     /// Offline admin keygen, signing, verification, and inspection for signed bundles.
     Bundle {
@@ -95,15 +112,32 @@ enum Command {
 
 #[tokio::main(flavor = "multi_thread")]
 async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,easytier_iroh=info"));
-    tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let cli = Cli::parse();
+    if let Command::Up {
+        ref log_file,
+        log_max_bytes,
+        log_keep,
+        ..
+    } = cli.command
+        && let Some(path) = log_file
+    {
+        let writer = RotatingFileWriter::open(path.clone(), log_max_bytes, log_keep)?;
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(writer)
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+
     match cli.command {
         Command::Init { config, key } => cmd_init(config, key),
         Command::Info { config, key } => cmd_info(config, key),
-        Command::Up { config } => cmd_up(config).await,
+        Command::Up { config, .. } => cmd_up(config).await,
         Command::Bundle { action } => run_bundle_command(action),
         Command::Dns { action } => run_dns_command(action),
         Command::Status {

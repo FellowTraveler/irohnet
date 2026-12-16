@@ -51,6 +51,23 @@ sudo ./deploy/macos/uninstall-macos.sh           # keeps /etc/irohnet keys & con
 sudo ./deploy/macos/uninstall-macos.sh --purge   # removes everything
 ```
 
+## 2b. Linux installation (systemd)
+
+```sh
+cargo build --release -p easytier-iroh --bin irohnet
+sudo IROHNET_BIN=target/release/irohnet ./deploy/linux/install-linux.sh
+sudo irohnet join 'irohnet://invite/...'
+sudo chown -R irohnet:irohnet /etc/irohnet
+sudo systemctl enable --now irohnet
+meshctl status
+```
+
+To remove the Linux service and binary (preserving `/etc/irohnet` unless `--purge` is passed):
+
+```sh
+sudo ./deploy/linux/uninstall-linux.sh
+```
+
 ## 3. Enrolling a new device via invite link / QR code
 
 On your offline admin machine (where `admin.key` and `bundle.toml` live):
@@ -96,7 +113,7 @@ sudo irohnet join 'irohnet://invite/...'
 Once installed on both Apple Silicon and Intel Macs (Tailscale running side by side):
 - [ ] `meshctl status` shows `signed-bundle`, expected `serial`, `path="direct"` (or `relayed`), and `0` unexpected guard drops.
 - [ ] `dscacheutil -q host -a name <peer>.mesh` resolves `<peer>.mesh` → `10.77.0.x` while `*.ts.net` continues resolving via Tailscale.
-- [ ] `ping -D -s 1252 <peer>.mesh` passes (MTU 1280 DF).
+- [ ] `ping -D -s 1092 <peer>.mesh` passes (MTU 1120 DF: 1092 payload + 20 IP + 8 ICMP = 1120 B).
 - [ ] `ssh <peer>.mesh`, macOS Screen Sharing (`open vnc://<peer>.mesh`), and a local web service all succeed on allowed ports; a non-allowed port is blocked by `MeshGuard`.
 - [ ] Sleep/wake and Wi-Fi ↔ cellular hotspot roaming recover automatically.
 - [ ] Throughput & latency comparison (`iperf3` / `ping`) vs Tailscale on the same link.

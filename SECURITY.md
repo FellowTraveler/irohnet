@@ -109,24 +109,29 @@ egress and ingress:
 all untrusted input parsers:
 - `framing` — `decode_zc_packet` and `parse_ipv4_packet`
 - `bundle` — `SignedBundle::verify_bytes`, `parse_unverified`, `BundlePayload::from_toml_str`
-- `policy` — `PolicySpec` TOML parsing, compilation, and evaluation
+- `policy` — `PolicySpec` TOML parsing, compilation, and evaluation (`allows`, `allows_cidr`, `allows_exit`)
+- `dns` — `handle_dns_query` RFC 1035 / EDNS0 / PTR parser
+- `invite` — `InviteToken::decode_uri` binary invite parser
 
 Run with nightly `cargo-fuzz`:
 ```sh
 cargo +nightly fuzz run framing -- -max_total_time=60
 cargo +nightly fuzz run bundle -- -max_total_time=60
 cargo +nightly fuzz run policy -- -max_total_time=60
+cargo +nightly fuzz run dns -- -max_total_time=60
+cargo +nightly fuzz run invite -- -max_total_time=60
 ```
 
 ## 6. Known Limitations & Planned Hardening
 
 - **EasyTier control plane (`RpcReq`/`RpcResp`):** Control packets between
-  enrolled members are permitted for OSPF peer discovery. Data plane security
-  does not rely on OSPF advertisements because D4 address binding uses only the
-  signed bundle.
-- **Post-quantum key exchange:** Default iroh `ring` crypto uses classical
-  X25519 for TLS 1.3 key exchange; opt-in `tls-aws-lc-rs` + `prefer-post-quantum`
-  is tracked as a future hardening item.
+  enrolled members are permitted for direct OSPF peer discovery (with
+  per-peer rate limiting and zero multi-hop forwarding enforced by `MeshGuard`).
+  Data plane security does not rely on OSPF advertisements because D4 address
+  binding uses only the signed bundle.
+- **Full-tunnel exit nodes (`/1` default capture):** `use_exit_node` currently
+  requires explicit non-underlay `exit_routes` so `iroh`'s own underlay sockets
+  are not routed back into the TUN until physical-interface binding is added.
 - **IPv6 data plane:** IPv6 data packets are intentionally dropped fail-closed;
   IPv4 mesh devices, signed IPv4 subnet routes, and signed IPv4 exit nodes are
   supported.
