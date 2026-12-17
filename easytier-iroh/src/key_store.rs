@@ -86,7 +86,22 @@ pub fn public_id_path(key_path: &Path) -> PathBuf {
 /// existing one, writes the sibling `.pub` file, and returns its [`EndpointId`].
 pub fn init_key(key_path: &Path) -> anyhow::Result<EndpointId> {
     let device_key = load_or_create_and_lock(key_path)?;
-    Ok(device_key.endpoint_id())
+    let id = device_key.endpoint_id();
+    let pub_path = public_id_path(key_path);
+    if pub_path != key_path {
+        let already_matches = fs::read_to_string(&pub_path)
+            .ok()
+            .and_then(|s| EndpointId::from_str(s.trim()).ok())
+            .is_some_and(|existing| existing == id);
+        if !already_matches && let Err(err) = write_public_id_file(&pub_path, id) {
+            tracing::warn!(
+                path = %pub_path.display(),
+                %err,
+                "could not refresh sibling public ID file"
+            );
+        }
+    }
+    Ok(id)
 }
 
 /// Loads `key_path` (creating it with mode `0600` if it does not yet exist),
@@ -111,9 +126,9 @@ pub fn load_or_create_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
     load_and_lock(key_path)
 }
 
-/// Loads an existing `key_path`, verifies that no group/other permission bits
-/// are set, acquires an exclusive non-blocking lock, and refreshes `.pub` when
-/// missing or stale.
+/// Loads an existing `key_path` read-only, verifies ownership and permissions,
+/// and acquires an exclusive non-blocking advisory lock without writing to the
+/// key's directory.
 pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
     let mut file = open_and_check_permissions(key_path)?;
     match file.try_lock() {
@@ -131,21 +146,6 @@ pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
     }
 
     let secret_key = read_secret_from_file(&mut file, key_path)?;
-    let id = secret_key.public();
-    let pub_path = public_id_path(key_path);
-    if pub_path != key_path {
-        let already_matches = fs::read_to_string(&pub_path)
-            .ok()
-            .and_then(|s| EndpointId::from_str(s.trim()).ok())
-            .is_some_and(|existing| existing == id);
-        if !already_matches && let Err(err) = write_public_id_file(&pub_path, id) {
-            tracing::warn!(
-                path = %pub_path.display(),
-                %err,
-                "could not refresh sibling public ID file (continuing with loaded secret key)"
-            );
-        }
-    }
     Ok(DeviceKey {
         secret_key,
         _lock: file,

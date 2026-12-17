@@ -35,7 +35,8 @@ LockPersonality=yes
 MemoryDenyWriteExecute=yes
 DevicePolicy=closed
 DeviceAllow=/dev/net/tun rw
-ReadWritePaths=/etc/irohnet
+StateDirectory=irohnet
+StateDirectoryMode=0750
 RuntimeDirectory=irohnet
 RuntimeDirectoryMode=0755
 

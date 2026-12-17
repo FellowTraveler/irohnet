@@ -9,6 +9,7 @@ SRC_BIN="${IROHNET_BIN:-}"
 INSTALL_BIN="/usr/local/bin/irohnet"
 MESHCTL_LINK="/usr/local/bin/meshctl"
 CONFIG_DIR="/etc/irohnet"
+STATE_DIR="/var/lib/irohnet"
 UNIT_DST="/etc/systemd/system/irohnet.service"
 TEMPLATE_UNIT_DST="/etc/systemd/system/irohnet@.service"
 
@@ -33,16 +34,17 @@ install -d -m 0755 /usr/local/bin
 install -m 0755 -o root -g root "$SRC_BIN" "$INSTALL_BIN"
 ln -sfn "$INSTALL_BIN" "$MESHCTL_LINK"
 
-install -d -m 0750 -o irohnet -g irohnet "$CONFIG_DIR"
+install -d -m 0750 -o root -g irohnet "$CONFIG_DIR"
+install -d -m 0750 -o irohnet -g irohnet "$STATE_DIR"
 if [[ -f "$CONFIG_DIR/device.key" ]]; then
-  chown irohnet:irohnet "$CONFIG_DIR/device.key"
-  chmod 0600 "$CONFIG_DIR/device.key"
+  chown root:irohnet "$CONFIG_DIR/device.key"
+  chmod 0640 "$CONFIG_DIR/device.key"
 fi
-if [[ -f "$CONFIG_DIR/bundle.signed" ]]; then
-  chown irohnet:irohnet "$CONFIG_DIR/bundle.signed"
+if [[ -f "$STATE_DIR/bundle.signed" ]]; then
+  chown irohnet:irohnet "$STATE_DIR/bundle.signed"
 fi
-if [[ -f "$CONFIG_DIR/bundle.signed.serial" ]]; then
-  chown irohnet:irohnet "$CONFIG_DIR/bundle.signed.serial"
+if [[ -f "$STATE_DIR/bundle.signed.serial" ]]; then
+  chown irohnet:irohnet "$STATE_DIR/bundle.signed.serial"
 fi
 
 install -m 0644 -o root -g root "$SCRIPT_DIR/irohnet.service" "$UNIT_DST"
@@ -52,7 +54,8 @@ systemctl daemon-reload
 echo "Install complete. Next steps:"
 if [[ ! -f "$CONFIG_DIR/node.toml" ]]; then
   echo "  1. Join a mesh:      sudo irohnet join 'irohnet://invite/...'"
-  echo "  2. Set ownership:    sudo chown -R irohnet:irohnet $CONFIG_DIR"
+  echo "  2. Keep /etc read-only: move bundle.signed to $STATE_DIR/ and point bundle_path there"
+  echo "     (and set root:irohnet 0640 on $CONFIG_DIR/device.key)"
 fi
 echo "  3. Enable & start:   sudo systemctl enable --now irohnet"
 echo "  4. Check status:     meshctl status   (or: irohnet status)"

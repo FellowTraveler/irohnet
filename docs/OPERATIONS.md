@@ -78,10 +78,11 @@ sudo ./deploy/linux/uninstall-linux.sh
    sudo irohnet join 'irohnet://invite/...' --out-dir /etc/irohnet/work
    sudo irohnet join 'irohnet://invite/...' --out-dir /etc/irohnet/home
    ```
-3. In each `/etc/irohnet/<name>/node.toml`, set a unique `dev_name` (e.g. `iroh-work`, `iroh-home`), `status_socket_path = "/run/irohnet/<name>/irohnet.sock"`, and distinct `dns_listen_addr` / `dns_tld` (or omit `dns_listen_addr`).
-4. Fix ownership and start each instance:
+3. Keep `/etc/irohnet/<name>` read-only (`root:irohnet`, `0440`/`0640` on `device.key`) and put mutable bundle state in `/var/lib/irohnet/<name>/` (created automatically by systemd's `StateDirectory=irohnet/%i`):
+   - `bundle_path = "/var/lib/irohnet/<name>/bundle.signed"` (or keep `bundle_path` in `/etc` and set `serial_state_path = "/var/lib/irohnet/<name>/bundle.signed.serial"` if bundles are managed out-of-band)
+   - unique `dev_name` (e.g. `iroh-work`, `iroh-home`), `status_socket_path = "/run/irohnet/<name>/irohnet.sock"`, and distinct `dns_listen_addr` / `dns_tld` (or omit `dns_listen_addr`).
+4. Start each instance:
    ```sh
-   sudo chown -R irohnet:irohnet /etc/irohnet/work /etc/irohnet/home
    sudo systemctl enable --now irohnet@work irohnet@home
    meshctl status --socket /run/irohnet/work/irohnet.sock
    meshctl status --socket /run/irohnet/home/irohnet.sock

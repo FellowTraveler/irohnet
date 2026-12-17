@@ -131,3 +131,20 @@ fn debug_output_never_contains_secret_bytes() {
     assert!(debug_str.contains(&device_key.endpoint_id().to_string()));
     assert!(!debug_str.contains(secret_hex.as_str()));
 }
+
+#[test]
+fn load_and_lock_does_not_write_to_key_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let key_path = dir.path().join("device.key");
+    let id = init_key(&key_path).unwrap();
+    let pub_path = public_id_path(&key_path);
+    fs::remove_file(&pub_path).unwrap();
+
+    // Daemon startup via load_and_lock must not recreate .pub in /etc.
+    let loaded = load_and_lock(&key_path).unwrap();
+    assert_eq!(loaded.endpoint_id(), id);
+    assert!(
+        !pub_path.exists(),
+        "load_and_lock should not write sibling .pub file"
+    );
+}
