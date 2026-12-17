@@ -180,7 +180,11 @@ impl BundleRuntime {
         // Update allowlist BEFORE retaining connections so `ConnectionRegistry::register`
         // can never admit a revoked peer racing with `retain_allowed`.
         self.iroh.allowlist().replace(allowed.iter().copied());
-        self.iroh.sync_peers(&payload.relay_urls, &peer_hints);
+        self.iroh.sync_peers_with_registry(
+            &payload.relay_urls,
+            &peer_hints,
+            Some(self.registry.clone()),
+        );
         self.guard.update_policy(compiled);
         if let Some(ref dns) = self.dns_catalog {
             dns.update(DnsCatalog::from_bundle(payload));

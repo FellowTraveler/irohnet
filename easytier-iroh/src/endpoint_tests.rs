@@ -10,6 +10,7 @@ fn loopback_config(secret_key: SecretKey, peers: Vec<PeerHint>) -> IrohEndpointC
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         disable_ip_transports: false,
         require_relay_v3: false,
+        relay_auth_token: None,
         excluded_cidrs: Vec::new(),
         mdns: MdnsMode::Off,
         extra_alpns: Vec::new(),
@@ -90,4 +91,51 @@ async fn fixed_bind_port_fails_when_already_bound() {
     );
 
     first.close().await;
+}
+
+#[test]
+fn relay_auth_token_validation_and_redaction_work() {
+    assert!(validate_relay_auth_token("tok_abc123-XYZ.+/=").is_ok());
+    assert!(validate_relay_auth_token("").is_err());
+    assert!(validate_relay_auth_token("has space").is_err());
+    assert!(validate_relay_auth_token("bad\r\nheader").is_err());
+    assert!(validate_relay_auth_token(&"a".repeat(MAX_RELAY_AUTH_TOKEN_BYTES + 1)).is_err());
+
+    let mut cfg = loopback_config(SecretKey::generate(), Vec::new());
+    cfg.relay_auth_token = Some("very-secret-bearer".to_owned());
+    let dbg = format!("{cfg:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("very-secret-bearer"));
+}
+
+#[test]
+fn node_config_allows_local_tun_ip_dns_and_rejects_foreign_ips() {
+    use crate::config::NodeConfig;
+
+    let ok_tun = r#"
+hostname = "server1"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+dns_listen_addr = "10.77.0.1:10053"
+dns_tld = "home"
+relay_auth_token = "mesh-shared-token-123"
+"#;
+    let parsed = NodeConfig::from_toml_str(ok_tun).unwrap();
+    assert_eq!(
+        parsed.dns_listen_addr,
+        Some("10.77.0.1:10053".parse().unwrap())
+    );
+    let ep_cfg = parsed.to_endpoint_config(SecretKey::generate()).unwrap();
+    assert_eq!(
+        ep_cfg.relay_auth_token.as_deref(),
+        Some("mesh-shared-token-123")
+    );
+
+    let wrong_ip = r#"
+hostname = "server1"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/device.key"
+dns_listen_addr = "10.77.0.2:10053"
+"#;
+    assert!(NodeConfig::from_toml_str(wrong_ip).is_err());
 }

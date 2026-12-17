@@ -18,10 +18,12 @@ use cidr::Ipv4Cidr;
 use iroh::{EndpointId, PublicKey, RelayUrl, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-use self::policy_spec::{cidrs_overlap, validate_device_name, validate_tag_name};
+use self::policy_spec::{cidrs_overlap, validate_tag_name};
 
 pub(crate) use self::policy_spec::validate_policy_spec;
-pub use self::policy_spec::{PolicyProto, PolicyRuleSpec, PolicySpec, PortRange};
+pub use self::policy_spec::{
+    PolicyProto, PolicyRuleSpec, PolicySpec, PortRange, validate_device_name,
+};
 pub use crate::bundle_store::{ApplyOutcome, BundleStore};
 
 /// Supported bundle format version.

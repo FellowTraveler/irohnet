@@ -258,6 +258,7 @@ relay_urls = ["https://relay.example.invalid/"]
                 bind_addr: Some("127.0.0.1:0".parse().unwrap()),
                 disable_ip_transports: false,
                 require_relay_v3: false,
+                relay_auth_token: None,
                 excluded_cidrs: vec!["10.77.0.0/16".parse().unwrap()],
                 mdns: mode,
                 extra_alpns: Vec::new(),

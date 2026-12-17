@@ -180,20 +180,33 @@ fn validate_dst_selector(sel: &str) -> anyhow::Result<()> {
     })
 }
 
-pub(super) fn validate_device_name(name: &str) -> anyhow::Result<()> {
+/// Maximum total length of a dotted device name (leaves room for `.<tld>` within
+/// the 253-character RFC 1035 domain name limit).
+const MAX_DEVICE_NAME_LEN: usize = 190;
+
+/// Validates a device name as one or more dot-separated RFC 1035 DNS labels
+/// (for example `"server1"`, `"files.us-east"`, or `"prod.api"`).
+pub fn validate_device_name(name: &str) -> anyhow::Result<()> {
     ensure!(
-        (1..=63).contains(&name.len()),
-        "device name {name:?} must be 1..=63 characters"
+        (1..=MAX_DEVICE_NAME_LEN).contains(&name.len()),
+        "device name {name:?} must be 1..={MAX_DEVICE_NAME_LEN} characters"
     );
-    ensure!(
-        !name.starts_with('-') && !name.ends_with('-'),
-        "device name {name:?} must not start or end with '-'"
-    );
-    ensure!(
-        name.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-        "device name {name:?} must contain only lowercase ASCII letters, digits, or '-'"
-    );
+    for label in name.split('.') {
+        ensure!(
+            (1..=63).contains(&label.len()),
+            "device name {name:?} contains an empty or >63-char label"
+        );
+        ensure!(
+            !label.starts_with('-') && !label.ends_with('-'),
+            "device name {name:?} label {label:?} must not start or end with '-'"
+        );
+        ensure!(
+            label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
+            "device name {name:?} must contain only lowercase ASCII letters, digits, '-', or '.'"
+        );
+    }
     Ok(())
 }
 

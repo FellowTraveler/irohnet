@@ -80,7 +80,13 @@ sudo ./deploy/linux/uninstall-linux.sh
    ```
 3. Keep `/etc/irohnet/<name>` read-only (`root:irohnet`, `0440`/`0640` on `device.key`) and put mutable bundle state in `/var/lib/irohnet/<name>/` (created automatically by systemd's `StateDirectory=irohnet/%i`):
    - `bundle_path = "/var/lib/irohnet/<name>/bundle.signed"` (or keep `bundle_path` in `/etc` and set `serial_state_path = "/var/lib/irohnet/<name>/bundle.signed.serial"` if bundles are managed out-of-band)
-   - unique `dev_name` (e.g. `iroh-work`, `iroh-home`), `status_socket_path = "/run/irohnet/<name>/irohnet.sock"`, and distinct `dns_listen_addr` / `dns_tld` (or omit `dns_listen_addr`).
+   - unique `dev_name` (e.g. `iroh-work`, `iroh-home`), `status_socket_path = "/run/irohnet/<name>/irohnet.sock"`, and `dns_listen_addr = "<local-virtual-ipv4>:10053"` (or loopback) with distinct `dns_tld`.
+   - With `dns_listen_addr` bound to each mesh's local TUN IPv4, `systemd-resolved` per-interface split-DNS works natively for every network:
+     ```sh
+     sudo resolvectl dns iroh-home 10.77.0.1:10053
+     sudo resolvectl domain iroh-home '~home'
+     sudo resolvectl dnssec iroh-home no
+     ```
 4. Start each instance:
    ```sh
    sudo systemctl enable --now irohnet@work irohnet@home

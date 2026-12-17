@@ -1,6 +1,6 @@
 //! `irohnet up` daemon startup, live status snapshot builder, and graceful shutdown.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Instant};
+use std::{collections::HashMap, net::Ipv4Addr, path::PathBuf, sync::Arc, time::Instant};
 
 use anyhow::{Context as _, bail};
 use easytier::instance::factory::NativeInstanceFactory;
@@ -28,7 +28,9 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
 
     let started_at = Instant::now();
     let bg_cancel = CancellationToken::new();
-    let (iroh, et_config, transport, has_relays, bundle_ctx) = if node_cfg.is_bundle_mode() {
+    let (iroh, et_config, transport, has_relays, local_vip, dns_catalog, bundle_ctx) = if node_cfg
+        .is_bundle_mode()
+    {
         let admin_pubkey = node_cfg
             .admin_pubkey
             .ok_or_else(|| anyhow::anyhow!("admin_pubkey missing in bundle mode"))?;
@@ -45,21 +47,9 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         let resolved = node_cfg.resolve_with_bundle(local_id, &initial_bundle)?;
         let compiled = Arc::new(CompiledPolicy::compile(initial_bundle.payload())?);
         let guard = Arc::new(MeshGuard::new(local_id, compiled));
-        let dns_catalog = if let Some(dns_addr) = node_cfg.dns_listen_addr {
-            let catalog = DnsCatalogHandle::new(DnsCatalog::from_bundle(initial_bundle.payload()));
-            let dns_server =
-                MeshDnsServer::bind(dns_addr, node_cfg.dns_tld.clone(), catalog.clone()).await?;
-            tracing::info!(
-                listen = %dns_server.local_addr(),
-                tld = %dns_server.tld(),
-                entries = catalog.load().len(),
-                "starting authoritative mesh DNS responder"
-            );
-            dns_server.spawn(bg_cancel.clone());
-            Some(catalog)
-        } else {
-            None
-        };
+        let dns_catalog = node_cfg
+            .dns_listen_addr
+            .map(|_| DnsCatalogHandle::new(DnsCatalog::from_bundle(initial_bundle.payload())));
 
         tracing::info!(
             hostname = %resolved.hostname,
@@ -79,37 +69,38 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
             .await
             .context("failed to start iroh endpoint")?;
         let registry = Arc::new(ConnectionRegistry::with_allowlist(iroh.allowlist().clone()));
-        let runtime =
-            BundleRuntime::with_dns(local_id, iroh.clone(), store, guard, registry, dns_catalog);
+        let runtime = BundleRuntime::with_dns(
+            local_id,
+            iroh.clone(),
+            store,
+            guard,
+            registry,
+            dns_catalog.clone(),
+        );
         runtime.spawn_background_tasks(bg_cancel.clone());
 
         let transport = build_guarded_external_transport(&iroh, runtime.clone());
         let et_config = node_cfg.to_bundle_easytier_config(local_id, &resolved)?;
+        let local_vip = resolved.virtual_ipv4.address();
         (
             iroh,
             et_config,
             transport,
             has_relays,
+            local_vip,
+            dns_catalog,
             Some((runtime, resolved)),
         )
     } else {
         let virtual_ipv4 = node_cfg
             .virtual_ipv4
             .ok_or_else(|| anyhow::anyhow!("virtual_ipv4 missing in validated static config"))?;
-        if let Some(dns_addr) = node_cfg.dns_listen_addr {
-            let catalog = DnsCatalogHandle::new(DnsCatalog::from_entries([(
+        let dns_catalog = node_cfg.dns_listen_addr.map(|_| {
+            DnsCatalogHandle::new(DnsCatalog::from_entries([(
                 node_cfg.hostname.clone(),
                 virtual_ipv4.address(),
-            )]));
-            let dns_server =
-                MeshDnsServer::bind(dns_addr, node_cfg.dns_tld.clone(), catalog).await?;
-            tracing::info!(
-                listen = %dns_server.local_addr(),
-                tld = %dns_server.tld(),
-                "starting static-mode mesh DNS responder"
-            );
-            dns_server.spawn(bg_cancel.clone());
-        }
+            )]))
+        });
         tracing::info!(
             hostname = %node_cfg.hostname,
             endpoint_id = %local_id,
@@ -126,7 +117,15 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
                 .context("failed to start iroh endpoint")?;
         let transport = build_external_transport(&iroh);
         let et_config = node_cfg.to_easytier_config(local_id)?;
-        (iroh, et_config, transport, has_relays, None)
+        (
+            iroh,
+            et_config,
+            transport,
+            has_relays,
+            virtual_ipv4.address(),
+            dns_catalog,
+            None,
+        )
     };
 
     if has_relays {
@@ -150,6 +149,26 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         .start()
         .await
         .context("failed to start EasyTier instance")?;
+
+    // Bind mesh DNS AFTER instance.start() so binding the node's own local TUN
+    // IPv4 (for per-interface Linux systemd-resolved split-DNS) succeeds once
+    // the TUN interface address is assigned.
+    if let (Some(dns_addr), Some(catalog)) = (node_cfg.dns_listen_addr, dns_catalog) {
+        let dns_server = bind_mesh_dns(
+            dns_addr,
+            local_vip,
+            node_cfg.dns_tld.clone(),
+            catalog.clone(),
+        )
+        .await?;
+        tracing::info!(
+            listen = %dns_server.local_addr(),
+            tld = %dns_server.tld(),
+            entries = catalog.load().len(),
+            "starting authoritative mesh DNS responder"
+        );
+        dns_server.spawn(bg_cancel.clone());
+    }
 
     // Bind status socket AFTER instance.start() succeeds so startup errors
     // never leave a stale socket on disk. Works in both signed-bundle and static modes.
@@ -298,6 +317,39 @@ fn build_status_provider(
             peers: Vec::new(),
         })
     }
+}
+
+async fn bind_mesh_dns(
+    listen_addr: std::net::SocketAddr,
+    local_vip: Ipv4Addr,
+    tld: String,
+    catalog: DnsCatalogHandle,
+) -> anyhow::Result<MeshDnsServer> {
+    let attempts = if listen_addr.ip().is_loopback() {
+        1
+    } else {
+        15
+    };
+    let mut last_err = None;
+    for attempt in 0..attempts {
+        match MeshDnsServer::bind_with_allowed_ip(
+            listen_addr,
+            Some(local_vip),
+            tld.clone(),
+            catalog.clone(),
+        )
+        .await
+        {
+            Ok(server) => return Ok(server),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt + 1 < attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("failed to bind mesh DNS on {listen_addr}")))
 }
 
 async fn wait_for_shutdown_signal() -> anyhow::Result<()> {

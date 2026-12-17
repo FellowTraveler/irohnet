@@ -9,7 +9,7 @@
 mod builder;
 
 use std::{
-    net::{Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     bundle::SignedBundle,
     dns::{DEFAULT_DNS_TLD, validate_dns_tld},
+    endpoint::validate_relay_auth_token,
     mdns::MdnsMode,
 };
 
@@ -94,6 +95,10 @@ pub struct NodeConfig {
     /// Require iroh relay protocol v3 (`iroh-relay` 1.6.0+ with `relay_urls`).
     #[serde(default)]
     pub require_relay_v3: bool,
+    /// Optional bearer token (`Authorization: Bearer <token>`) for private
+    /// `iroh-relay` servers configured with `access.shared_token`.
+    #[serde(default)]
+    pub relay_auth_token: Option<String>,
     /// Local-network mDNS discovery mode (`"listen"` default, `"advertise"` for
     /// LAN servers, or `"off"`). Forced to `"off"` when `relay_only = true`.
     #[serde(default)]
@@ -101,8 +106,8 @@ pub struct NodeConfig {
     /// Additional IPv4/IPv6 CIDRs excluded from iroh direct underlay path selection.
     #[serde(default)]
     pub exclude_cidrs: Vec<IpCidr>,
-    /// Optional loopback-only UDP address for the authoritative mesh DNS
-    /// responder (for example `127.0.0.1:10053`, paired with `/etc/resolver/mesh`).
+    /// Optional loopback or local mesh TUN UDP address for the authoritative mesh
+    /// DNS responder (for example `127.0.0.1:10053` or `<virtual_ipv4>:10053`).
     #[serde(default)]
     pub dns_listen_addr: Option<SocketAddr>,
     /// Authoritative top-level domain served by mesh DNS (defaults to `"mesh"`).
@@ -203,9 +208,22 @@ impl NodeConfig {
         );
         if let Some(dns_addr) = self.dns_listen_addr {
             ensure!(
-                dns_addr.ip().is_loopback(),
-                "dns_listen_addr {dns_addr} must be a loopback address (e.g. 127.0.0.1:10053)"
+                !dns_addr.ip().is_unspecified() && !dns_addr.ip().is_multicast(),
+                "dns_listen_addr {dns_addr} must be loopback or this node's virtual_ipv4"
             );
+            if !self.is_bundle_mode() {
+                let allowed = dns_addr.ip().is_loopback()
+                    || self
+                        .virtual_ipv4
+                        .is_some_and(|vip| dns_addr.ip() == IpAddr::V4(vip.address()));
+                ensure!(
+                    allowed,
+                    "dns_listen_addr {dns_addr} must be loopback or this node's virtual_ipv4"
+                );
+            }
+        }
+        if let Some(ref tok) = self.relay_auth_token {
+            validate_relay_auth_token(tok)?;
         }
         validate_dns_tld(&self.dns_tld)?;
 
@@ -275,6 +293,13 @@ impl NodeConfig {
 
         let virtual_ipv4 = Ipv4Inet::new(local_dev.ipv4, payload.subnet.network_length())
             .context("failed to build virtual_ipv4 from bundle")?;
+        if let Some(dns_addr) = self.dns_listen_addr {
+            ensure!(
+                dns_addr.ip().is_loopback() || dns_addr.ip() == IpAddr::V4(local_dev.ipv4),
+                "dns_listen_addr {dns_addr} must be loopback or this node's bundle virtual_ipv4 ({})",
+                local_dev.ipv4
+            );
+        }
         let peers = payload
             .devices
             .iter()

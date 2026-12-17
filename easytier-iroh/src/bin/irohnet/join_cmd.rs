@@ -9,8 +9,8 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
 use easytier_iroh::{
-    bundle::BundleStore,
-    bundle_store::atomic_write,
+    bundle::{BundleStore, validate_device_name},
+    bundle_store::{atomic_write, atomic_write_with_mode},
     invite::{
         InviteToken, generate_node_toml, join_with_invite, now_unix_secs, sanitize_device_name,
     },
@@ -94,9 +94,23 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
     }
 
     let hostname = match args.name {
-        Some(raw) => sanitize_device_name(&raw)?,
+        Some(raw) => {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if validate_device_name(&trimmed).is_ok() {
+                trimmed
+            } else {
+                sanitize_device_name(&raw)?
+            }
+        }
         None => match &invite.suggested_name {
-            Some(suggested) => sanitize_device_name(suggested)?,
+            Some(suggested) => {
+                let trimmed = suggested.trim().to_ascii_lowercase();
+                if validate_device_name(&trimmed).is_ok() {
+                    trimmed
+                } else {
+                    sanitize_device_name(suggested)?
+                }
+            }
             None => {
                 let os_host = gethostname::gethostname().to_string_lossy().into_owned();
                 sanitize_device_name(&os_host)?
@@ -150,8 +164,14 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
         &args.status_socket,
         &outcome.dns_tld,
         require_relay_v3,
+        invite.relay_auth_token.as_deref(),
     )?;
-    atomic_write(&node_toml_path, node_toml.as_bytes())?;
+    let node_toml_mode = if invite.relay_auth_token.is_some() {
+        0o600
+    } else {
+        0o644
+    };
+    atomic_write_with_mode(&node_toml_path, node_toml.as_bytes(), node_toml_mode)?;
     drop(device_key);
 
     print_join_success(&invite, &outcome, &key_path, &bundle_path, &node_toml_path);

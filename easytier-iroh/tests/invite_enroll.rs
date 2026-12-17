@@ -42,6 +42,7 @@ async fn invite_and_join_enrolls_device_and_verifies_signed_bundle() {
         network_name: "irohnet-test".to_owned(),
         suggested_name: Some("macbook-air".to_owned()),
         relay_urls: vec![],
+        relay_auth_token: None,
         direct_addrs: vec![],
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         ttl: Duration::from_secs(30),
@@ -117,6 +118,7 @@ async fn invite_rejects_wrong_token_then_accepts_valid_joiner() {
         network_name: "irohnet-test".to_owned(),
         suggested_name: None,
         relay_urls: vec![],
+        relay_auth_token: None,
         direct_addrs: vec![],
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         ttl: Duration::from_secs(30),
@@ -189,6 +191,7 @@ async fn join_rejects_expired_invite_and_wrong_admin_signature() {
         direct_addrs: vec!["127.0.0.1:1".parse().unwrap()],
         network_name: "irohnet-test".to_owned(),
         suggested_name: None,
+        relay_auth_token: None,
     };
     let err = join_with_invite(&expired, joiner_key.clone(), "late-mac")
         .await
@@ -201,6 +204,7 @@ async fn join_rejects_expired_invite_and_wrong_admin_signature() {
         network_name: "irohnet-test".to_owned(),
         suggested_name: None,
         relay_urls: vec![],
+        relay_auth_token: None,
         direct_addrs: vec![],
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         ttl: Duration::from_secs(30),

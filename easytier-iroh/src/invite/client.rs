@@ -8,7 +8,12 @@ use iroh::{
     address_lookup::MemoryLookup, endpoint::presets,
 };
 
-use crate::{ENROLL_ALPN, bundle::SignedBundle, dns::validate_dns_tld, hex};
+use crate::{
+    ENROLL_ALPN,
+    bundle::{SignedBundle, validate_device_name},
+    dns::validate_dns_tld,
+    hex,
+};
 
 use super::{
     provisioning::{now_unix_secs, sanitize_device_name},
@@ -40,13 +45,22 @@ pub async fn join_with_invite(
         !invite.is_expired_at(now),
         "invite link has expired; ask the admin to generate a fresh invite"
     );
-    let clean_hostname = sanitize_device_name(hostname)?;
+    let trimmed = hostname.trim().to_ascii_lowercase();
+    let clean_hostname = if validate_device_name(&trimmed).is_ok() {
+        trimmed
+    } else {
+        sanitize_device_name(hostname)?
+    };
     let local_id = device_secret.public();
 
     let relay_mode = if invite.relay_urls.is_empty() {
         RelayMode::Disabled
     } else {
-        RelayMode::Custom(RelayMap::from_iter(invite.relay_urls.clone()))
+        let mut map = RelayMap::from_iter(invite.relay_urls.clone());
+        if let Some(ref tok) = invite.relay_auth_token {
+            map = map.with_auth_token(tok.clone());
+        }
+        RelayMode::Custom(map)
     };
 
     let lookup = MemoryLookup::new();

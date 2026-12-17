@@ -10,7 +10,7 @@ use std::{
 };
 
 use iroh::{
-    EndpointId,
+    EndpointId, RelayUrl, TransportAddr,
     endpoint::{Connection, VarInt},
 };
 
@@ -19,7 +19,12 @@ use crate::admission::PeerAllowlist;
 /// Application close code sent when a live peer is revoked by a newer bundle.
 pub const CODE_PEER_REVOKED: VarInt = VarInt::from_u32(0x1003);
 
+/// Application close code sent when a peer tunnel is bounced because its active
+/// relay URL was removed by a newer signed bundle.
+pub const CODE_RELAY_CHANGED: VarInt = VarInt::from_u32(0x1004);
+
 const REASON_PEER_REVOKED: &[u8] = b"peer revoked";
+const REASON_RELAY_CHANGED: &[u8] = b"relay removed by bundle";
 
 /// Maximum concurrent active connections retained per allowed peer.
 const MAX_CONNS_PER_PEER: usize = 4;
@@ -85,7 +90,7 @@ impl ConnectionRegistry {
             .unwrap_or_else(|e| e.into_inner())
             .remove(peer)
             .unwrap_or_default();
-        close_connections(removed, REASON_PEER_REVOKED)
+        close_connections(removed, CODE_PEER_REVOKED, REASON_PEER_REVOKED)
     }
 
     /// Closes and removes all tracked connections whose remote [`EndpointId`]
@@ -104,7 +109,7 @@ impl ConnectionRegistry {
                 }
             });
         }
-        close_connections(to_close, REASON_PEER_REVOKED)
+        close_connections(to_close, CODE_PEER_REVOKED, REASON_PEER_REVOKED)
     }
 
     /// Closes every tracked connection (used when the local device is revoked).
@@ -113,7 +118,36 @@ impl ConnectionRegistry {
             let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
             map.drain().flat_map(|(_, conns)| conns).collect()
         };
-        close_connections(drained, reason)
+        close_connections(drained, CODE_PEER_REVOKED, reason)
+    }
+
+    /// Closes tracked peer connections whose currently selected path uses a
+    /// relay URL in `removed_relays`, prompting immediate reconnect on the new
+    /// relay set while leaving direct IP tunnels and migrated tunnels untouched.
+    pub fn close_for_removed_relays(&self, removed_relays: &HashSet<RelayUrl>) -> usize {
+        if removed_relays.is_empty() {
+            return 0;
+        }
+        let mut to_close = Vec::new();
+        {
+            let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+            map.retain(|_, conns| {
+                let mut kept = Vec::with_capacity(conns.len());
+                for conn in conns.drain(..) {
+                    if conn.close_reason().is_some() {
+                        continue;
+                    }
+                    if selected_relay_url(&conn).is_some_and(|u| removed_relays.contains(&u)) {
+                        to_close.push(conn);
+                    } else {
+                        kept.push(conn);
+                    }
+                }
+                *conns = kept;
+                !conns.is_empty()
+            });
+        }
+        close_connections(to_close, CODE_RELAY_CHANGED, REASON_RELAY_CHANGED)
     }
 
     /// Returns the number of currently open tracked connections.
@@ -160,11 +194,20 @@ fn conn_path_rank(conn: &Connection) -> u8 {
     }
 }
 
-fn close_connections(conns: Vec<Connection>, reason: &[u8]) -> usize {
+fn selected_relay_url(conn: &Connection) -> Option<RelayUrl> {
+    let paths = conn.paths();
+    let selected = paths.iter().find(|p| p.is_selected())?;
+    match selected.remote_addr() {
+        TransportAddr::Relay(url) => Some(url.clone()),
+        _ => None,
+    }
+}
+
+fn close_connections(conns: Vec<Connection>, code: VarInt, reason: &[u8]) -> usize {
     let mut closed = 0;
     for conn in conns {
         if conn.close_reason().is_none() {
-            conn.close(CODE_PEER_REVOKED, reason);
+            conn.close(code, reason);
             closed += 1;
         }
     }
@@ -198,6 +241,7 @@ mod tests {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
             require_relay_v3: false,
+            relay_auth_token: None,
             excluded_cidrs: Vec::new(),
             mdns: MdnsMode::Off,
             extra_alpns: Vec::new(),
@@ -216,6 +260,7 @@ mod tests {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
             require_relay_v3: false,
+            relay_auth_token: None,
             excluded_cidrs: Vec::new(),
             mdns: MdnsMode::Off,
             extra_alpns: Vec::new(),
@@ -237,6 +282,12 @@ mod tests {
 
         let registry = ConnectionRegistry::new();
         registry.register(server_conn);
+        assert_eq!(registry.active_count(), 1);
+
+        // Direct loopback connection must NOT be closed by close_for_removed_relays.
+        let removed: HashSet<RelayUrl> =
+            ["https://old-relay.example.invalid/".parse().unwrap()].into();
+        assert_eq!(registry.close_for_removed_relays(&removed), 0);
         assert_eq!(registry.active_count(), 1);
 
         // Revoking client by removing it from allowed set must close the QUIC conn.

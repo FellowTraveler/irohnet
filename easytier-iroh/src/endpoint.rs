@@ -26,7 +26,34 @@ use crate::{
     admission::PeerAllowlist,
     mdns::{MdnsMode, attach_mdns_lookup},
     path_selector::MeshPathSelector,
+    registry::ConnectionRegistry,
 };
+
+/// Maximum length in bytes of a relay bearer authorization token.
+pub const MAX_RELAY_AUTH_TOKEN_BYTES: usize = 256;
+
+/// Validates a relay bearer authorization token (`Authorization: Bearer <tok>`).
+pub fn validate_relay_auth_token(token: &str) -> anyhow::Result<()> {
+    ensure!(!token.is_empty(), "relay_auth_token must not be empty");
+    ensure!(
+        token.len() <= MAX_RELAY_AUTH_TOKEN_BYTES,
+        "relay_auth_token exceeds {MAX_RELAY_AUTH_TOKEN_BYTES} bytes"
+    );
+    ensure!(
+        token.bytes().all(|b| (0x21..=0x7e).contains(&b)),
+        "relay_auth_token must contain only printable non-whitespace ASCII characters"
+    );
+    Ok(())
+}
+
+#[derive(Clone)]
+struct RedactedToken(Arc<String>);
+
+impl std::fmt::Debug for RedactedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\"<redacted>\"")
+    }
+}
 
 /// Peer tunnels never accept bidirectional QUIC streams.
 const MAX_CONCURRENT_BIDI_STREAMS: u32 = 0;
@@ -57,6 +84,9 @@ pub struct IrohEndpointConfig {
     /// Require relay protocol v3 (`iroh-relay` 1.6.0+ with configured
     /// `relay_urls`), preventing relay-to-relay handshake replay attacks.
     pub require_relay_v3: bool,
+    /// Optional bearer token sent to relays (`Authorization: Bearer <token>`)
+    /// when `iroh-relay` is configured with `access.shared_token`.
+    pub relay_auth_token: Option<String>,
     /// Virtual IPv4/IPv6 subnets (such as the mesh TUN CIDR and coexisting VPN
     /// ranges like Tailscale) that iroh must never select as direct underlay paths.
     pub excluded_cidrs: Vec<IpCidr>,
@@ -75,6 +105,10 @@ impl std::fmt::Debug for IrohEndpointConfig {
             .field("bind_addr", &self.bind_addr)
             .field("disable_ip_transports", &self.disable_ip_transports)
             .field("require_relay_v3", &self.require_relay_v3)
+            .field(
+                "relay_auth_token",
+                &self.relay_auth_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("excluded_cidrs", &self.excluded_cidrs)
             .field("mdns", &self.mdns)
             .field("extra_alpns_count", &self.extra_alpns.len())
@@ -90,6 +124,7 @@ pub struct IrohEndpoint {
     lookup: MemoryLookup,
     allowlist: PeerAllowlist,
     relay_urls: Arc<Mutex<Vec<RelayUrl>>>,
+    relay_auth_token: Option<RedactedToken>,
     known_peers: Arc<Mutex<HashSet<EndpointId>>>,
     excluded_cidrs: Arc<ArcSwap<Vec<IpCidr>>>,
 }
@@ -109,6 +144,10 @@ impl IrohEndpoint {
             !config.disable_ip_transports || config.mdns == MdnsMode::Off,
             "mdns must be Off when disable_ip_transports is true"
         );
+        if let Some(ref tok) = config.relay_auth_token {
+            validate_relay_auth_token(tok)?;
+        }
+        let relay_auth_token = config.relay_auth_token.map(|t| RedactedToken(Arc::new(t)));
 
         let local_id = config.secret_key.public();
 
@@ -133,7 +172,11 @@ impl IrohEndpoint {
         let relay_mode = if config.relay_urls.is_empty() {
             RelayMode::Disabled
         } else {
-            RelayMode::Custom(RelayMap::from_iter(config.relay_urls.clone()))
+            let mut map = RelayMap::from_iter(config.relay_urls.clone());
+            if let Some(ref tok) = relay_auth_token {
+                map = map.with_auth_token(tok.0.as_str());
+            }
+            RelayMode::Custom(map)
         };
 
         let mut alpns = Vec::with_capacity(1 + config.extra_alpns.len());
@@ -192,6 +235,7 @@ impl IrohEndpoint {
             lookup,
             allowlist,
             relay_urls: Arc::new(Mutex::new(config.relay_urls)),
+            relay_auth_token,
             known_peers: Arc::new(Mutex::new(initial_peers)),
             excluded_cidrs,
         })
@@ -240,6 +284,19 @@ impl IrohEndpoint {
     /// Refreshes addressing hints in `MemoryLookup` and hot-updates the live
     /// `iroh::Endpoint` `RelayMap` when `relay_urls` change, pruning removed peers.
     pub fn sync_peers(&self, relay_urls: &[RelayUrl], peers: &[PeerHint]) {
+        self.sync_peers_with_registry(relay_urls, peers, None);
+    }
+
+    /// Like [`Self::sync_peers`], and after removing obsolete relays from the
+    /// endpoint's `RelayMap`, closes any live peer tunnels in `registry` still
+    /// pinned to a removed relay so EasyTier reconnects immediately over the
+    /// new relay set.
+    pub fn sync_peers_with_registry(
+        &self,
+        relay_urls: &[RelayUrl],
+        peers: &[PeerHint],
+        registry: Option<Arc<ConnectionRegistry>>,
+    ) {
         let prev_relays: HashSet<RelayUrl> = {
             let mut guard = self.relay_urls.lock().unwrap_or_else(|e| e.into_inner());
             let prev = guard.iter().cloned().collect();
@@ -251,15 +308,31 @@ impl IrohEndpoint {
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
             let ep = self.endpoint.clone();
+            let auth_token = self.relay_auth_token.clone();
             let to_add: Vec<RelayUrl> = next_relays.difference(&prev_relays).cloned().collect();
             let to_remove: Vec<RelayUrl> = prev_relays.difference(&next_relays).cloned().collect();
             handle.spawn(async move {
                 for url in to_add {
-                    let cfg = Arc::new(RelayConfig::from(url.clone()));
-                    ep.insert_relay(url, cfg).await;
+                    let mut cfg = RelayConfig::from(url.clone());
+                    if let Some(ref tok) = auth_token {
+                        cfg = cfg.with_auth_token(tok.0.as_str());
+                    }
+                    ep.insert_relay(url, Arc::new(cfg)).await;
                 }
-                for url in to_remove {
-                    ep.remove_relay(&url).await;
+                for url in &to_remove {
+                    ep.remove_relay(url).await;
+                }
+                if !to_remove.is_empty()
+                    && let Some(reg) = registry
+                {
+                    let removed_set: HashSet<RelayUrl> = to_remove.into_iter().collect();
+                    let closed = reg.close_for_removed_relays(&removed_set);
+                    if closed > 0 {
+                        tracing::info!(
+                            closed_conns = closed,
+                            "closed peer tunnels pinned to removed relay(s) to trigger reconnect"
+                        );
+                    }
                 }
             });
         }

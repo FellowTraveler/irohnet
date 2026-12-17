@@ -9,9 +9,10 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
 use easytier_iroh::{
-    bundle::{BundleDevice, SignedBundle},
+    bundle::{BundleDevice, SignedBundle, validate_device_name},
     bundle_store::atomic_write,
     dns::validate_dns_tld,
+    endpoint::validate_relay_auth_token,
     invite::{
         ApprovalDecision, DEFAULT_INVITE_TTL_SECS, InviteServer, InviteServerConfig,
         next_available_ipv4, sanitize_device_name,
@@ -68,6 +69,19 @@ pub struct InviteArgs {
     #[arg(long = "relay")]
     pub relays: Vec<RelayUrl>,
 
+    /// Optional relay bearer token (or set IROHNET_RELAY_AUTH_TOKEN) embedded in the invite.
+    #[arg(
+        long,
+        env = "IROHNET_RELAY_AUTH_TOKEN",
+        hide_env_values = true,
+        conflicts_with = "relay_auth_token_file"
+    )]
+    pub relay_auth_token: Option<String>,
+
+    /// Path to a file containing the relay bearer token (avoids exposing it in CLI argv).
+    #[arg(long, conflicts_with = "relay_auth_token")]
+    pub relay_auth_token_file: Option<PathBuf>,
+
     /// Optional direct socket address hint(s) (useful for relay-less LAN invites).
     #[arg(long = "direct-addr")]
     pub direct_addrs: Vec<SocketAddr>,
@@ -117,7 +131,12 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
 
     let suggested_name = match &args.name {
         Some(raw) => {
-            let clean = sanitize_device_name(raw)?;
+            let trimmed = raw.trim().to_ascii_lowercase();
+            let clean = if validate_device_name(&trimmed).is_ok() {
+                trimmed
+            } else {
+                sanitize_device_name(raw)?
+            };
             ensure!(
                 !initial_payload.devices.iter().any(|d| d.name == clean),
                 "--name {clean:?} is already assigned in {}",
@@ -144,11 +163,26 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
         args.relays.clone()
     };
 
+    let relay_auth_token = match (&args.relay_auth_token, &args.relay_auth_token_file) {
+        (Some(tok), _) => Some(tok.clone()),
+        (None, Some(path)) => {
+            let raw = std::fs::read_to_string(path).with_context(|| {
+                format!("failed to read relay auth token file {}", path.display())
+            })?;
+            Some(raw.trim().to_owned())
+        }
+        (None, None) => None,
+    };
+    if let Some(ref tok) = relay_auth_token {
+        validate_relay_auth_token(tok)?;
+    }
+
     let server = InviteServer::bind(InviteServerConfig {
         admin_pubkey,
         network_name: initial_payload.network_name.clone(),
         suggested_name: suggested_name.clone(),
         relay_urls,
+        relay_auth_token,
         direct_addrs: args.direct_addrs.clone(),
         bind_addr: None,
         ttl: Duration::from_secs(args.ttl),

@@ -6,10 +6,71 @@ use std::{
 };
 
 use anyhow::{Context as _, anyhow, ensure};
-use iroh::Endpoint;
+use iroh::{Endpoint, EndpointId, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
 
-use crate::bundle::MAX_BUNDLE_BYTES;
+use crate::bundle::{MAX_BUNDLE_BYTES, SignedBundle};
+
+/// Information presented to the admin when a joining device connects with a valid token.
+#[derive(Debug, Clone)]
+pub struct PendingJoin {
+    pub endpoint_id: EndpointId,
+    pub requested_hostname: String,
+}
+
+/// Admin's decision after inspecting a [`PendingJoin`].
+pub enum ApprovalDecision {
+    Approve {
+        signed_bundle: Box<SignedBundle>,
+        assigned_name: String,
+        assigned_ipv4: Ipv4Addr,
+        dns_tld: String,
+    },
+    Reject {
+        reason: String,
+    },
+}
+
+/// Summary returned to the inviter after successfully enrolling a device.
+#[derive(Debug, Clone)]
+pub struct EnrolledDevice {
+    pub endpoint_id: EndpointId,
+    pub name: String,
+    pub ipv4: Ipv4Addr,
+    pub serial: u64,
+    pub signed_bundle: SignedBundle,
+}
+
+/// Configuration for creating a one-time [`super::InviteServer`].
+#[derive(Clone)]
+pub struct InviteServerConfig {
+    pub admin_pubkey: PublicKey,
+    pub network_name: String,
+    pub suggested_name: Option<String>,
+    pub relay_urls: Vec<RelayUrl>,
+    pub relay_auth_token: Option<String>,
+    pub direct_addrs: Vec<SocketAddr>,
+    pub bind_addr: Option<SocketAddr>,
+    pub ttl: Duration,
+}
+
+impl std::fmt::Debug for InviteServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InviteServerConfig")
+            .field("admin_pubkey", &self.admin_pubkey)
+            .field("network_name", &self.network_name)
+            .field("suggested_name", &self.suggested_name)
+            .field("relay_urls", &self.relay_urls)
+            .field(
+                "relay_auth_token",
+                &self.relay_auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .field("direct_addrs", &self.direct_addrs)
+            .field("bind_addr", &self.bind_addr)
+            .field("ttl", &self.ttl)
+            .finish()
+    }
+}
 
 pub(super) const MAX_ENROLL_REQ_BYTES: usize = 4 * 1024;
 pub(super) const MAX_ENROLL_RESP_BYTES: usize = MAX_BUNDLE_BYTES * 2 + 8 * 1024;

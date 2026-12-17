@@ -51,6 +51,7 @@ fn invite_uri_round_trips_relays_direct_addrs_and_wrapped_whitespace() {
         ],
         network_name: "irohnet".to_owned(),
         suggested_name: Some("macbook-air".to_owned()),
+        relay_auth_token: None,
     };
 
     let uri = token.encode_uri().unwrap();
@@ -82,6 +83,7 @@ fn invite_decode_rejects_bad_prefix_and_trailing_bytes() {
         direct_addrs: vec![],
         network_name: "net".to_owned(),
         suggested_name: None,
+        relay_auth_token: None,
     };
     let uri = token.encode_uri().unwrap();
     let mut raw = URL_SAFE_NO_PAD
@@ -129,9 +131,16 @@ fn debug_redacts_invite_secret() {
         direct_addrs: vec![],
         network_name: "irohnet".to_owned(),
         suggested_name: None,
+        relay_auth_token: Some("super-secret-relay-token".to_owned()),
     };
     let dbg = format!("{token:?}");
     assert!(dbg.contains("secret: \"<redacted>\""));
     assert!(!dbg.contains("222, 222"));
     assert!(!dbg.contains("dededede"));
+    assert!(!dbg.contains("super-secret-relay-token"));
+
+    // v2 invite URI round-trips relay_auth_token cleanly.
+    let uri = token.encode_uri().unwrap();
+    let decoded = InviteToken::decode_uri(&uri).unwrap();
+    assert_eq!(decoded, token);
 }

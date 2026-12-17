@@ -72,6 +72,63 @@ fn resolves_a_aaaa_ptr_nxdomain_and_refused_cleanly() {
 }
 
 #[test]
+fn resolves_hierarchical_dotted_device_names_ptr_and_rfc8020_ent() {
+    use crate::bundle::validate_device_name;
+
+    for ok in [
+        "files.us-east",
+        "files.eu-west",
+        "db.cloud",
+        "web1.app",
+        "prod.api",
+        "dev.api",
+    ] {
+        assert!(validate_device_name(ok).is_ok(), "{ok} should be valid");
+    }
+    for bad in [
+        "",
+        ".leading",
+        "trailing.",
+        "double..dot",
+        "-bad.label",
+        "bad.-label",
+        "Upper.case",
+    ] {
+        assert!(validate_device_name(bad).is_err(), "{bad} should fail");
+    }
+
+    let catalog = DnsCatalog::from_entries([
+        ("files.us-east".to_owned(), "10.77.0.10".parse().unwrap()),
+        ("prod.api".to_owned(), "10.77.0.20".parse().unwrap()),
+    ]);
+
+    // Multi-label A lookup (case-insensitive).
+    let q_a = build_query(0x2001, "PROD.API.corp", QTYPE_A);
+    let r_a = handle_dns_query(&q_a, "corp", &catalog).unwrap();
+    assert_eq!(rcode(&r_a), RCODE_NOERROR);
+    assert_eq!(ancount(&r_a), 1);
+    assert_eq!(&r_a[r_a.len() - 4..], &[10, 77, 0, 20]);
+
+    // RFC 8020 Empty Non-Terminal (`api.corp`) must return NOERROR NODATA, not NXDOMAIN.
+    let q_ent = build_query(0x2002, "api.corp", QTYPE_A);
+    let r_ent = handle_dns_query(&q_ent, "corp", &catalog).unwrap();
+    assert_eq!(rcode(&r_ent), RCODE_NOERROR);
+    assert_eq!(ancount(&r_ent), 0);
+
+    // Unknown sibling under the ENT returns NXDOMAIN.
+    let q_nx = build_query(0x2003, "staging.api.corp", QTYPE_A);
+    let r_nx = handle_dns_query(&q_nx, "corp", &catalog).unwrap();
+    assert_eq!(rcode(&r_nx), RCODE_NXDOMAIN);
+
+    // Reverse PTR encodes all labels cleanly (`prod.api.corp.`).
+    let q_ptr = build_query(0x2004, "20.0.77.10.in-addr.arpa", QTYPE_PTR);
+    let r_ptr = handle_dns_query(&q_ptr, "corp", &catalog).unwrap();
+    assert_eq!(rcode(&r_ptr), RCODE_NOERROR);
+    assert_eq!(ancount(&r_ptr), 1);
+    assert!(r_ptr.ends_with(b"\x04prod\x03api\x04corp\x00"));
+}
+
+#[test]
 fn dns_parser_never_panics_on_adversarial_inputs() {
     let catalog = DnsCatalog::from_entries([("a".to_owned(), "10.77.0.1".parse().unwrap())]);
     let mut state: u64 = 0xfeed_face_cafe_beef;
@@ -164,8 +221,8 @@ async fn udp_server_refuses_non_loopback_and_updates_live_on_catalog_swap() {
 fn rejects_oversized_queries_non_strict_arpa_and_invalid_ptr_labels() {
     let catalog = DnsCatalog::from_entries([
         ("mac-arm".to_owned(), "10.77.0.1".parse().unwrap()),
-        // Malformed hostname (contains dot) must not emit corrupt DNS wire labels on PTR.
-        ("bad.name".to_owned(), "10.77.0.9".parse().unwrap()),
+        // Malformed hostname (empty label `..`) must not emit corrupt DNS wire labels on PTR.
+        ("bad..name".to_owned(), "10.77.0.9".parse().unwrap()),
     ]);
 
     // Oversized datagram (> 1232 bytes) must be dropped cleanly.

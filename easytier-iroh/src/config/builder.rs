@@ -92,6 +92,7 @@ impl NodeConfig {
             bind_addr: self.bind_addr,
             disable_ip_transports: self.relay_only,
             require_relay_v3: self.require_relay_v3,
+            relay_auth_token: self.relay_auth_token.clone(),
             excluded_cidrs: excluded,
             mdns: if self.relay_only {
                 MdnsMode::Off

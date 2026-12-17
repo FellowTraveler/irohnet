@@ -6,137 +6,27 @@
 //! outside the configured mesh TLD so it never acts as a recursive resolver or
 //! conflicts with Tailscale MagicDNS.
 
+mod catalog;
 mod wire;
 
-use std::{
-    collections::HashMap,
-    net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
-};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
 use anyhow::{Context as _, ensure};
-use arc_swap::ArcSwap;
-use cidr::Ipv4Cidr;
 use tokio::net::UdpSocket;
 use tokio_util::sync::CancellationToken;
 
+pub use self::catalog::{DnsCatalog, DnsCatalogHandle, validate_dns_tld};
 use self::wire::{
     MAX_UDP_DNS_BYTES, QCLASS_ANY, QCLASS_IN, QTYPE_A, QTYPE_ANY, QTYPE_PTR, RCODE_FORMERR,
     RCODE_NOERROR, RCODE_NOTIMP, RCODE_NXDOMAIN, RCODE_REFUSED, build_answer_response,
     build_error_response, encode_dns_name, has_edns_opt, parse_in_addr_arpa, parse_question_name,
 };
-use crate::bundle::BundlePayload;
 
 /// Default mesh DNS top-level domain (`<device>.mesh`).
 pub const DEFAULT_DNS_TLD: &str = "mesh";
 
 /// Default non-standard loopback port for the local mesh DNS responder.
 pub const DEFAULT_DNS_PORT: u16 = 10053;
-
-/// Immutable name ↔ IPv4 mapping compiled from a verified signed bundle.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct DnsCatalog {
-    by_name: HashMap<String, Ipv4Addr>,
-    by_ip: HashMap<Ipv4Addr, String>,
-    subnet: Option<Ipv4Cidr>,
-}
-
-impl DnsCatalog {
-    /// Builds a [`DnsCatalog`] from a verified [`BundlePayload`].
-    pub fn from_bundle(payload: &BundlePayload) -> Self {
-        let mut by_name = HashMap::with_capacity(payload.devices.len());
-        let mut by_ip = HashMap::with_capacity(payload.devices.len());
-        for dev in &payload.devices {
-            let lower = dev.name.to_ascii_lowercase();
-            by_ip.insert(dev.ipv4, lower.clone());
-            by_name.insert(lower, dev.ipv4);
-        }
-        Self {
-            by_name,
-            by_ip,
-            subnet: Some(payload.subnet),
-        }
-    }
-
-    /// Builds a [`DnsCatalog`] from explicit `(name, ipv4)` pairs (tests / static mode).
-    pub fn from_entries(entries: impl IntoIterator<Item = (String, Ipv4Addr)>) -> Self {
-        let mut by_name = HashMap::new();
-        let mut by_ip = HashMap::new();
-        for (name, ip) in entries {
-            let lower = name.to_ascii_lowercase();
-            by_ip.insert(ip, lower.clone());
-            by_name.insert(lower, ip);
-        }
-        Self {
-            by_name,
-            by_ip,
-            subnet: None,
-        }
-    }
-
-    pub fn resolve_name(&self, name: &str) -> Option<Ipv4Addr> {
-        if let Some(&ip) = self.by_name.get(name) {
-            return Some(ip);
-        }
-        self.by_name.get(&name.to_ascii_lowercase()).copied()
-    }
-
-    pub fn contains_subnet_ip(&self, ip: Ipv4Addr) -> bool {
-        self.subnet.is_some_and(|cidr| cidr.contains(&ip))
-    }
-
-    pub fn resolve_ip(&self, ip: Ipv4Addr) -> Option<&str> {
-        self.by_ip.get(&ip).map(String::as_str)
-    }
-
-    pub fn len(&self) -> usize {
-        self.by_name.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_name.is_empty()
-    }
-}
-
-/// Shared, lock-free handle to the live [`DnsCatalog`].
-#[derive(Debug, Clone)]
-pub struct DnsCatalogHandle {
-    inner: Arc<ArcSwap<DnsCatalog>>,
-}
-
-impl DnsCatalogHandle {
-    pub fn new(initial: DnsCatalog) -> Self {
-        Self {
-            inner: Arc::new(ArcSwap::from_pointee(initial)),
-        }
-    }
-
-    pub fn update(&self, next: DnsCatalog) {
-        self.inner.store(Arc::new(next));
-    }
-
-    pub fn load(&self) -> Arc<DnsCatalog> {
-        self.inner.load_full()
-    }
-}
-
-/// Validates a configured mesh DNS TLD (e.g. `"mesh"`).
-pub fn validate_dns_tld(tld: &str) -> anyhow::Result<()> {
-    ensure!(
-        (1..=32).contains(&tld.len()),
-        "dns_tld {tld:?} must be 1..=32 characters"
-    );
-    ensure!(
-        !tld.starts_with('-') && !tld.ends_with('-'),
-        "dns_tld {tld:?} must not start or end with '-'"
-    );
-    ensure!(
-        tld.bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-        "dns_tld {tld:?} must contain only lowercase ASCII letters, digits, or '-'"
-    );
-    Ok(())
-}
 
 /// Loopback-only UDP authoritative DNS server for `.<tld>`.
 pub struct MeshDnsServer {
@@ -153,9 +43,22 @@ impl MeshDnsServer {
         tld: String,
         catalog: DnsCatalogHandle,
     ) -> anyhow::Result<Self> {
+        Self::bind_with_allowed_ip(listen_addr, None, tld, catalog).await
+    }
+
+    /// Binds the UDP DNS responder on loopback or the node's own local mesh TUN IPv4.
+    pub async fn bind_with_allowed_ip(
+        listen_addr: SocketAddr,
+        allowed_local_ipv4: Option<Ipv4Addr>,
+        tld: String,
+        catalog: DnsCatalogHandle,
+    ) -> anyhow::Result<Self> {
+        let ip = listen_addr.ip();
+        let allowed =
+            ip.is_loopback() || allowed_local_ipv4.is_some_and(|vip| ip == IpAddr::V4(vip));
         ensure!(
-            listen_addr.ip().is_loopback(),
-            "refusing non-loopback dns_listen_addr {listen_addr}; mesh DNS must bind loopback only"
+            allowed,
+            "refusing dns_listen_addr {listen_addr}; mesh DNS must bind loopback or local virtual_ipv4 only"
         );
         validate_dns_tld(&tld)?;
         let socket = UdpSocket::bind(listen_addr)
@@ -321,23 +224,18 @@ pub fn handle_dns_query(packet: &[u8], tld: &str, catalog: &DnsCatalog) -> Optio
             has_edns,
         ));
     }
-    let [host, _] = labels.as_slice() else {
+    let host = labels[..labels.len() - 1].join(".");
+    let Some(ip) = catalog.resolve_name(&host) else {
+        let rcode = if catalog.is_empty_non_terminal(&host) {
+            RCODE_NOERROR
+        } else {
+            RCODE_NXDOMAIN
+        };
         return Some(build_error_response(
             id,
             rd,
             true,
-            RCODE_NXDOMAIN,
-            question,
-            Some(&tld_lower),
-            has_edns,
-        ));
-    };
-    let Some(ip) = catalog.resolve_name(host) else {
-        return Some(build_error_response(
-            id,
-            rd,
-            true,
-            RCODE_NXDOMAIN,
+            rcode,
             question,
             Some(&tld_lower),
             has_edns,

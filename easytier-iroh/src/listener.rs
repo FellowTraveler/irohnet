@@ -326,6 +326,7 @@ mod tests {
             bind_addr: Some("127.0.0.1:0".parse().unwrap()),
             disable_ip_transports: false,
             require_relay_v3: false,
+            relay_auth_token: None,
             excluded_cidrs: Vec::new(),
             mdns: MdnsMode::Off,
             extra_alpns: Vec::new(),

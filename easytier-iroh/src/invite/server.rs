@@ -1,20 +1,21 @@
 //! Ephemeral inviter QUIC server (`InviteServer`) handling one device enrollment.
 
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    time::Duration,
-};
+use std::{net::Ipv4Addr, time::Duration};
 
 use anyhow::{Context as _, anyhow, bail, ensure};
 use iroh::{
-    Endpoint, EndpointId, PublicKey, RelayMap, RelayMode, RelayUrl, SecretKey,
+    Endpoint, EndpointId, RelayMap, RelayMode, SecretKey,
     endpoint::{QuicTransportConfig, VarInt, presets},
 };
 use rand::RngCore as _;
 use subtle::ConstantTimeEq as _;
 
-use crate::{ENROLL_ALPN, bundle::SignedBundle, dns::validate_dns_tld, hex};
+use crate::{
+    ENROLL_ALPN, bundle::SignedBundle, dns::validate_dns_tld, endpoint::validate_relay_auth_token,
+    hex,
+};
 
+pub use super::wire::{ApprovalDecision, EnrolledDevice, InviteServerConfig, PendingJoin};
 use super::{
     provisioning::now_unix_secs,
     token::InviteToken,
@@ -24,48 +25,6 @@ use super::{
         collect_direct_addrs, read_framed_json, send_rejection, write_framed_json,
     },
 };
-
-/// Information presented to the admin when a joining device connects with a valid token.
-#[derive(Debug, Clone)]
-pub struct PendingJoin {
-    pub endpoint_id: EndpointId,
-    pub requested_hostname: String,
-}
-
-/// Admin's decision after inspecting a [`PendingJoin`].
-pub enum ApprovalDecision {
-    Approve {
-        signed_bundle: Box<SignedBundle>,
-        assigned_name: String,
-        assigned_ipv4: Ipv4Addr,
-        dns_tld: String,
-    },
-    Reject {
-        reason: String,
-    },
-}
-
-/// Summary returned to the inviter after successfully enrolling a device.
-#[derive(Debug, Clone)]
-pub struct EnrolledDevice {
-    pub endpoint_id: EndpointId,
-    pub name: String,
-    pub ipv4: Ipv4Addr,
-    pub serial: u64,
-    pub signed_bundle: SignedBundle,
-}
-
-/// Configuration for creating a one-time [`InviteServer`].
-#[derive(Debug, Clone)]
-pub struct InviteServerConfig {
-    pub admin_pubkey: PublicKey,
-    pub network_name: String,
-    pub suggested_name: Option<String>,
-    pub relay_urls: Vec<RelayUrl>,
-    pub direct_addrs: Vec<SocketAddr>,
-    pub bind_addr: Option<SocketAddr>,
-    pub ttl: Duration,
-}
 
 /// Ephemeral iroh endpoint listening for a single joining device.
 pub struct InviteServer {
@@ -80,10 +39,17 @@ impl InviteServer {
         let mut secret = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut secret);
 
+        if let Some(ref tok) = config.relay_auth_token {
+            validate_relay_auth_token(tok)?;
+        }
         let relay_mode = if config.relay_urls.is_empty() {
             RelayMode::Disabled
         } else {
-            RelayMode::Custom(RelayMap::from_iter(config.relay_urls.clone()))
+            let mut map = RelayMap::from_iter(config.relay_urls.clone());
+            if let Some(ref tok) = config.relay_auth_token {
+                map = map.with_auth_token(tok.clone());
+            }
+            RelayMode::Custom(map)
         };
 
         let transport_config = QuicTransportConfig::builder()
@@ -145,6 +111,7 @@ impl InviteServer {
             direct_addrs,
             network_name: config.network_name,
             suggested_name: config.suggested_name,
+            relay_auth_token: config.relay_auth_token,
         };
 
         Ok(Self {

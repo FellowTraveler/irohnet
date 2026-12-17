@@ -162,6 +162,9 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
         println!("mtu:          {}", cfg.mtu);
         println!("relay_only:   {}", cfg.relay_only);
         println!("relay_v3:     {}", cfg.require_relay_v3);
+        if cfg.relay_auth_token.is_some() {
+            println!("relay_auth:   configured");
+        }
         let effective_mdns = if cfg.relay_only {
             MdnsMode::Off
         } else {

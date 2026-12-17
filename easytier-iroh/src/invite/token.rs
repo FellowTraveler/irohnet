@@ -10,10 +10,13 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use iroh::{EndpointId, PublicKey, RelayUrl};
 use qrcodegen::{QrCode, QrCodeEcc};
 
+use crate::endpoint::validate_relay_auth_token;
+
 /// Prefix for copyable / QR-encoded irohnet invite links.
 pub const INVITE_URI_PREFIX: &str = "irohnet://invite/";
 
-const INVITE_FORMAT_VERSION: u8 = 1;
+const INVITE_FORMAT_V1: u8 = 1;
+const INVITE_FORMAT_V2: u8 = 2;
 const MAX_INVITE_BYTES: usize = 2048;
 
 /// Compact invite token encoded into `irohnet://invite/<base64url>` links and QR codes.
@@ -35,6 +38,8 @@ pub struct InviteToken {
     pub network_name: String,
     /// Optional suggested device name pre-chosen by the admin.
     pub suggested_name: Option<String>,
+    /// Optional relay bearer token (`access.shared_token` on `iroh-relay`).
+    pub relay_auth_token: Option<String>,
 }
 
 impl fmt::Debug for InviteToken {
@@ -48,6 +53,10 @@ impl fmt::Debug for InviteToken {
             .field("direct_addrs", &self.direct_addrs)
             .field("network_name", &self.network_name)
             .field("suggested_name", &self.suggested_name)
+            .field(
+                "relay_auth_token",
+                &self.relay_auth_token.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -69,8 +78,17 @@ impl InviteToken {
             "too many direct_addrs in invite"
         );
 
+        let version = if self.relay_auth_token.is_some() {
+            INVITE_FORMAT_V2
+        } else {
+            INVITE_FORMAT_V1
+        };
+        if let Some(ref tok) = self.relay_auth_token {
+            validate_relay_auth_token(tok)?;
+        }
+
         let mut buf = Vec::with_capacity(160);
-        buf.push(INVITE_FORMAT_VERSION);
+        buf.push(version);
         buf.extend_from_slice(self.inviter.as_bytes());
         buf.extend_from_slice(self.admin_pubkey.as_bytes());
         buf.extend_from_slice(&self.secret);
@@ -101,6 +119,9 @@ impl InviteToken {
         match &self.suggested_name {
             Some(name) => write_len_str(&mut buf, name)?,
             None => buf.extend_from_slice(&0u16.to_be_bytes()),
+        }
+        if let Some(ref tok) = self.relay_auth_token {
+            write_len_str(&mut buf, tok)?;
         }
 
         ensure!(
@@ -142,8 +163,8 @@ impl InviteToken {
         let mut cur = ByteCursor::new(&bytes);
         let version = cur.read_u8()?;
         ensure!(
-            version == INVITE_FORMAT_VERSION,
-            "unsupported invite version {version} (expected {INVITE_FORMAT_VERSION})"
+            version == INVITE_FORMAT_V1 || version == INVITE_FORMAT_V2,
+            "unsupported invite version {version} (expected {INVITE_FORMAT_V1} or {INVITE_FORMAT_V2})"
         );
 
         let inviter = EndpointId::from_bytes(&cur.read_exact::<32>()?)
@@ -188,6 +209,13 @@ impl InviteToken {
         } else {
             Some(suggested_raw)
         };
+        let relay_auth_token = if version == INVITE_FORMAT_V2 {
+            let tok = cur.read_len_str()?;
+            validate_relay_auth_token(&tok)?;
+            Some(tok)
+        } else {
+            None
+        };
 
         ensure!(
             cur.remaining() == 0,
@@ -204,6 +232,7 @@ impl InviteToken {
             direct_addrs,
             network_name,
             suggested_name,
+            relay_auth_token,
         })
     }
 

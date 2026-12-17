@@ -82,6 +82,8 @@ struct GeneratedNodeToml {
     bundle_path: String,
     status_socket_path: String,
     require_relay_v3: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    relay_auth_token: Option<String>,
     mdns: MdnsMode,
     exclude_cidrs: Vec<&'static str>,
     dns_listen_addr: &'static str,
@@ -97,6 +99,7 @@ pub fn generate_node_toml(
     status_socket_path: &Path,
     dns_tld: &str,
     require_relay_v3: bool,
+    relay_auth_token: Option<&str>,
 ) -> anyhow::Result<String> {
     let doc = GeneratedNodeToml {
         key_path: key_path.display().to_string(),
@@ -104,6 +107,7 @@ pub fn generate_node_toml(
         bundle_path: bundle_path.display().to_string(),
         status_socket_path: status_socket_path.display().to_string(),
         require_relay_v3,
+        relay_auth_token: relay_auth_token.map(str::to_owned),
         mdns: MdnsMode::Listen,
         exclude_cidrs: vec!["100.64.0.0/10", "fd7a:115c:a1e0::/48"],
         dns_listen_addr: "127.0.0.1:10053",

@@ -131,13 +131,23 @@ fn is_valid_dns_label(label: &str) -> bool {
 }
 
 pub(super) fn encode_dns_name(out: &mut Vec<u8>, host: &str, tld: &str) -> bool {
-    if !is_valid_dns_label(host) || !is_valid_dns_label(tld) {
+    if !is_valid_dns_label(tld) {
         return false;
     }
-    for label in [host, tld] {
-        let bytes = label.as_bytes();
-        out.push(bytes.len() as u8);
-        out.extend_from_slice(bytes);
+    let start_len = out.len();
+    let mut wire_len = 1usize; // terminating 0x00 root label
+    for label in host.split('.').chain(std::iter::once(tld)) {
+        if !is_valid_dns_label(label) {
+            out.truncate(start_len);
+            return false;
+        }
+        wire_len = wire_len.saturating_add(1 + label.len());
+        if wire_len > 255 {
+            out.truncate(start_len);
+            return false;
+        }
+        out.push(label.len() as u8);
+        out.extend_from_slice(label.as_bytes());
     }
     out.push(0);
     true

@@ -8,6 +8,8 @@ status_socket_path = "/var/run/irohnet.sock"
 
 # Require relay protocol v3 when relay_urls are configured in the signed bundle.
 require_relay_v3 = true
+# Optional bearer token if your private iroh-relay uses `access.shared_token`:
+# relay_auth_token = "<SECRET_TOKEN>"
 
 # Local-network mDNS discovery ("listen" default, "advertise" on home/office
 # servers so LAN peers connect directly even if internet is down, or "off").
