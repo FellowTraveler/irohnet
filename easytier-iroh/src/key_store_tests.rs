@@ -25,7 +25,12 @@ fn refuses_group_or_other_readable_key_file() {
     let key_path = dir.path().join("device.key");
     init_key(&key_path).unwrap();
 
-    for bad_mode in [0o644, 0o640, 0o604, 0o660, 0o601] {
+    let is_root = unsafe { libc::geteuid() } == 0;
+    let mut bad_modes = vec![0o644, 0o604, 0o660, 0o650, 0o601];
+    if !is_root {
+        bad_modes.push(0o640);
+    }
+    for bad_mode in bad_modes {
         fs::set_permissions(&key_path, fs::Permissions::from_mode(bad_mode)).unwrap();
         let err = load_and_lock(&key_path).unwrap_err().to_string();
         assert!(
@@ -34,6 +39,41 @@ fn refuses_group_or_other_readable_key_file() {
         );
         assert!(read_endpoint_id(&key_path).is_err());
     }
+}
+
+#[test]
+fn allows_root_owned_group_readonly_key_and_rejects_unsafe_owners_or_modes() {
+    let p = Path::new("/etc/irohnet/home/device.key");
+
+    // Hardened service setup: root:irohnet 0640 or 0440 read by unprivileged daemon (uid 993) or root (uid 0).
+    for mode in [0o600, 0o400, 0o640, 0o440] {
+        assert!(
+            check_key_owner_and_mode(0, 993, mode, p).is_ok(),
+            "root-owned {mode:04o} should be allowed for service uid"
+        );
+        assert!(
+            check_key_owner_and_mode(0, 0, mode, p).is_ok(),
+            "root-owned {mode:04o} should be allowed for root"
+        );
+    }
+
+    // Root-owned key must still forbid group-write, group-exec, and world access.
+    for bad_mode in [0o660, 0o650, 0o644, 0o641, 0o604, 0o666] {
+        assert!(
+            check_key_owner_and_mode(0, 993, bad_mode, p).is_err(),
+            "root-owned {bad_mode:04o} must be rejected"
+        );
+    }
+
+    // Self-owned non-root key allows 0600/0400 and rejects any group/world bits.
+    assert!(check_key_owner_and_mode(993, 993, 0o600, p).is_ok());
+    assert!(check_key_owner_and_mode(993, 993, 0o400, p).is_ok());
+    assert!(check_key_owner_and_mode(993, 993, 0o640, p).is_err());
+    assert!(check_key_owner_and_mode(993, 993, 0o644, p).is_err());
+
+    // Key owned by an unrelated non-root uid is always rejected.
+    assert!(check_key_owner_and_mode(1000, 993, 0o600, p).is_err());
+    assert!(check_key_owner_and_mode(1000, 993, 0o640, p).is_err());
 }
 
 #[test]

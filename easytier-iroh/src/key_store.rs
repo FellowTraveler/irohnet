@@ -27,8 +27,13 @@ use crate::bundle_store::{atomic_write_with_mode, read_bounded_file};
 /// Exact mode for newly created device secret key files (`rw-------`).
 const SECRET_KEY_MODE: u32 = 0o600;
 
-/// Permission bits forbidden on an existing secret key file (any group/other access).
+/// Permission bits forbidden on a user-owned secret key file (any group/other access).
 const FORBIDDEN_MODE_BITS: u32 = 0o077;
+
+/// Permission bits forbidden on a root-owned key shared read-only with a
+/// service group (forbids group-write, group-exec, and all world access; allows
+/// `0600`, `0400`, `0640`, and `0440`).
+const FORBIDDEN_ROOT_GROUP_MODE_BITS: u32 = 0o037;
 
 /// Mode for the sibling public endpoint ID file (`rw-r--r--`).
 const PUBLIC_ID_MODE: u32 = 0o644;
@@ -270,18 +275,31 @@ fn verify_file_permissions(file: &File, key_path: &Path) -> anyhow::Result<()> {
     );
     // SAFETY: `geteuid()` is a standard POSIX query with no memory safety preconditions.
     let euid = unsafe { libc::geteuid() };
+    check_key_owner_and_mode(meta.uid(), euid, meta.permissions().mode(), key_path)
+}
+
+fn check_key_owner_and_mode(uid: u32, euid: u32, mode: u32, key_path: &Path) -> anyhow::Result<()> {
+    let perms = mode & 0o777;
+    if uid == 0 {
+        ensure!(
+            perms & FORBIDDEN_ROOT_GROUP_MODE_BITS == 0,
+            "refusing to use root-owned device key {} with insecure permissions {:04o}; expected 0600, 0400, 0640, or 0440",
+            key_path.display(),
+            perms
+        );
+        return Ok(());
+    }
     ensure!(
-        meta.uid() == euid,
-        "refusing to use device key {} owned by uid {} (expected current euid {euid})",
+        uid == euid,
+        "refusing to use device key {} owned by uid {} (expected current euid {euid} or root uid 0)",
         key_path.display(),
-        meta.uid()
+        uid
     );
-    let mode = meta.permissions().mode() & 0o777;
     ensure!(
-        mode & FORBIDDEN_MODE_BITS == 0,
-        "refusing to use device key {} with insecure permissions {:04o}; expected 0600",
+        perms & FORBIDDEN_MODE_BITS == 0,
+        "refusing to use device key {} with insecure permissions {:04o}; expected 0600 or 0400",
         key_path.display(),
-        mode
+        perms
     );
     Ok(())
 }
