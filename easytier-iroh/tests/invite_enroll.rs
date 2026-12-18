@@ -6,7 +6,7 @@ use easytier_iroh::{
     bundle::{BundleDevice, BundlePayload, PolicySpec, SignedBundle},
     invite::{
         ApprovalDecision, InviteServer, InviteServerConfig, InviteToken, join_with_invite,
-        next_available_ipv4,
+        join_with_invite_psk, next_available_ipv4,
     },
 };
 use iroh::SecretKey;
@@ -43,6 +43,7 @@ async fn invite_and_join_enrolls_device_and_verifies_signed_bundle() {
         suggested_name: Some("macbook-air".to_owned()),
         relay_urls: vec![],
         relay_auth_token: None,
+        psk: None,
         direct_addrs: vec![],
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         ttl: Duration::from_secs(30),
@@ -119,6 +120,7 @@ async fn invite_rejects_wrong_token_then_accepts_valid_joiner() {
         suggested_name: None,
         relay_urls: vec![],
         relay_auth_token: None,
+        psk: None,
         direct_addrs: vec![],
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         ttl: Duration::from_secs(30),
@@ -205,6 +207,7 @@ async fn join_rejects_expired_invite_and_wrong_admin_signature() {
         suggested_name: None,
         relay_urls: vec![],
         relay_auth_token: None,
+        psk: None,
         direct_addrs: vec![],
         bind_addr: Some("127.0.0.1:0".parse().unwrap()),
         ttl: Duration::from_secs(30),
@@ -248,4 +251,108 @@ async fn join_rejects_expired_invite_and_wrong_admin_signature() {
         "unexpected error: {err:#}"
     );
     let _ = server_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn psk_auto_approve_and_batch_invite_enroll_multiple_servers() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let admin_key = SecretKey::generate();
+    let psk = "oob-batch-secret-98765";
+
+    let server = InviteServer::bind(InviteServerConfig {
+        admin_pubkey: admin_key.public(),
+        network_name: "corp".to_owned(),
+        suggested_name: None,
+        relay_urls: vec![],
+        relay_auth_token: None,
+        psk: Some(psk.to_owned()),
+        direct_addrs: vec![],
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        ttl: Duration::from_secs(60),
+    })
+    .await
+    .unwrap();
+
+    // PSK must NEVER appear in the encoded URI or QR payload.
+    let uri = server.invite().encode_uri().unwrap();
+    assert!(!uri.contains(psk));
+    let decoded = InviteToken::decode_uri(&uri).unwrap();
+
+    let committed = Arc::new(AtomicUsize::new(0));
+    let committed_cb = committed.clone();
+    let admin_key_clone = admin_key.clone();
+    let server_task = tokio::spawn(async move {
+        let payload = Arc::new(std::sync::Mutex::new(base_bundle()));
+        server
+            .accept_many_async(
+                Some(3),
+                move |pending| {
+                    let payload = payload.clone();
+                    let admin_key_clone = admin_key_clone.clone();
+                    async move {
+                        assert!(pending.psk_matched, "PSK must match for approved joiners");
+                        let mut guard = payload.lock().unwrap();
+                        let ip = next_available_ipv4(&guard)?;
+                        guard.serial += 1;
+                        guard.devices.push(BundleDevice {
+                            name: pending.requested_hostname.clone(),
+                            endpoint_id: pending.endpoint_id,
+                            ipv4: ip,
+                            tags: vec!["servers".to_owned()],
+                            direct_addrs: vec![],
+                            advertise_routes: vec![],
+                            exit_node: false,
+                        });
+                        let signed = SignedBundle::sign(&guard, &admin_key_clone)?;
+                        Ok(ApprovalDecision::Approve {
+                            signed_bundle: Box::new(signed),
+                            assigned_name: pending.requested_hostname,
+                            assigned_ipv4: ip,
+                            dns_tld: "corp".to_owned(),
+                        })
+                    }
+                },
+                move |_| {
+                    let committed_cb = committed_cb.clone();
+                    async move {
+                        committed_cb.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    }
+                },
+            )
+            .await
+    });
+
+    // Missing PSK and wrong PSK must both be rejected without consuming batch slots.
+    let err_missing = join_with_invite(&decoded, SecretKey::generate(), "rogue-1")
+        .await
+        .expect_err("missing PSK must be rejected");
+    assert!(err_missing.to_string().contains("PSK"), "{err_missing:#}");
+
+    let err_wrong = join_with_invite_psk(&decoded, SecretKey::generate(), "rogue-2", Some("wrong"))
+        .await
+        .expect_err("wrong PSK must be rejected");
+    assert!(err_wrong.to_string().contains("PSK"), "{err_wrong:#}");
+
+    // Enroll 3 servers cleanly in a batch using the same invite URI + out-of-band PSK.
+    for (idx, name) in ["web1.us-east", "web2.us-east", "web3.us-east"]
+        .into_iter()
+        .enumerate()
+    {
+        let out = join_with_invite_psk(&decoded, SecretKey::generate(), name, Some(psk))
+            .await
+            .unwrap();
+        assert_eq!(out.assigned_name, name);
+        assert_eq!(out.assigned_ipv4, Ipv4Addr::new(10, 77, 0, (idx + 2) as u8));
+        assert_eq!(out.signed_bundle.serial(), (idx + 2) as u64);
+        assert_eq!(out.dns_tld, "corp");
+    }
+
+    let enrolled = server_task.await.unwrap().unwrap();
+    assert_eq!(enrolled.len(), 3);
+    assert_eq!(committed.load(Ordering::SeqCst), 3);
 }

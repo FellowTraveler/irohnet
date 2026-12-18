@@ -8,6 +8,7 @@ use std::{net::SocketAddr, path::PathBuf};
 use anyhow::{Result, ensure};
 use clap::Subcommand;
 use easytier_iroh::{
+    bundle::BundleStore,
     config::NodeConfig,
     dns::{DEFAULT_DNS_PORT, DEFAULT_DNS_TLD, validate_dns_tld},
 };
@@ -43,7 +44,17 @@ pub fn run_dns_command(cmd: DnsCommand) -> Result<()> {
                         path.display()
                     );
                 }
-                (cfg.dns_listen_addr, Some(cfg.dns_tld))
+                let bundle_net = if cfg.dns_tld.is_none()
+                    && let (Some(pk), Some(bp)) = (cfg.admin_pubkey, cfg.bundle_path.as_deref())
+                {
+                    BundleStore::inspect(pk, bp, cfg.serial_state_path.as_deref())
+                        .ok()
+                        .map(|b| b.payload().network_name.clone())
+                } else {
+                    None
+                };
+                let resolved_tld = cfg.effective_dns_tld(bundle_net.as_deref());
+                (cfg.dns_listen_addr, Some(resolved_tld))
             } else {
                 (None, None)
             };

@@ -16,15 +16,19 @@ mod server;
 mod token;
 mod wire;
 
-/// Default one-time invite lifetime (10 minutes).
+/// Default interactive invite lifetime (10 minutes).
 pub const DEFAULT_INVITE_TTL_SECS: u64 = 600;
 
-pub use client::{JoinOutcome, join_with_invite};
+/// Default invite lifetime when `--psk` is provided (24 hours).
+pub const DEFAULT_PSK_INVITE_TTL_SECS: u64 = 86_400;
+
+pub use client::{JoinOutcome, join_with_invite, join_with_invite_psk};
 pub use provisioning::{
     generate_node_toml, next_available_ipv4, now_unix_secs, sanitize_device_name,
 };
 pub use server::{ApprovalDecision, EnrolledDevice, InviteServer, InviteServerConfig, PendingJoin};
 pub use token::{INVITE_URI_PREFIX, InviteToken};
+pub use wire::{compute_psk_proof, parse_timeout_secs, verify_psk_proof};
 
 #[cfg(test)]
 mod tests;

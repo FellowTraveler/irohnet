@@ -167,6 +167,34 @@ dns_tld = "mesh"
     assert!(stdout.contains("port 10053"));
     assert!(stdout.contains("chmod 0644"));
 
+    // Omitting `dns_tld` in node.toml defaults to `network_name` ("cli-test") from bundle.signed.
+    let node_default_tld = dir.path().join("node-default-tld.toml");
+    fs::write(
+        &node_default_tld,
+        format!(
+            r#"
+key_path = {dev_key:?}
+admin_pubkey = "{admin_pub}"
+bundle_path = {bundle_signed:?}
+dns_listen_addr = "127.0.0.1:10053"
+"#,
+            dev_key = dev_key.display().to_string(),
+            bundle_signed = bundle_signed.display().to_string(),
+        ),
+    )
+    .unwrap();
+    let out = Command::new(irohnet_bin())
+        .args(["dns", "resolver-config", "--config"])
+        .arg(&node_default_tld)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let default_stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        default_stdout.contains("/etc/resolver/cli-test"),
+        "expected default dns_tld 'cli-test' from bundle network_name, got: {default_stdout}"
+    );
+
     let out = Command::new(irohnet_bin())
         .args(["dns", "resolver-config", "--listen", "127.0.0.1:0"])
         .output()

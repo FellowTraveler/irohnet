@@ -144,3 +144,105 @@ fn debug_redacts_invite_secret() {
     let decoded = InviteToken::decode_uri(&uri).unwrap();
     assert_eq!(decoded, token);
 }
+
+#[test]
+fn parse_timeout_secs_supports_units_and_enforces_minimum() {
+    assert_eq!(parse_timeout_secs("10").unwrap(), 10);
+    assert_eq!(parse_timeout_secs("600s").unwrap(), 600);
+    assert_eq!(parse_timeout_secs("30m").unwrap(), 1800);
+    assert_eq!(parse_timeout_secs("24h").unwrap(), 86_400);
+    assert_eq!(parse_timeout_secs("2d").unwrap(), 172_800);
+    assert!(parse_timeout_secs("9s").is_err());
+    assert!(parse_timeout_secs("0").is_err());
+    assert!(parse_timeout_secs("abc").is_err());
+}
+
+#[test]
+fn psk_proof_is_bound_to_psk_endpoints_and_secret() {
+    let inviter = SecretKey::generate().public();
+    let joiner = SecretKey::generate().public();
+    let other = SecretKey::generate().public();
+    let secret = [0x42; 16];
+    let proof = compute_psk_proof("fleet-secret-123", inviter, joiner, &secret).unwrap();
+    let proof_hex = crate::hex::encode(&proof);
+
+    assert!(verify_psk_proof(
+        "fleet-secret-123",
+        inviter,
+        joiner,
+        &secret,
+        &proof_hex
+    ));
+    assert!(!verify_psk_proof(
+        "wrong-secret",
+        inviter,
+        joiner,
+        &secret,
+        &proof_hex
+    ));
+    assert!(!verify_psk_proof(
+        "fleet-secret-123",
+        inviter,
+        other,
+        &secret,
+        &proof_hex
+    ));
+    assert!(!verify_psk_proof(
+        "fleet-secret-123",
+        other,
+        joiner,
+        &secret,
+        &proof_hex
+    ));
+    assert!(!verify_psk_proof(
+        "fleet-secret-123",
+        inviter,
+        joiner,
+        &[0x43; 16],
+        &proof_hex
+    ));
+}
+
+#[test]
+fn node_config_defaults_dns_tld_to_bundle_network_name() {
+    use crate::config::NodeConfig;
+
+    let admin = SecretKey::generate();
+    let dev = SecretKey::generate();
+    let payload = BundlePayload {
+        version: 1,
+        serial: 1,
+        network_name: "corp".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: vec![],
+        devices: vec![BundleDevice {
+            name: "server1".to_owned(),
+            endpoint_id: dev.public(),
+            ipv4: Ipv4Addr::new(10, 77, 0, 1),
+            tags: vec![],
+            direct_addrs: vec![],
+            advertise_routes: vec![],
+            exit_node: false,
+        }],
+        policy: PolicySpec::default(),
+    };
+    let signed = crate::bundle::SignedBundle::sign(&payload, &admin).unwrap();
+
+    // Omitted dns_tld inherits network_name from bundle.signed.
+    let toml_omitted = format!(
+        "key_path = \"/tmp/device.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/bundle.signed\"\n",
+        admin.public()
+    );
+    let cfg = NodeConfig::from_toml_str(&toml_omitted).unwrap();
+    let resolved = cfg.resolve_with_bundle(dev.public(), &signed).unwrap();
+    assert_eq!(resolved.dns_tld, "corp");
+
+    // Explicit dns_tld still overrides bundle network_name.
+    let toml_explicit = format!("{toml_omitted}dns_tld = \"custom\"\n");
+    let cfg_exp = NodeConfig::from_toml_str(&toml_explicit).unwrap();
+    let resolved_exp = cfg_exp.resolve_with_bundle(dev.public(), &signed).unwrap();
+    assert_eq!(resolved_exp.dns_tld, "custom");
+
+    // Invalid network_name (e.g. contains space) falls back cleanly to "mesh".
+    assert_eq!(cfg.effective_dns_tld(Some("my invalid net")), "mesh");
+}

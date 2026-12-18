@@ -20,7 +20,8 @@ use super::{
     token::InviteToken,
     wire::{
         CODE_ENROLL_ERROR, CODE_ENROLL_OK, ENROLL_HANDSHAKE_TIMEOUT, ENROLL_STEP_TIMEOUT,
-        EnrollRequest, EnrollResponse, MAX_ENROLL_RESP_BYTES, read_framed_json, write_framed_json,
+        EnrollRequest, EnrollResponse, MAX_ENROLL_RESP_BYTES, compute_psk_proof, read_framed_json,
+        write_framed_json,
     },
 };
 
@@ -39,6 +40,17 @@ pub async fn join_with_invite(
     invite: &InviteToken,
     device_secret: SecretKey,
     hostname: &str,
+) -> anyhow::Result<JoinOutcome> {
+    join_with_invite_psk(invite, device_secret, hostname, None).await
+}
+
+/// Like [`join_with_invite`], attaching an out-of-band HMAC-SHA256 PSK proof
+/// when `psk` is provided (for unattended / batch auto-approval).
+pub async fn join_with_invite_psk(
+    invite: &InviteToken,
+    device_secret: SecretKey,
+    hostname: &str,
+    psk: Option<&str>,
 ) -> anyhow::Result<JoinOutcome> {
     let now = now_unix_secs();
     ensure!(
@@ -104,9 +116,17 @@ pub async fn join_with_invite(
             .context("timed out opening enrollment stream")?
             .context("failed to open enrollment stream")?;
 
+        let psk_proof_hex = match psk {
+            Some(secret_psk) => {
+                let proof = compute_psk_proof(secret_psk, invite.inviter, local_id, &invite.secret)?;
+                Some(hex::encode(&proof))
+            }
+            None => None,
+        };
         let req = EnrollRequest {
             token_hex: hex::encode(&invite.secret),
             hostname: clean_hostname,
+            psk_proof_hex,
         };
         tokio::time::timeout(ENROLL_STEP_TIMEOUT, write_framed_json(&mut send, &req))
             .await

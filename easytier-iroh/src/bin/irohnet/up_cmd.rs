@@ -153,14 +153,13 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
     // Bind mesh DNS AFTER instance.start() so binding the node's own local TUN
     // IPv4 (for per-interface Linux systemd-resolved split-DNS) succeeds once
     // the TUN interface address is assigned.
+    let effective_dns_tld = bundle_ctx
+        .as_ref()
+        .map(|(_, resolved)| resolved.dns_tld.clone())
+        .unwrap_or_else(|| node_cfg.effective_dns_tld(None));
     if let (Some(dns_addr), Some(catalog)) = (node_cfg.dns_listen_addr, dns_catalog) {
-        let dns_server = bind_mesh_dns(
-            dns_addr,
-            local_vip,
-            node_cfg.dns_tld.clone(),
-            catalog.clone(),
-        )
-        .await?;
+        let dns_server =
+            bind_mesh_dns(dns_addr, local_vip, effective_dns_tld, catalog.clone()).await?;
         tracing::info!(
             listen = %dns_server.local_addr(),
             tld = %dns_server.tld(),
@@ -284,7 +283,7 @@ fn build_status_provider(
                 bundle_serial: Some(bundle.serial()),
                 policy_rules: payload.policy.rules.len(),
                 dns_listen: cfg_snap.dns_listen_addr.map(|a| a.to_string()),
-                dns_tld: cfg_snap.dns_tld.clone(),
+                dns_tld: cfg_snap.effective_dns_tld(Some(&payload.network_name)),
                 advertise_routes,
                 peer_routes,
                 exit_node,
@@ -308,7 +307,7 @@ fn build_status_provider(
             bundle_serial: None,
             policy_rules: 0,
             dns_listen: cfg_snap.dns_listen_addr.map(|a| a.to_string()),
-            dns_tld: cfg_snap.dns_tld.clone(),
+            dns_tld: cfg_snap.effective_dns_tld(None),
             advertise_routes: Vec::new(),
             peer_routes: Vec::new(),
             exit_node: false,

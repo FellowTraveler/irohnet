@@ -19,12 +19,14 @@ easytier-core.workspace = true
 easytier-proto = { workspace = true, features = ["core"] }
 futures = { workspace = true, features = ["std", "async-await"] }
 gethostname.workspace = true
+hmac.workspace = true
 iroh = { version = "=1.7.0", default-features = false, features = ["fast-apple-datapath", "tls-ring-ml-kem", "unstable-custom-transports"] }
 iroh-mdns-address-lookup = "0.6.1"
 qrcodegen = "1.8"
 rand.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+sha2.workspace = true
 subtle = "2.6"
 thiserror.workspace = true
 tokio = { workspace = true, features = [

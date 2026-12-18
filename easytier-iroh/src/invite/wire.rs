@@ -5,17 +5,96 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context as _, anyhow, ensure};
+use anyhow::{Context as _, anyhow, bail, ensure};
+use hmac::{Hmac, Mac as _};
 use iroh::{Endpoint, EndpointId, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use subtle::ConstantTimeEq as _;
 
-use crate::bundle::{MAX_BUNDLE_BYTES, SignedBundle};
+use crate::{
+    bundle::{MAX_BUNDLE_BYTES, SignedBundle},
+    dns::validate_dns_tld,
+    hex,
+};
+
+type HmacSha256 = Hmac<Sha256>;
+
+const PSK_PROOF_DOMAIN: &[u8] = b"irohnet-invite-psk-v1";
+
+/// Computes a domain-separated HMAC-SHA256 proof binding an out-of-band PSK to
+/// `(inviter, joiner, invite_secret)` so the raw PSK is never sent on the wire
+/// and proofs cannot be replayed by another device or against another invite.
+pub fn compute_psk_proof(
+    psk: &str,
+    inviter: EndpointId,
+    joiner: EndpointId,
+    secret: &[u8; 16],
+) -> anyhow::Result<[u8; 32]> {
+    ensure!(!psk.is_empty(), "invite PSK must not be empty");
+    let mut mac = HmacSha256::new_from_slice(psk.as_bytes())
+        .map_err(|_| anyhow!("failed to initialize HMAC-SHA256 for invite PSK"))?;
+    mac.update(PSK_PROOF_DOMAIN);
+    mac.update(inviter.as_bytes());
+    mac.update(joiner.as_bytes());
+    mac.update(secret);
+    let digest = mac.finalize().into_bytes();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    Ok(out)
+}
+
+/// Verifies a hex-encoded 32-byte PSK proof in constant time.
+pub fn verify_psk_proof(
+    expected_psk: &str,
+    inviter: EndpointId,
+    joiner: EndpointId,
+    secret: &[u8; 16],
+    offered_hex: &str,
+) -> bool {
+    let Ok(expected) = compute_psk_proof(expected_psk, inviter, joiner, secret) else {
+        return false;
+    };
+    hex::decode_fixed::<32>(offered_hex)
+        .map(|offered| bool::from(offered.ct_eq(&expected)))
+        .unwrap_or(false)
+}
+
+/// Parses a human-friendly timeout string (`30s`, `15m`, `24h`, `7d`, or bare
+/// seconds like `600`) into whole seconds.
+pub fn parse_timeout_secs(raw: &str) -> anyhow::Result<u64> {
+    let s = raw.trim();
+    ensure!(!s.is_empty(), "timeout must not be empty");
+    let (digits, mult) = if let Some(v) = s.strip_suffix('s') {
+        (v, 1u64)
+    } else if let Some(v) = s.strip_suffix('m') {
+        (v, 60u64)
+    } else if let Some(v) = s.strip_suffix('h') {
+        (v, 3600u64)
+    } else if let Some(v) = s.strip_suffix('d') {
+        (v, 86_400u64)
+    } else {
+        (s, 1u64)
+    };
+    let n: u64 = digits.parse().with_context(|| {
+        format!("invalid timeout {raw:?}; use seconds or suffix s/m/h/d (e.g. 30m, 24h)")
+    })?;
+    let secs = n
+        .checked_mul(mult)
+        .ok_or_else(|| anyhow!("timeout {raw:?} overflows u64 seconds"))?;
+    if secs < 10 {
+        bail!("timeout must be at least 10 seconds (got {raw:?})");
+    }
+    Ok(secs)
+}
 
 /// Information presented to the admin when a joining device connects with a valid token.
 #[derive(Debug, Clone)]
 pub struct PendingJoin {
     pub endpoint_id: EndpointId,
     pub requested_hostname: String,
+    /// `true` when the invite required `--psk` and the joiner presented a valid PSK proof.
+    pub psk_matched: bool,
 }
 
 /// Admin's decision after inspecting a [`PendingJoin`].
@@ -49,6 +128,9 @@ pub struct InviteServerConfig {
     pub suggested_name: Option<String>,
     pub relay_urls: Vec<RelayUrl>,
     pub relay_auth_token: Option<String>,
+    /// Optional out-of-band pre-shared key required for auto-approval (never
+    /// embedded in the invite URI or QR code).
+    pub psk: Option<String>,
     pub direct_addrs: Vec<SocketAddr>,
     pub bind_addr: Option<SocketAddr>,
     pub ttl: Duration,
@@ -65,6 +147,7 @@ impl std::fmt::Debug for InviteServerConfig {
                 "relay_auth_token",
                 &self.relay_auth_token.as_ref().map(|_| "<redacted>"),
             )
+            .field("psk", &self.psk.as_ref().map(|_| "<redacted>"))
             .field("direct_addrs", &self.direct_addrs)
             .field("bind_addr", &self.bind_addr)
             .field("ttl", &self.ttl)
@@ -86,6 +169,8 @@ pub(super) const CODE_ENROLL_ERROR: u32 = 1;
 pub(super) struct EnrollRequest {
     pub(super) token_hex: String,
     pub(super) hostname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) psk_proof_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -164,6 +249,52 @@ pub(super) async fn send_rejection(
     let _ = send.finish();
     let _ = tokio::time::timeout(Duration::from_secs(2), send.stopped()).await;
     conn.close(CODE_ENROLL_ERROR.into(), close_reason);
+}
+
+pub(super) async fn deliver_approved_bundle(
+    send: &mut iroh::endpoint::SendStream,
+    conn: &iroh::endpoint::Connection,
+    remote_id: EndpointId,
+    signed_bundle: SignedBundle,
+    assigned_name: String,
+    assigned_ipv4: Ipv4Addr,
+    dns_tld: String,
+) -> anyhow::Result<EnrolledDevice> {
+    validate_dns_tld(&dns_tld)?;
+    let bundle_signed = String::from_utf8(signed_bundle.raw_bytes().to_vec())
+        .context("signed bundle is not valid UTF-8")?;
+    let resp = EnrollResponse::Approved {
+        bundle_signed,
+        assigned_name: assigned_name.clone(),
+        assigned_ipv4,
+        dns_tld,
+    };
+    tokio::time::timeout(ENROLL_STEP_TIMEOUT, write_framed_json(send, &resp))
+        .await
+        .context("timed out sending enroll response")??;
+    send.finish()
+        .context("failed to finish enroll response stream")?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), send.stopped()).await;
+    let close_err = tokio::time::timeout(Duration::from_secs(10), conn.closed())
+        .await
+        .context("timed out waiting for joiner verification acknowledgement")?;
+    if let iroh::endpoint::ConnectionError::ApplicationClosed(ref frame) = close_err
+        && frame.error_code != iroh::endpoint::VarInt::from_u32(CODE_ENROLL_OK)
+    {
+        bail!(
+            "joiner rejected delivered bundle (code {}): {}",
+            frame.error_code,
+            String::from_utf8_lossy(&frame.reason)
+        );
+    }
+    let serial = signed_bundle.serial();
+    Ok(EnrolledDevice {
+        endpoint_id: remote_id,
+        name: assigned_name,
+        ipv4: assigned_ipv4,
+        serial,
+        signed_bundle,
+    })
 }
 
 pub(super) async fn write_framed_json<T: Serialize>(

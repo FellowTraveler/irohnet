@@ -1,71 +1,92 @@
-//! `irohnet invite` command: live one-time invite link & QR code device enrollment.
+//! `irohnet invite` command: live single-use or batch invite link & QR code enrollment.
 
 use std::{
+    fmt,
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
 use easytier_iroh::{
-    bundle::{BundleDevice, SignedBundle, validate_device_name},
-    bundle_store::atomic_write,
-    dns::validate_dns_tld,
+    bundle::validate_device_name,
+    dns::{DEFAULT_DNS_TLD, validate_dns_tld},
     endpoint::validate_relay_auth_token,
     invite::{
-        ApprovalDecision, DEFAULT_INVITE_TTL_SECS, InviteServer, InviteServerConfig,
-        next_available_ipv4, sanitize_device_name,
+        DEFAULT_INVITE_TTL_SECS, DEFAULT_PSK_INVITE_TTL_SECS, InviteServer, InviteServerConfig,
+        next_available_ipv4, parse_timeout_secs, sanitize_device_name,
     },
-    key_store::{load_and_lock, read_endpoint_id},
+    key_store::read_endpoint_id,
 };
 use iroh::RelayUrl;
 
-use crate::invite_ui::{
-    default_admin_dir, preflight_tags, print_invite_banner, prompt_approval, read_bundle_payload,
-    validate_requested_ip, warn_if_push_unwritable,
+use crate::{
+    invite_enroll::{EnrollContext, approve_joiner, commit_enrolled_device},
+    invite_ui::{
+        BundleSourceKind, default_admin_dir, load_bundle_source, preflight_tags,
+        print_invite_banner, read_secret_arg, validate_requested_ip, warn_if_unwritable,
+    },
 };
 
-#[derive(Args, Debug)]
+#[derive(Args)]
 pub struct InviteArgs {
     /// Path to the offline 0600 admin secret key (default: ~/.config/irohnet-admin/admin.key).
     #[arg(long)]
     pub admin_key: Option<PathBuf>,
 
-    /// Path to the unsigned bundle.toml file (default: ~/.config/irohnet-admin/bundle.toml).
-    #[arg(long)]
+    /// Path to unsigned bundle.toml OR an already-signed bundle file (updated in-place when signed).
+    #[arg(long, alias = "bundle")]
     pub bundle_toml: Option<PathBuf>,
 
-    /// Output path for the newly signed bundle (default: sibling bundle.signed next to bundle.toml).
+    /// Output path for the newly signed bundle (default: in-place for signed input, or sibling bundle.signed).
     #[arg(long)]
     pub bundle_out: Option<PathBuf>,
 
-    /// Optional extra path to also copy the signed bundle to (e.g. /etc/irohnet/bundle.signed)
+    /// Optional extra path to also copy the signed bundle to (e.g. /var/lib/irohnet/bundle.signed)
     /// so a running local daemon reloads and gossips it immediately.
     #[arg(long)]
     pub push_bundle: Option<PathBuf>,
 
-    /// Pre-assign a specific device name (default: use the joining device's hostname).
+    /// Pre-assign a specific device name (single-use invites only).
     #[arg(long)]
     pub name: Option<String>,
 
-    /// Pre-assign a specific IPv4 inside the mesh subnet (default: next unused IPv4).
+    /// Pre-assign a specific IPv4 inside the mesh subnet (single-use invites only).
     #[arg(long)]
     pub ip: Option<Ipv4Addr>,
 
-    /// Policy tags to assign to the new device (repeatable, e.g. --tag workstations).
+    /// Policy tags to assign to enrolled device(s) (repeatable, e.g. --tag servers).
     #[arg(long = "tag")]
     pub tags: Vec<String>,
 
-    /// DNS TLD configured in the generated node.toml on the joining device.
-    #[arg(long, default_value = "mesh")]
-    pub dns_tld: String,
+    /// Override DNS TLD for joining devices (default: network_name from bundle, else "mesh").
+    #[arg(long)]
+    pub dns_tld: Option<String>,
 
-    /// Invite expiration in seconds (default: 600 = 10 minutes).
-    #[arg(long, default_value_t = DEFAULT_INVITE_TTL_SECS)]
-    pub ttl: u64,
+    /// Invite timeout (e.g. 10m, 2h, 24h, or seconds). Defaults to 24h with --psk, 10m otherwise.
+    #[arg(long, alias = "ttl")]
+    pub timeout: Option<String>,
 
-    /// Override relay URLs for this invite session (default: relay_urls from bundle.toml).
+    /// Maximum devices this invite may enroll (1 = single-use, N = batch of N, 0 = unlimited until timeout).
+    #[arg(long, alias = "count", default_value_t = 1)]
+    pub max_uses: usize,
+
+    /// Out-of-band pre-shared key for auto-approval (never included in URI/QR; or set IROHNET_INVITE_PSK).
+    #[arg(
+        long,
+        env = "IROHNET_INVITE_PSK",
+        hide_env_values = true,
+        conflicts_with = "psk_file"
+    )]
+    pub psk: Option<String>,
+
+    /// Path to a file containing the out-of-band invite PSK (avoids exposing it in CLI argv).
+    #[arg(long, conflicts_with = "psk")]
+    pub psk_file: Option<PathBuf>,
+
+    /// Override relay URLs for this invite session (default: relay_urls from bundle).
     #[arg(long = "relay")]
     pub relays: Vec<RelayUrl>,
 
@@ -94,9 +115,26 @@ pub struct InviteArgs {
     #[arg(long)]
     pub invert_qr: bool,
 
-    /// Approve the joining device automatically without prompting [y/N].
+    /// Approve joining device(s) automatically without prompting [y/N] (prefer --psk for unattended use).
     #[arg(long)]
     pub auto_approve: bool,
+}
+
+impl fmt::Debug for InviteArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InviteArgs")
+            .field("bundle_toml", &self.bundle_toml)
+            .field("name", &self.name)
+            .field("tags", &self.tags)
+            .field("timeout", &self.timeout)
+            .field("max_uses", &self.max_uses)
+            .field("psk", &self.psk.as_ref().map(|_| "<redacted>"))
+            .field(
+                "relay_auth_token",
+                &self.relay_auth_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
@@ -105,29 +143,66 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
         .admin_key
         .clone()
         .unwrap_or_else(|| admin_dir.join("admin.key"));
-    let bundle_toml_path = args
+    let bundle_path = args
         .bundle_toml
         .clone()
         .unwrap_or_else(|| admin_dir.join("bundle.toml"));
-    let bundle_out_path = args.bundle_out.clone().unwrap_or_else(|| {
-        bundle_toml_path
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .join("bundle.signed")
-    });
 
-    ensure!(args.ttl >= 10, "--ttl must be at least 10 seconds");
-    validate_dns_tld(&args.dns_tld)?;
+    let psk = read_secret_arg(args.psk.as_deref(), args.psk_file.as_deref(), "invite PSK")?;
+    let relay_auth_token = read_secret_arg(
+        args.relay_auth_token.as_deref(),
+        args.relay_auth_token_file.as_deref(),
+        "relay auth token",
+    )?;
+    if let Some(ref tok) = relay_auth_token {
+        validate_relay_auth_token(tok)?;
+    }
+
+    let timeout_secs = match args.timeout.as_deref() {
+        Some(raw) => parse_timeout_secs(raw)?,
+        None if psk.is_some() => DEFAULT_PSK_INVITE_TTL_SECS,
+        None => DEFAULT_INVITE_TTL_SECS,
+    };
+    if args.max_uses != 1 {
+        ensure!(
+            args.name.is_none() && args.ip.is_none(),
+            "--name and --ip cannot be combined with batch invites (--max-uses != 1)"
+        );
+    }
     preflight_tags(&args.tags)?;
 
-    // Validate admin key accessibility at startup without holding flock across the TTL wait.
     let admin_pubkey = read_endpoint_id(&admin_key_path).with_context(|| {
         format!(
             "failed to read admin key at {} (pass --admin-key to specify a path)",
             admin_key_path.display()
         )
     })?;
-    let initial_payload = read_bundle_payload(&bundle_toml_path)?;
+    let (source_kind, initial_payload) = load_bundle_source(&bundle_path, admin_pubkey)?;
+
+    let bundle_out_path = match (&args.bundle_out, source_kind) {
+        (Some(explicit), _) => explicit.clone(),
+        (None, BundleSourceKind::Signed) => bundle_path.clone(),
+        (None, BundleSourceKind::UnsignedToml) => bundle_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("bundle.signed"),
+    };
+    let in_place_signed = source_kind == BundleSourceKind::Signed && bundle_out_path == bundle_path;
+
+    let dns_tld = match &args.dns_tld {
+        Some(explicit) => {
+            validate_dns_tld(explicit)?;
+            explicit.clone()
+        }
+        None => {
+            let candidate = initial_payload.network_name.trim().to_ascii_lowercase();
+            if validate_dns_tld(&candidate).is_ok() {
+                candidate
+            } else {
+                DEFAULT_DNS_TLD.to_owned()
+            }
+        }
+    };
 
     let suggested_name = match &args.name {
         Some(raw) => {
@@ -140,7 +215,7 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
             ensure!(
                 !initial_payload.devices.iter().any(|d| d.name == clean),
                 "--name {clean:?} is already assigned in {}",
-                bundle_toml_path.display()
+                bundle_path.display()
             );
             Some(clean)
         }
@@ -148,13 +223,15 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
     };
 
     if let Some(ip) = args.ip {
-        validate_requested_ip(&initial_payload, ip, &bundle_toml_path)?;
+        validate_requested_ip(&initial_payload, ip, &bundle_path)?;
     } else {
         let _ = next_available_ipv4(&initial_payload)?;
     }
-
+    if in_place_signed {
+        warn_if_unwritable(&bundle_out_path, "signed bundle");
+    }
     if let Some(ref push_path) = args.push_bundle {
-        warn_if_push_unwritable(push_path);
+        warn_if_unwritable(push_path, "--push-bundle");
     }
 
     let relay_urls = if args.relays.is_empty() {
@@ -163,29 +240,17 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
         args.relays.clone()
     };
 
-    let relay_auth_token = match (&args.relay_auth_token, &args.relay_auth_token_file) {
-        (Some(tok), _) => Some(tok.clone()),
-        (None, Some(path)) => {
-            let raw = std::fs::read_to_string(path).with_context(|| {
-                format!("failed to read relay auth token file {}", path.display())
-            })?;
-            Some(raw.trim().to_owned())
-        }
-        (None, None) => None,
-    };
-    if let Some(ref tok) = relay_auth_token {
-        validate_relay_auth_token(tok)?;
-    }
-
+    let has_psk = psk.is_some();
     let server = InviteServer::bind(InviteServerConfig {
         admin_pubkey,
         network_name: initial_payload.network_name.clone(),
         suggested_name: suggested_name.clone(),
         relay_urls,
         relay_auth_token,
+        psk,
         direct_addrs: args.direct_addrs.clone(),
         bind_addr: None,
-        ttl: Duration::from_secs(args.ttl),
+        ttl: Duration::from_secs(timeout_secs),
     })
     .await?;
 
@@ -194,163 +259,54 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
         &initial_payload.network_name,
         admin_pubkey,
         suggested_name.as_deref(),
+        timeout_secs,
+        args.max_uses,
+        has_psk,
         &args,
     )?;
 
-    let auto_approve = args.auto_approve;
-    let fixed_name = suggested_name;
-    let fixed_ip = args.ip;
-    let tags = args.tags;
-    let dns_tld = args.dns_tld;
-    let push_bundle = args.push_bundle;
-    let pending_commit: std::sync::Arc<std::sync::Mutex<Option<String>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let ctx = EnrollContext {
+        admin_key_path,
+        admin_pubkey,
+        bundle_path,
+        bundle_out_path,
+        push_bundle: args.push_bundle,
+        source_kind,
+        in_place_signed,
+        auto_approve: args.auto_approve,
+        fixed_name: suggested_name,
+        fixed_ip: args.ip,
+        tags: args.tags,
+        dns_tld,
+        pending_toml: Arc::new(Mutex::new(None)),
+        latest_payload: Arc::new(Mutex::new(initial_payload)),
+    };
 
+    let max_uses_opt = (args.max_uses > 0).then_some(args.max_uses);
+    let approve_ctx = ctx.clone();
+    let commit_ctx = ctx.clone();
     let enrolled = tokio::select! {
-        res = server.accept_one_async(|pending| {
-            let fixed_name = fixed_name.clone();
-            let tags = tags.clone();
-            let dns_tld = dns_tld.clone();
-            let admin_key_path = admin_key_path.clone();
-            let bundle_toml_path = bundle_toml_path.clone();
-            let pending_commit = pending_commit.clone();
-
-            async move {
-                let current_payload = read_bundle_payload(&bundle_toml_path)?;
-
-                if let Some(existing) = current_payload.device_by_id(&pending.endpoint_id) {
-                    if !auto_approve {
-                        let ok = prompt_approval(
-                            &format!("{} (re-deliver existing)", existing.name),
-                            pending.endpoint_id,
-                            existing.ipv4,
-                            &existing.tags,
-                            current_payload.serial,
-                        )
-                        .await?;
-                        if !ok {
-                            return Ok(ApprovalDecision::Reject {
-                                reason: "admin declined re-delivery".to_owned(),
-                            });
-                        }
-                    }
-                    let admin_key = load_and_lock(&admin_key_path)?;
-                    let signed = SignedBundle::sign(&current_payload, admin_key.secret_key())?;
-                    return Ok(ApprovalDecision::Approve {
-                        signed_bundle: Box::new(signed),
-                        assigned_name: existing.name.clone(),
-                        assigned_ipv4: existing.ipv4,
-                        dns_tld,
-                    });
-                }
-
-                let assigned_name = match fixed_name {
-                    Some(name) => name,
-                    None => sanitize_device_name(&pending.requested_hostname)?,
-                };
-                if current_payload.devices.iter().any(|d| d.name == assigned_name) {
-                    return Ok(ApprovalDecision::Reject {
-                        reason: format!(
-                            "device name {assigned_name:?} is already in use; retry with --name"
-                        ),
-                    });
-                }
-                let assigned_ipv4 = match fixed_ip {
-                    Some(ip) => ip,
-                    None => next_available_ipv4(&current_payload)?,
-                };
-                let next_serial = current_payload.serial.saturating_add(1);
-
-                if !auto_approve {
-                    let ok = prompt_approval(
-                        &assigned_name,
-                        pending.endpoint_id,
-                        assigned_ipv4,
-                        &tags,
-                        next_serial,
-                    )
-                    .await?;
-                    if !ok {
-                        return Ok(ApprovalDecision::Reject {
-                            reason: "admin declined enrollment".to_owned(),
-                        });
-                    }
-                }
-
-                let mut updated = current_payload;
-                updated.serial = next_serial;
-                updated.devices.push(BundleDevice {
-                    name: assigned_name.clone(),
-                    endpoint_id: pending.endpoint_id,
-                    ipv4: assigned_ipv4,
-                    tags,
-                    direct_addrs: Vec::new(),
-                    advertise_routes: Vec::new(),
-                    exit_node: false,
-                });
-                updated.validate()?;
-
-                let updated_toml = toml::to_string_pretty(&updated)
-                    .context("failed to serialize updated bundle.toml")?;
-                let admin_key = load_and_lock(&admin_key_path)?;
-                let signed = SignedBundle::sign(&updated, admin_key.secret_key())?;
-                *pending_commit.lock().unwrap_or_else(|e| e.into_inner()) = Some(updated_toml);
-
-                Ok(ApprovalDecision::Approve {
-                    signed_bundle: Box::new(signed),
-                    assigned_name,
-                    assigned_ipv4,
-                    dns_tld,
-                })
-            }
-        }) => res?,
+        res = server.accept_many_async(
+            max_uses_opt,
+            move |pending| {
+                let c = approve_ctx.clone();
+                async move { approve_joiner(&c, pending).await }
+            },
+            move |device| {
+                let c = commit_ctx.clone();
+                let dev = device.clone();
+                async move { commit_enrolled_device(&c, &dev) }
+            },
+        ) => res?,
         _ = tokio::signal::ctrl_c() => {
             bail!("invite cancelled by user");
         }
     };
 
-    // Commit bundle.toml and bundle.signed ONLY AFTER verified QUIC delivery succeeded.
-    if let Some(updated_toml) = pending_commit
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-    {
-        atomic_write(&bundle_toml_path, updated_toml.as_bytes())?;
-    }
-    atomic_write(&bundle_out_path, enrolled.signed_bundle.raw_bytes())?;
-
-    let mut pushed_ok = false;
-    if let Some(ref push_path) = push_bundle {
-        match atomic_write(push_path, enrolled.signed_bundle.raw_bytes()) {
-            Ok(()) => pushed_ok = true,
-            Err(err) => {
-                eprintln!(
-                    "warning: could not push signed bundle to {} ({err}); run manually:\n  sudo install -m 0644 {} {}",
-                    push_path.display(),
-                    bundle_out_path.display(),
-                    push_path.display()
-                );
-            }
-        }
-    }
-
     println!();
-    println!("Enrolled device successfully!");
-    println!("  device_name: {}", enrolled.name);
-    println!("  endpoint_id: {}", enrolled.endpoint_id);
-    println!("  ipv4:        {}", enrolled.ipv4);
-    println!("  serial:      {}", enrolled.serial);
-    println!("  bundle_toml: {}", bundle_toml_path.display());
-    println!("  signed_out:  {}", bundle_out_path.display());
-    if pushed_ok && let Some(ref push_path) = push_bundle {
-        println!("  pushed_to:   {}", push_path.display());
-    } else if push_bundle.is_none() {
-        println!();
-        println!(
-            "Next step: copy {} to any running node's /etc/irohnet/bundle.signed:\n  sudo install -m 0644 {} /etc/irohnet/bundle.signed",
-            bundle_out_path.display(),
-            bundle_out_path.display(),
-        );
-    }
+    println!(
+        "Invite session complete ({} device(s) enrolled).",
+        enrolled.len()
+    );
     Ok(())
 }

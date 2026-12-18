@@ -314,7 +314,7 @@ dns_tld = "mesh"
         cfg.dns_listen_addr,
         Some("127.0.0.1:10053".parse().unwrap())
     );
-    assert_eq!(cfg.dns_tld, "mesh");
+    assert_eq!(cfg.dns_tld.as_deref(), Some("mesh"));
 }
 
 #[test]

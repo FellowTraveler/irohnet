@@ -12,7 +12,7 @@ use easytier_iroh::{
     bundle::{BundleStore, validate_device_name},
     bundle_store::{atomic_write, atomic_write_with_mode},
     invite::{
-        InviteToken, generate_node_toml, join_with_invite, now_unix_secs, sanitize_device_name,
+        InviteToken, generate_node_toml, join_with_invite_psk, now_unix_secs, sanitize_device_name,
     },
     key_store::load_or_create_and_lock,
     status::DEFAULT_STATUS_SOCKET,
@@ -47,6 +47,19 @@ pub struct JoinArgs {
     /// Overwrite an existing configured node.toml in `--out-dir`.
     #[arg(long)]
     pub force: bool,
+
+    /// Out-of-band pre-shared key matching `irohnet invite --psk` (or set IROHNET_INVITE_PSK).
+    #[arg(
+        long,
+        env = "IROHNET_INVITE_PSK",
+        hide_env_values = true,
+        conflicts_with = "psk_file"
+    )]
+    pub psk: Option<String>,
+
+    /// Path to a file containing the out-of-band invite PSK (avoids exposing it in CLI argv).
+    #[arg(long, conflicts_with = "psk")]
+    pub psk_file: Option<PathBuf>,
 }
 
 impl fmt::Debug for JoinArgs {
@@ -59,6 +72,7 @@ impl fmt::Debug for JoinArgs {
             .field("require_relay_v3", &self.require_relay_v3)
             .field("allow_relay_v2", &self.allow_relay_v2)
             .field("force", &self.force)
+            .field("psk", &self.psk.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -139,7 +153,32 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
     println!("  admin_pubkey: {}", invite.admin_pubkey);
     println!("Connecting to inviter and waiting for admin approval...");
 
-    let outcome = join_with_invite(&invite, device_key.secret_key().clone(), &hostname).await?;
+    let psk = match (&args.psk, &args.psk_file) {
+        (Some(val), _) => {
+            ensure!(!val.is_empty(), "invite PSK must not be empty");
+            Some(val.clone())
+        }
+        (None, Some(path)) => {
+            let raw = fs::read_to_string(path)
+                .with_context(|| format!("failed to read invite PSK file {}", path.display()))?;
+            let trimmed = raw.trim().to_owned();
+            ensure!(
+                !trimmed.is_empty(),
+                "invite PSK file {} is empty",
+                path.display()
+            );
+            Some(trimmed)
+        }
+        (None, None) => None,
+    };
+
+    let outcome = join_with_invite_psk(
+        &invite,
+        device_key.secret_key().clone(),
+        &hostname,
+        psk.as_deref(),
+    )
+    .await?;
 
     atomic_write(&bundle_path, outcome.signed_bundle.raw_bytes())?;
     let serial_path = BundleStore::default_serial_state_path(&bundle_path);
@@ -157,12 +196,20 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
         has_relays
     };
 
+    let bundle_net_lower = outcome
+        .signed_bundle
+        .payload()
+        .network_name
+        .trim()
+        .to_ascii_lowercase();
+    let explicit_dns_tld =
+        (outcome.dns_tld != bundle_net_lower).then_some(outcome.dns_tld.as_str());
     let node_toml = generate_node_toml(
         invite.admin_pubkey,
         &key_path,
         &bundle_path,
         &args.status_socket,
-        &outcome.dns_tld,
+        explicit_dns_tld,
         require_relay_v3,
         invite.relay_auth_token.as_deref(),
     )?;

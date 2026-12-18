@@ -110,9 +110,11 @@ pub struct NodeConfig {
     /// DNS responder (for example `127.0.0.1:10053` or `<virtual_ipv4>:10053`).
     #[serde(default)]
     pub dns_listen_addr: Option<SocketAddr>,
-    /// Authoritative top-level domain served by mesh DNS (defaults to `"mesh"`).
-    #[serde(default = "default_dns_tld")]
-    pub dns_tld: String,
+    /// Optional authoritative top-level domain served by mesh DNS. When omitted
+    /// in signed-bundle mode, defaults to `bundle.network_name` (if a valid DNS
+    /// label), otherwise `"mesh"`.
+    #[serde(default)]
+    pub dns_tld: Option<String>,
     /// Accept peer subnet routes granted in the signed bundle (defaults to `true`).
     #[serde(default = "default_accept_routes")]
     pub accept_routes: bool,
@@ -137,6 +139,7 @@ pub struct ResolvedBundleConfig {
     pub hostname: String,
     pub virtual_ipv4: Ipv4Inet,
     pub network_name: String,
+    pub dns_tld: String,
     pub relay_urls: Vec<RelayUrl>,
     pub peers: Vec<NodePeerConfig>,
     pub advertise_routes: Vec<Ipv4Cidr>,
@@ -152,10 +155,6 @@ fn default_network_name() -> String {
 
 fn default_mtu() -> u32 {
     DEFAULT_MESH_MTU
-}
-
-fn default_dns_tld() -> String {
-    DEFAULT_DNS_TLD.to_owned()
 }
 
 fn default_accept_routes() -> bool {
@@ -181,6 +180,22 @@ impl NodeConfig {
     /// Returns `true` when this node is configured for M4 signed-bundle mode.
     pub fn is_bundle_mode(&self) -> bool {
         self.admin_pubkey.is_some() && self.bundle_path.is_some()
+    }
+
+    /// Resolves the effective DNS TLD: explicit `node.toml` `dns_tld` wins;
+    /// otherwise falls back to `bundle_network_name` (when a valid single DNS
+    /// label), else [`DEFAULT_DNS_TLD`].
+    pub fn effective_dns_tld(&self, bundle_network_name: Option<&str>) -> String {
+        if let Some(ref explicit) = self.dns_tld {
+            return explicit.clone();
+        }
+        if let Some(net) = bundle_network_name {
+            let candidate = net.trim().to_ascii_lowercase();
+            if validate_dns_tld(&candidate).is_ok() {
+                return candidate;
+            }
+        }
+        DEFAULT_DNS_TLD.to_owned()
     }
 
     /// Checks configuration invariants before starting the daemon.
@@ -225,7 +240,9 @@ impl NodeConfig {
         if let Some(ref tok) = self.relay_auth_token {
             validate_relay_auth_token(tok)?;
         }
-        validate_dns_tld(&self.dns_tld)?;
+        if let Some(ref tld) = self.dns_tld {
+            validate_dns_tld(tld)?;
+        }
 
         if !self.is_bundle_mode() {
             ensure!(
@@ -322,54 +339,15 @@ impl NodeConfig {
             Vec::new()
         };
 
-        let (exit_node_ip, exit_routes) = if let Some(ref exit_name) = self.use_exit_node {
-            let Some(exit_dev) = payload.device_by_name(exit_name) else {
-                anyhow::bail!(
-                    "use_exit_node {exit_name:?} not found in signed bundle serial {}",
-                    bundle.serial()
-                );
-            };
-            ensure!(
-                exit_dev.endpoint_id != local_id,
-                "use_exit_node {exit_name:?} cannot refer to the local device"
-            );
-            ensure!(
-                exit_dev.exit_node,
-                "device {exit_name:?} is not authorized as an exit_node in signed bundle serial {}",
-                bundle.serial()
-            );
-            ensure!(
-                !self.exit_routes.is_empty(),
-                "use_exit_node requires explicit non-underlay exit_routes (default 0.0.0.0/1 + 128.0.0.0/1 full-tunnel capture is disabled until underlay socket binding is implemented)"
-            );
-            for &cidr in &self.exit_routes {
-                ensure!(
-                    cidr.network_length() > 1,
-                    "exit_route {cidr} is too broad (prefix length must be >= 2 so iroh underlay sockets are not blackholed)"
-                );
-                ensure!(
-                    !cidrs_overlap_v4(cidr, payload.subnet),
-                    "exit_route {cidr} overlaps mesh subnet {}",
-                    payload.subnet
-                );
-                ensure!(
-                    !peer_routes.iter().any(|&pr| cidrs_overlap_v4(cidr, pr)),
-                    "exit_route {cidr} overlaps an advertised peer subnet route"
-                );
-            }
-            (Some(exit_dev.ipv4), self.exit_routes.clone())
-        } else {
-            ensure!(
-                self.exit_routes.is_empty(),
-                "exit_routes cannot be set without use_exit_node"
-            );
-            (None, Vec::new())
-        };
+        let (exit_node_ip, exit_routes) =
+            self.resolve_exit_routes(local_id, bundle, &peer_routes)?;
 
+        let dns_tld = self.effective_dns_tld(Some(&payload.network_name));
         Ok(ResolvedBundleConfig {
             hostname: local_dev.name.clone(),
             virtual_ipv4,
             network_name: payload.network_name.clone(),
+            dns_tld,
             relay_urls: payload.relay_urls.clone(),
             peers,
             advertise_routes: local_dev.advertise_routes.clone(),
@@ -379,10 +357,6 @@ impl NodeConfig {
             exit_routes,
         })
     }
-}
-
-fn cidrs_overlap_v4(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
-    a.contains(&b.first_address()) || b.contains(&a.first_address())
 }
 
 #[cfg(test)]

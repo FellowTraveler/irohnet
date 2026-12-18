@@ -3,6 +3,7 @@
 mod bundle_cli;
 mod dns_cli;
 mod invite_cmd;
+mod invite_enroll;
 mod invite_ui;
 mod join_cmd;
 mod log_rotator;
@@ -171,11 +172,6 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
             cfg.mdns
         };
         println!("mdns:         {effective_mdns}");
-        match cfg.dns_listen_addr {
-            Some(addr) => println!("mesh_dns:     {} (*.{})", addr, cfg.dns_tld),
-            None => println!("mesh_dns:     disabled"),
-        }
-
         if cfg.is_bundle_mode() {
             let admin_pubkey = cfg
                 .admin_pubkey
@@ -187,6 +183,10 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
             let bundle =
                 BundleStore::inspect(admin_pubkey, bundle_path, cfg.serial_state_path.as_deref())?;
             let resolved = cfg.resolve_with_bundle(id, &bundle)?;
+            match cfg.dns_listen_addr {
+                Some(addr) => println!("mesh_dns:     {} (*.{})", addr, resolved.dns_tld),
+                None => println!("mesh_dns:     disabled"),
+            }
             println!("mode:         signed-bundle (serial {})", bundle.serial());
             println!("hostname:     {}", resolved.hostname);
             println!("virtual_ipv4: {}", resolved.virtual_ipv4);
@@ -204,6 +204,12 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
                 println!("using_exit:   {exit_ip}");
             }
         } else {
+            match cfg.dns_listen_addr {
+                Some(addr) => {
+                    println!("mesh_dns:     {} (*.{})", addr, cfg.effective_dns_tld(None))
+                }
+                None => println!("mesh_dns:     disabled"),
+            }
             let virtual_ipv4 = cfg.virtual_ipv4.ok_or_else(|| {
                 anyhow::anyhow!("virtual_ipv4 missing in validated static config")
             })?;

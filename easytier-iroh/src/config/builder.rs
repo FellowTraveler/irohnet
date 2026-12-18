@@ -1,8 +1,11 @@
 //! Builders translating validated [`NodeConfig`] into [`IrohEndpointConfig`] and locked-down EasyTier [`TomlConfig`].
 
-use std::{collections::BTreeSet, net::IpAddr};
+use std::{
+    collections::BTreeSet,
+    net::{IpAddr, Ipv4Addr},
+};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use cidr::{IpCidr, Ipv4Cidr, Ipv4Inet};
 use easytier_core::config::toml::{ConfigLoader as _, NetworkIdentity, PeerConfig, TomlConfig};
 use easytier_proto::common::CompressionAlgoPb;
@@ -11,6 +14,7 @@ use iroh::{EndpointId, RelayUrl, SecretKey};
 use super::{NodeConfig, NodePeerConfig, ResolvedBundleConfig};
 use crate::{
     BUNDLE_ALPN,
+    bundle::SignedBundle,
     endpoint::{IrohEndpointConfig, PeerHint},
     endpoint_url,
     mdns::MdnsMode,
@@ -216,4 +220,60 @@ impl NodeConfig {
 
         Ok(config)
     }
+
+    pub(super) fn resolve_exit_routes(
+        &self,
+        local_id: EndpointId,
+        bundle: &SignedBundle,
+        peer_routes: &[Ipv4Cidr],
+    ) -> anyhow::Result<(Option<Ipv4Addr>, Vec<Ipv4Cidr>)> {
+        let payload = bundle.payload();
+        if let Some(ref exit_name) = self.use_exit_node {
+            let Some(exit_dev) = payload.device_by_name(exit_name) else {
+                anyhow::bail!(
+                    "use_exit_node {exit_name:?} not found in signed bundle serial {}",
+                    bundle.serial()
+                );
+            };
+            ensure!(
+                exit_dev.endpoint_id != local_id,
+                "use_exit_node {exit_name:?} cannot refer to the local device"
+            );
+            ensure!(
+                exit_dev.exit_node,
+                "device {exit_name:?} is not authorized as an exit_node in signed bundle serial {}",
+                bundle.serial()
+            );
+            ensure!(
+                !self.exit_routes.is_empty(),
+                "use_exit_node requires explicit non-underlay exit_routes (default 0.0.0.0/1 + 128.0.0.0/1 full-tunnel capture is disabled until underlay socket binding is implemented)"
+            );
+            for &cidr in &self.exit_routes {
+                ensure!(
+                    cidr.network_length() > 1,
+                    "exit_route {cidr} is too broad (prefix length must be >= 2 so iroh underlay sockets are not blackholed)"
+                );
+                ensure!(
+                    !cidrs_overlap_v4(cidr, payload.subnet),
+                    "exit_route {cidr} overlaps mesh subnet {}",
+                    payload.subnet
+                );
+                ensure!(
+                    !peer_routes.iter().any(|&pr| cidrs_overlap_v4(cidr, pr)),
+                    "exit_route {cidr} overlaps an advertised peer subnet route"
+                );
+            }
+            Ok((Some(exit_dev.ipv4), self.exit_routes.clone()))
+        } else {
+            ensure!(
+                self.exit_routes.is_empty(),
+                "exit_routes cannot be set without use_exit_node"
+            );
+            Ok((None, Vec::new()))
+        }
+    }
+}
+
+fn cidrs_overlap_v4(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
+    a.contains(&b.first_address()) || b.contains(&a.first_address())
 }

@@ -87,17 +87,21 @@ struct GeneratedNodeToml {
     mdns: MdnsMode,
     exclude_cidrs: Vec<&'static str>,
     dns_listen_addr: &'static str,
-    dns_tld: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dns_tld: Option<String>,
     accept_routes: bool,
 }
 
 /// Generates a clean, properly TOML-escaped `node.toml` configuration for a newly enrolled device.
+///
+/// When `dns_tld` is `None`, the node omits `dns_tld` from `node.toml` so it
+/// automatically defaults to `network_name` from `bundle.signed`.
 pub fn generate_node_toml(
     admin_pubkey: PublicKey,
     key_path: &Path,
     bundle_path: &Path,
     status_socket_path: &Path,
-    dns_tld: &str,
+    dns_tld: Option<&str>,
     require_relay_v3: bool,
     relay_auth_token: Option<&str>,
 ) -> anyhow::Result<String> {
@@ -111,7 +115,7 @@ pub fn generate_node_toml(
         mdns: MdnsMode::Listen,
         exclude_cidrs: vec!["100.64.0.0/10", "fd7a:115c:a1e0::/48"],
         dns_listen_addr: "127.0.0.1:10053",
-        dns_tld: dns_tld.to_owned(),
+        dns_tld: dns_tld.map(str::to_owned),
         accept_routes: true,
     };
     let body = toml::to_string_pretty(&doc).context("failed to serialize generated node.toml")?;
