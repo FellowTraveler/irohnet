@@ -2,8 +2,8 @@
 
 use std::time::Duration;
 
-use anyhow::{Context as _, ensure};
-use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
+use anyhow::{Context as _, bail, ensure};
+use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, StoppedError, VarInt};
 
 use crate::bundle::MAX_BUNDLE_BYTES;
 
@@ -11,6 +11,7 @@ pub(super) const SYNC_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 const BUNDLE_READ_CHUNK_BYTES: usize = 16 * 1024;
 pub(super) const CODE_SYNC_DONE: VarInt = VarInt::from_u32(0);
 pub(super) const CODE_SYNC_BUSY: VarInt = VarInt::from_u32(0x1004);
+pub(super) const CODE_SYNC_FAILED: VarInt = VarInt::from_u32(0x1005);
 
 pub(super) async fn send_bundle_stream(conn: &Connection, bytes: &[u8]) -> anyhow::Result<()> {
     ensure!(
@@ -26,10 +27,19 @@ pub(super) async fn send_bundle_stream(conn: &Connection, bytes: &[u8]) -> anyho
     stream.write_all(&len_buf).await?;
     stream.write_all(bytes).await?;
     stream.finish()?;
-    // Wait until the peer acknowledges the full stream + FIN so a subsequent
-    // `conn.close()` never truncates delivery of our bundle.
-    let _ = stream.stopped().await;
-    Ok(())
+    // Wait until the peer acknowledges the full stream + FIN (or closes cleanly
+    // with `CODE_SYNC_DONE` after receiving our bundle) so stopped streams and
+    // premature connection drops are never reported as successful delivery.
+    match stream.stopped().await {
+        Ok(None) => Ok(()),
+        Ok(Some(code)) => bail!("peer stopped bundle stream (code {code})"),
+        Err(StoppedError::ConnectionLost(ConnectionError::ApplicationClosed(frame)))
+            if frame.error_code == CODE_SYNC_DONE =>
+        {
+            Ok(())
+        }
+        Err(err) => Err(err).context("bundle stream lost before peer acknowledgement"),
+    }
 }
 
 pub(super) async fn recv_bundle_stream(conn: &Connection) -> anyhow::Result<Vec<u8>> {
@@ -62,12 +72,27 @@ async fn read_bundle_frame(stream: &mut RecvStream) -> anyhow::Result<Vec<u8>> {
             .await
             .context("failed reading bundle payload bytes")?
         {
-            Some(0) | None => anyhow::bail!(
+            Some(0) | None => bail!(
                 "truncated bundle payload: expected {len} bytes, got {}",
                 buf.len()
             ),
             Some(n) => buf.extend_from_slice(&scratch[..n]),
         }
     }
+    // Consume the stream FIN so `RecvStream::drop` does not emit a spurious
+    // `STOP_SENDING(0)` frame and any trailing garbage is rejected.
+    let mut trailing = [0u8; 1];
+    ensure!(
+        stream
+            .read(&mut trailing)
+            .await
+            .context("failed verifying bundle stream EOF")?
+            .is_none(),
+        "unexpected trailing bytes after bundle payload"
+    );
     Ok(buf)
 }
+
+#[cfg(test)]
+#[path = "wire_tests.rs"]
+mod tests;

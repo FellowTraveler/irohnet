@@ -278,14 +278,19 @@ pub(super) async fn deliver_approved_bundle(
     let close_err = tokio::time::timeout(Duration::from_secs(10), conn.closed())
         .await
         .context("timed out waiting for joiner verification acknowledgement")?;
-    if let iroh::endpoint::ConnectionError::ApplicationClosed(ref frame) = close_err
-        && frame.error_code != iroh::endpoint::VarInt::from_u32(CODE_ENROLL_OK)
-    {
-        bail!(
-            "joiner rejected delivered bundle (code {}): {}",
-            frame.error_code,
-            String::from_utf8_lossy(&frame.reason)
-        );
+    match close_err {
+        iroh::endpoint::ConnectionError::ApplicationClosed(ref frame)
+            if frame.error_code == iroh::endpoint::VarInt::from_u32(CODE_ENROLL_OK) => {}
+        iroh::endpoint::ConnectionError::ApplicationClosed(ref frame) => {
+            bail!(
+                "joiner rejected delivered bundle (code {}): {}",
+                frame.error_code,
+                String::from_utf8_lossy(&frame.reason)
+            );
+        }
+        other => {
+            bail!("connection lost before joiner confirmed bundle verification: {other}");
+        }
     }
     let serial = signed_bundle.serial();
     Ok(EnrolledDevice {

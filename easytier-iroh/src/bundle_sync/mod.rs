@@ -22,7 +22,8 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use self::wire::{
-    CODE_SYNC_BUSY, CODE_SYNC_DONE, SYNC_TOTAL_TIMEOUT, recv_bundle_stream, send_bundle_stream,
+    CODE_SYNC_BUSY, CODE_SYNC_DONE, CODE_SYNC_FAILED, SYNC_TOTAL_TIMEOUT, recv_bundle_stream,
+    send_bundle_stream,
 };
 use crate::{
     BUNDLE_ALPN,
@@ -248,19 +249,23 @@ impl BundleRuntime {
         let res = tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
-                conn.close(CODE_SYNC_DONE, b"shutdown");
+                conn.close(CODE_SYNC_FAILED, b"shutdown");
                 return;
             }
             timed = tokio::time::timeout(SYNC_TOTAL_TIMEOUT, exchange) => timed,
         };
 
+        let mut received_ok = false;
         match res {
             Ok((send_res, recv_res)) => {
                 if let Err(err) = send_res {
                     tracing::debug!(remote = %remote.fmt_short(), %err, "failed sending bundle on incoming sync");
                 }
                 match recv_res {
-                    Ok(peer_bytes) => self.ingest_peer_bundle_async(remote, peer_bytes).await,
+                    Ok(peer_bytes) => {
+                        received_ok = true;
+                        self.ingest_peer_bundle_async(remote, peer_bytes).await;
+                    }
                     Err(err) => {
                         tracing::debug!(remote = %remote.fmt_short(), %err, "failed reading bundle on incoming sync");
                     }
@@ -270,7 +275,11 @@ impl BundleRuntime {
                 tracing::debug!(remote = %remote.fmt_short(), "timed out handling incoming bundle sync");
             }
         }
-        conn.close(CODE_SYNC_DONE, b"bundle sync done");
+        if received_ok {
+            conn.close(CODE_SYNC_DONE, b"bundle sync done");
+        } else {
+            conn.close(CODE_SYNC_FAILED, b"bundle sync failed");
+        }
     }
 
     /// Pushes our current signed bundle to `peer_id` over `irohnet/bundle/1`
@@ -298,18 +307,26 @@ impl BundleRuntime {
                 recv_bundle_stream(&conn)
             );
 
-            match recv_res {
-                Ok(peer_bytes) => self.ingest_peer_bundle_async(peer_id, peer_bytes).await,
+            let received_ok = match recv_res {
+                Ok(peer_bytes) => {
+                    self.ingest_peer_bundle_async(peer_id, peer_bytes).await;
+                    true
+                }
                 Err(err) => {
                     tracing::debug!(
                         remote = %peer_id.fmt_short(),
                         %err,
                         "failed reading bundle reply on outbound sync"
                     );
+                    false
                 }
-            }
+            };
             let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-            conn.close(CODE_SYNC_DONE, b"bundle sync done");
+            if received_ok {
+                conn.close(CODE_SYNC_DONE, b"bundle sync done");
+            } else {
+                conn.close(CODE_SYNC_FAILED, b"bundle sync failed");
+            }
             send_res
         };
 

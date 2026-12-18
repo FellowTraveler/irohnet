@@ -246,3 +246,82 @@ fn node_config_defaults_dns_tld_to_bundle_network_name() {
     // Invalid network_name (e.g. contains space) falls back cleanly to "mesh".
     assert_eq!(cfg.effective_dns_tld(Some("my invalid net")), "mesh");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deliver_approved_bundle_fails_on_non_ok_close_or_connection_loss() {
+    use std::net::SocketAddr;
+
+    use iroh::{Endpoint, EndpointAddr, RelayMode, endpoint::presets};
+
+    let admin_key = SecretKey::generate();
+    let signed = crate::bundle::SignedBundle::sign(&sample_payload(), &admin_key).unwrap();
+    let alpn = b"irohnet/invite-deliver-test/1";
+
+    for simulate_local_loss in [false, true] {
+        let server_ep = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .alpns(vec![alpn.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let client_ep = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let server_addr = EndpointAddr::new(server_ep.id())
+            .with_ip_addr(server_ep.bound_sockets().into_iter().next().unwrap());
+
+        let (client_conn, server_conn) = tokio::join!(
+            async { client_ep.connect(server_addr, alpn).await.unwrap() },
+            async { server_ep.accept().await.unwrap().await.unwrap() }
+        );
+
+        let server_conn_closer = server_conn.clone();
+        let client_task = tokio::spawn(async move {
+            let (mut send, mut recv) = client_conn.open_bi().await.unwrap();
+            send.write_all(b"x").await.unwrap();
+            let _ = recv.read_to_end(128 * 1024).await;
+            if simulate_local_loss {
+                // Simulate non-ApplicationClosed connection loss before joiner sends CODE_ENROLL_OK.
+                server_conn_closer.close(crate::invite::wire::CODE_ENROLL_ERROR.into(), b"lost");
+            } else {
+                client_conn.close(crate::invite::wire::CODE_ENROLL_ERROR.into(), b"aborted");
+            }
+        });
+
+        let (mut send, mut recv) = server_conn.accept_bi().await.unwrap();
+        let mut marker = [0u8; 1];
+        recv.read_exact(&mut marker).await.unwrap();
+
+        let err = crate::invite::wire::deliver_approved_bundle(
+            &mut send,
+            &server_conn,
+            client_ep.id(),
+            signed.clone(),
+            "node-a".to_owned(),
+            Ipv4Addr::new(10, 77, 0, 10),
+            "mesh".to_owned(),
+        )
+        .await
+        .expect_err("non-OK close or connection loss must not report enrollment success");
+        let msg = format!("{err:#}");
+        if simulate_local_loss {
+            assert!(msg.contains("connection lost"), "unexpected error: {msg}");
+        } else {
+            assert!(msg.contains("rejected"), "unexpected error: {msg}");
+        }
+
+        client_task.await.unwrap();
+        client_ep.close().await;
+        server_ep.close().await;
+    }
+}
