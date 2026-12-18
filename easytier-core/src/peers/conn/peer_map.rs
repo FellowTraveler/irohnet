@@ -1,11 +1,12 @@
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     net::{Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    sync::{Arc, atomic::Ordering},
 };
 
 use anyhow::Context;
 use dashmap::{DashMap, DashSet};
+use guarden::guard::ContextGuard;
 use parking_lot::Mutex;
 use tokio::sync::RwLock;
 
@@ -64,32 +65,29 @@ impl PeerMap {
     pub async fn add_new_peer_conn(&self, peer_conn: PeerConn) -> Result<(), Error> {
         let _ = self.maintain_alive_client_urls(&peer_conn);
         let peer_id = peer_conn.get_peer_id();
-        let (peer, inserted) = {
-            match self.peer_map.entry(peer_id) {
-                dashmap::mapref::entry::Entry::Occupied(entry) => (entry.get().clone(), false),
-                dashmap::mapref::entry::Entry::Vacant(entry) => {
-                    let peer = Arc::new(Peer::new(
-                        peer_id,
-                        self.packet_send.clone(),
-                        self.context.clone(),
-                    ));
-                    entry.insert(peer.clone());
-                    (peer, true)
-                }
-            }
-        };
-        if let Err(err) = peer.add_peer_conn(peer_conn).await {
-            if inserted {
-                let _ = self
-                    .peer_map
-                    .remove_if(&peer_id, |_, current| Arc::ptr_eq(current, &peer));
-            }
-            return Err(err);
-        }
-        if inserted {
+        let peer = self.begin_admission(peer_id);
+        peer.add_peer_conn(peer_conn).await?;
+        if !peer.announced.swap(true, Ordering::AcqRel) {
             self.context.issue_event(PeerEvent::PeerAdded(peer_id));
         }
         Ok(())
+    }
+
+    fn begin_admission(&self, peer_id: PeerId) -> impl std::ops::Deref<Target = Arc<Peer>> + '_ {
+        let entry = self.peer_map.entry(peer_id).or_insert_with(|| {
+            Arc::new(Peer::new(
+                peer_id,
+                self.packet_send.clone(),
+                self.context.clone(),
+            ))
+        });
+        entry.pending_admissions.fetch_add(1, Ordering::Relaxed);
+        ContextGuard::new(entry.clone(), |peer| {
+            let last = peer.pending_admissions.fetch_sub(1, Ordering::AcqRel) == 1;
+            if last && !peer.has_live_conns() {
+                self.remove_idle_peer(&peer);
+            }
+        })
     }
 
     fn maintain_alive_client_urls(&self, peer_conn: &PeerConn) -> Option<()> {
@@ -151,7 +149,11 @@ impl PeerMap {
     }
 
     pub fn has_peer(&self, peer_id: PeerId) -> bool {
-        peer_id == self.my_peer_id || self.peer_map.contains_key(&peer_id)
+        peer_id == self.my_peer_id
+            || self
+                .peer_map
+                .get(&peer_id)
+                .is_some_and(|peer| peer.announced.load(Ordering::Acquire))
     }
 
     pub(crate) fn has_direct_attached_peer(&self, peer_id: PeerId) -> bool {
@@ -390,18 +392,26 @@ impl PeerMap {
         self.alive_client_urls.lock().clear();
     }
 
-    pub async fn clean_peer_without_conn(&self) {
-        let mut to_remove = vec![];
-
-        for peer_id in self.list_peers() {
-            let conns = self.list_peer_conns(peer_id).await;
-            if conns.is_none() || conns.as_ref().unwrap().is_empty() {
-                to_remove.push(peer_id);
-            }
+    fn remove_idle_peer(&self, peer: &Arc<Peer>) {
+        let peer_id = peer.peer_node_id;
+        let removed = self.peer_map.remove_if(&peer_id, |_, current| {
+            Arc::ptr_eq(current, peer)
+                && current.pending_admissions.load(Ordering::Acquire) == 0
+                && !current.has_live_conns()
+        });
+        if removed.is_some() && peer.announced.load(Ordering::Acquire) {
+            shrink_dashmap(&self.peer_map, None);
+            self.context.issue_event(PeerEvent::PeerRemoved(peer_id));
         }
+    }
 
-        for peer_id in to_remove {
-            self.close_peer(peer_id).await.unwrap();
+    pub async fn clean_peer_without_conn(&self) {
+        for peer_id in self.list_peers() {
+            if let Some(peer) = self.get_peer_by_id(peer_id)
+                && !peer.has_live_conns()
+            {
+                self.remove_idle_peer(&peer);
+            }
         }
     }
 
@@ -505,6 +515,7 @@ mod tests {
         packet::{FlowKey, PacketType},
         peers::{
             conn::peer_session::PeerSessionStore,
+            context::PeerContext,
             create_packet_recv_chan,
             foreign_network::client::ForeignNetworkClient,
             peer_manager::send_msg_internal,
@@ -516,6 +527,144 @@ mod tests {
         tunnel::ring::create_ring_tunnel_pair,
     };
     use std::time::Duration;
+
+    #[derive(Default)]
+    struct PeerEvents(Mutex<Vec<PeerEvent>>);
+
+    impl PeerContext for PeerEvents {
+        fn network_identity(&self) -> NetworkIdentity {
+            NetworkIdentity::default()
+        }
+
+        fn issue_event(&self, event: PeerEvent) {
+            if matches!(event, PeerEvent::PeerAdded(_) | PeerEvent::PeerRemoved(_)) {
+                self.0.lock().push(event);
+            }
+        }
+    }
+
+    async fn connection_pair() -> (PeerConn, PeerConn) {
+        let context: ArcPeerContext = Arc::new(NoopPeerContext::default());
+        let (left, right) = create_ring_tunnel_pair();
+        let mut client = PeerConn::new(1, context.clone(), left, Arc::default());
+        let mut server = PeerConn::new(2, context, right, Arc::default());
+        let (sent, received) = tokio::join!(
+            client.do_handshake_as_client(),
+            server.do_handshake_as_server_ext(|_, _| Ok(())),
+        );
+        sent.unwrap();
+        received.unwrap();
+        (client, server)
+    }
+
+    async fn close_last_connection(peer: &Peer, conn_id: PeerConnId) {
+        peer.close_peer_conn(&conn_id).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer.has_live_conns() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cleanup_preserves_pending_admissions_until_the_last_one_exits() {
+        let events = Arc::new(PeerEvents::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, events.clone(), 1);
+        let pending = peers.begin_admission(2);
+        assert!(!peers.has_peer(2));
+        peers.clean_peer_without_conn().await;
+        assert!(Arc::ptr_eq(&pending, &peers.get_peer_by_id(2).unwrap()));
+        assert!(!peers.has_peer(2));
+        drop(pending);
+        assert!(peers.is_empty());
+        assert!(!peers.has_peer(2));
+        assert!(events.0.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_dials_emit_once_and_closing_one_conn_keeps_peer_alive() {
+        let events = Arc::new(PeerEvents::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, events.clone(), 1);
+
+        let (c1, _s1) = connection_pair().await;
+        let (c2, _s2) = connection_pair().await;
+        let id1 = c1.get_conn_id();
+        let id2 = c2.get_conn_id();
+
+        let (r1, r2) = tokio::join!(peers.add_new_peer_conn(c1), peers.add_new_peer_conn(c2));
+        r1.unwrap();
+        r2.unwrap();
+        assert!(peers.has_peer(2));
+        assert!(matches!(
+            events.0.lock().as_slice(),
+            [PeerEvent::PeerAdded(2)]
+        ));
+
+        let peer = peers.get_peer_by_id(2).unwrap();
+        peer.close_peer_conn(&id1).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while peer.get_directly_connections().contains(&id1) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        peers.clean_peer_without_conn().await;
+        assert!(peers.has_peer(2));
+        let remaining = peer.get_directly_connections();
+        assert_eq!(remaining.len(), 1);
+        assert!(remaining.contains(&id2));
+    }
+
+    #[tokio::test]
+    async fn first_success_announces_once_until_peer_removal() {
+        let events = Arc::new(PeerEvents::default());
+        let (sender, _receiver) = create_packet_recv_chan();
+        let peers = PeerMap::new(sender, events.clone(), 1);
+        let first = peers.begin_admission(2);
+        let (client, _server) = connection_pair().await;
+        let conn_id = client.get_conn_id();
+        peers.add_new_peer_conn(client).await.unwrap();
+        drop(first);
+        let peer = peers.get_peer_by_id(2).unwrap();
+        assert!(matches!(
+            events.0.lock().as_slice(),
+            [PeerEvent::PeerAdded(2)]
+        ));
+
+        close_last_connection(&peer, conn_id).await;
+        let reconnect = peers.begin_admission(2);
+        peers.clean_peer_without_conn().await;
+        let (client, _server) = connection_pair().await;
+        let conn_id = client.get_conn_id();
+        peers.add_new_peer_conn(client).await.unwrap();
+        drop(reconnect);
+        peers.remove_idle_peer(&peer);
+        assert!(Arc::ptr_eq(&peer, &peers.get_peer_by_id(2).unwrap()));
+
+        let cancelled = peers.begin_admission(2);
+        close_last_connection(&peer, conn_id).await;
+        peers.clean_peer_without_conn().await;
+        assert!(peers.has_peer(2));
+        drop(cancelled);
+        assert!(peers.is_empty());
+
+        let (client, _server) = connection_pair().await;
+        peers.add_new_peer_conn(client).await.unwrap();
+        assert!(matches!(
+            events.0.lock().as_slice(),
+            [
+                PeerEvent::PeerAdded(2),
+                PeerEvent::PeerRemoved(2),
+                PeerEvent::PeerAdded(2)
+            ]
+        ));
+    }
 
     struct TestRelayRoute;
 
