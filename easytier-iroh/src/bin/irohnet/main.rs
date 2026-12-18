@@ -8,7 +8,9 @@ mod invite_ui;
 mod join_cmd;
 mod log_rotator;
 mod status_cli;
+mod system_install;
 mod up_cmd;
+mod up_status;
 
 use std::path::PathBuf;
 
@@ -202,6 +204,23 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
             println!("exit_node:    {}", resolved.enable_exit_node);
             if let Some(exit_ip) = resolved.exit_node_ip {
                 println!("using_exit:   {exit_ip}");
+            }
+            if !cfg.extra_key_paths.is_empty() {
+                println!("extra_keys:   {}", cfg.extra_key_paths.len());
+                for extra_path in &cfg.extra_key_paths {
+                    let extra_id = read_endpoint_id(extra_path)?;
+                    if let Some(dev) = bundle.payload().device_by_id(&extra_id) {
+                        println!(
+                            "  - {} ({}, {}/{})",
+                            dev.name,
+                            extra_id,
+                            dev.ipv4,
+                            bundle.payload().subnet.network_length()
+                        );
+                    } else {
+                        println!("  - {} (not enrolled in bundle)", extra_id);
+                    }
+                }
             }
         } else {
             match cfg.dns_listen_addr {

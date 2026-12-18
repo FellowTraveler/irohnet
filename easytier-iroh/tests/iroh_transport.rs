@@ -40,6 +40,7 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         hostname: "node-a".to_owned(),
         virtual_ipv4: Some("10.77.0.1/16".parse().unwrap()),
         key_path: dir.path().join("node-a.key"),
+        extra_key_paths: Vec::new(),
         admin_pubkey: None,
         bundle_path: None,
         serial_state_path: None,
@@ -79,6 +80,7 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         hostname: "node-b".to_owned(),
         virtual_ipv4: Some("10.77.0.2/16".parse().unwrap()),
         key_path: dir.path().join("node-b.key"),
+        extra_key_paths: Vec::new(),
         admin_pubkey: None,
         bundle_path: None,
         serial_state_path: None,
@@ -294,6 +296,7 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
         hostname: String::new(),
         virtual_ipv4: None,
         key_path: dir.path().join("a.key"),
+        extra_key_paths: Vec::new(),
         admin_pubkey: Some(admin.public()),
         bundle_path: Some(path_a),
         serial_state_path: None,
@@ -318,6 +321,7 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
     };
     let cfg_b = NodeConfig {
         key_path: dir.path().join("b.key"),
+        extra_key_paths: Vec::new(),
         bundle_path: Some(path_b),
         ..cfg_a.clone()
     };
@@ -484,6 +488,7 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         hostname: "relay-a".to_owned(),
         virtual_ipv4: Some("10.77.1.1/16".parse().unwrap()),
         key_path: dir.path().join("relay-a.key"),
+        extra_key_paths: Vec::new(),
         admin_pubkey: None,
         bundle_path: None,
         serial_state_path: None,
@@ -519,6 +524,7 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         hostname: "relay-b".to_owned(),
         virtual_ipv4: Some("10.77.1.2/16".parse().unwrap()),
         key_path: dir.path().join("relay-b.key"),
+        extra_key_paths: Vec::new(),
         admin_pubkey: None,
         bundle_path: None,
         serial_state_path: None,
@@ -594,4 +600,259 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
     node_a.stop().await;
     iroh_b.close().await;
     iroh_a.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cohosted_multi_key_identities_share_factory_and_propagate_bundles() {
+    use std::collections::HashSet;
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin = SecretKey::generate();
+    let key_svc1 = load_or_create_and_lock(&dir.path().join("svc1.key")).unwrap();
+    let key_svc2 = load_or_create_and_lock(&dir.path().join("svc2.key")).unwrap();
+    let key_client = load_or_create_and_lock(&dir.path().join("client.key")).unwrap();
+    let (id_1, id_2, id_client) = (
+        key_svc1.endpoint_id(),
+        key_svc2.endpoint_id(),
+        key_client.endpoint_id(),
+    );
+
+    let make_bundle = |serial: u64,
+                       addr_1: Option<std::net::SocketAddr>,
+                       addr_2: Option<std::net::SocketAddr>,
+                       addr_client: Option<std::net::SocketAddr>,
+                       include_client: bool| {
+        let mut devices = vec![
+            BundleDevice {
+                name: "files".to_owned(),
+                endpoint_id: id_1,
+                ipv4: "10.77.5.10".parse().unwrap(),
+                tags: vec!["services".to_owned()],
+                direct_addrs: addr_1.into_iter().collect(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "db".to_owned(),
+                endpoint_id: id_2,
+                ipv4: "10.77.5.11".parse().unwrap(),
+                tags: vec!["services".to_owned()],
+                direct_addrs: addr_2.into_iter().collect(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+        ];
+        if include_client {
+            devices.push(BundleDevice {
+                name: "client".to_owned(),
+                endpoint_id: id_client,
+                ipv4: "10.77.5.1".parse().unwrap(),
+                tags: vec!["workstations".to_owned()],
+                direct_addrs: addr_client.into_iter().collect(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            });
+        }
+        let payload = BundlePayload {
+            version: BUNDLE_FORMAT_VERSION,
+            serial,
+            network_name: DEFAULT_NETWORK_NAME.to_owned(),
+            subnet: "10.77.0.0/16".parse().unwrap(),
+            relay_urls: Vec::new(),
+            devices,
+            policy: PolicySpec {
+                rules: vec![PolicyRuleSpec {
+                    src: vec!["*".to_owned()],
+                    dst: vec!["*".to_owned()],
+                    proto: PolicyProto::Icmp,
+                    ports: Vec::new(),
+                }],
+            },
+        };
+        SignedBundle::sign(&payload, &admin).unwrap()
+    };
+
+    let b1 = make_bundle(1, None, None, None, true);
+    let server_bundle_path = dir.path().join("server.signed");
+    let client_bundle_path = dir.path().join("client.signed");
+    std::fs::write(&server_bundle_path, b1.raw_bytes()).unwrap();
+    std::fs::write(&client_bundle_path, b1.raw_bytes()).unwrap();
+
+    let server_store =
+        Arc::new(BundleStore::load(admin.public(), server_bundle_path.clone(), None).unwrap());
+    let client_store =
+        Arc::new(BundleStore::load(admin.public(), client_bundle_path.clone(), None).unwrap());
+
+    let server_cfg = NodeConfig {
+        hostname: String::new(),
+        virtual_ipv4: None,
+        key_path: dir.path().join("svc1.key"),
+        extra_key_paths: vec![dir.path().join("svc2.key")],
+        admin_pubkey: Some(admin.public()),
+        bundle_path: Some(server_bundle_path),
+        serial_state_path: None,
+        network_name: DEFAULT_NETWORK_NAME.to_owned(),
+        mtu: 1120,
+        no_tun: true,
+        dev_name: None,
+        bind_addr: None,
+        relay_urls: Vec::new(),
+        relay_only: false,
+        require_relay_v3: false,
+        relay_auth_token: None,
+        mdns: MdnsMode::Off,
+        exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: None,
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
+        status_socket_path: None,
+        peers: Vec::new(),
+    };
+    let client_cfg = NodeConfig {
+        key_path: dir.path().join("client.key"),
+        extra_key_paths: Vec::new(),
+        bundle_path: Some(client_bundle_path),
+        ..server_cfg.clone()
+    };
+
+    let res_1 = server_cfg
+        .resolve_with_bundle_excluding(id_1, &b1, &[id_2], false)
+        .unwrap();
+    let res_2 = server_cfg
+        .resolve_with_bundle_excluding(id_2, &b1, &[id_1], false)
+        .unwrap();
+    let res_client = client_cfg.resolve_with_bundle(id_client, &b1).unwrap();
+    assert_eq!(res_1.peers.len(), 1);
+    assert_eq!(res_2.peers.len(), 1);
+    assert_eq!(res_client.peers.len(), 2);
+
+    let mut ep_cfg_1 = server_cfg.to_bundle_endpoint_config(key_svc1.secret_key().clone(), &res_1);
+    ep_cfg_1.bind_addr = Some("127.0.0.1:0".parse().unwrap());
+    let mut ep_cfg_2 = server_cfg.to_bundle_endpoint_config(key_svc2.secret_key().clone(), &res_2);
+    ep_cfg_2.bind_addr = Some("127.0.0.1:0".parse().unwrap());
+    let mut ep_cfg_client =
+        client_cfg.to_bundle_endpoint_config(key_client.secret_key().clone(), &res_client);
+    ep_cfg_client.bind_addr = Some("127.0.0.1:0".parse().unwrap());
+
+    let iroh_1 = IrohEndpoint::bind(ep_cfg_1).await.unwrap();
+    let iroh_2 = IrohEndpoint::bind(ep_cfg_2).await.unwrap();
+    let iroh_client = IrohEndpoint::bind(ep_cfg_client).await.unwrap();
+
+    let addr_1 = iroh_1.endpoint().addr().ip_addrs().next().copied().unwrap();
+    let addr_2 = iroh_2.endpoint().addr().ip_addrs().next().copied().unwrap();
+    let addr_client = iroh_client
+        .endpoint()
+        .addr()
+        .ip_addrs()
+        .next()
+        .copied()
+        .unwrap();
+
+    let compiled = Arc::new(CompiledPolicy::compile(b1.payload()).unwrap());
+    let rt_1 = BundleRuntime::with_siblings(
+        id_1,
+        iroh_1.clone(),
+        server_store.clone(),
+        Arc::new(MeshGuard::new(id_1, compiled.clone())),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_1.allowlist().clone(),
+        )),
+        None,
+        HashSet::from([id_2]),
+    );
+    let rt_2 = BundleRuntime::with_siblings(
+        id_2,
+        iroh_2.clone(),
+        server_store.clone(),
+        Arc::new(MeshGuard::new(id_2, compiled.clone())),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_2.allowlist().clone(),
+        )),
+        None,
+        HashSet::from([id_1]),
+    );
+    BundleRuntime::link_cohosted(&[rt_1.clone(), rt_2.clone()]);
+
+    let rt_client = BundleRuntime::new(
+        id_client,
+        iroh_client.clone(),
+        client_store.clone(),
+        Arc::new(MeshGuard::new(id_client, compiled)),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_client.allowlist().clone(),
+        )),
+    );
+
+    // Advance serial 1 -> 2 with loopback direct_addrs; applying on rt_1 must
+    // also propagate automatically to co-hosted rt_2 via link_cohosted.
+    let b2 = make_bundle(2, Some(addr_1), Some(addr_2), Some(addr_client), true);
+    server_store.apply_network_bundle(b2.raw_bytes()).unwrap();
+    client_store.apply_network_bundle(b2.raw_bytes()).unwrap();
+    assert!(rt_1.apply_latest_from_store().unwrap());
+    assert!(rt_client.apply_latest_from_store().unwrap());
+
+    assert!(!iroh_1.allowlist().is_allowed(&id_2));
+    assert!(!iroh_2.allowlist().is_allowed(&id_1));
+    assert!(iroh_1.allowlist().is_allowed(&id_client));
+    assert!(iroh_2.allowlist().is_allowed(&id_client));
+
+    let server_factory =
+        NativeInstanceFactory::new(CoreProcessRuntime::new()).with_shared_subnet_tun();
+    let inst_1 = server_factory
+        .create_with_external_transport(
+            server_cfg.to_bundle_easytier_config(id_1, &res_1).unwrap(),
+            build_guarded_external_transport(&iroh_1, rt_1.clone()),
+        )
+        .unwrap();
+    let inst_2 = server_factory
+        .create_with_external_transport(
+            server_cfg.to_bundle_easytier_config(id_2, &res_2).unwrap(),
+            build_guarded_external_transport(&iroh_2, rt_2.clone()),
+        )
+        .unwrap();
+    let inst_client = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(
+            &iroh_client,
+            rt_client.clone(),
+        ))
+        .create(
+            client_cfg
+                .to_bundle_easytier_config(id_client, &res_client)
+                .unwrap(),
+            (),
+        )
+        .unwrap();
+
+    inst_1.start().await.unwrap();
+    inst_2.start().await.unwrap();
+    inst_client.start().await.unwrap();
+
+    // Remote client must peer with BOTH co-hosted identities simultaneously.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let live = rt_client.registry().live_connections();
+            if live.len() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("client did not peer with both co-hosted identities in time");
+
+    // Revoking the client in serial 3 applied on rt_1 must propagate to rt_2.
+    let b3 = make_bundle(3, Some(addr_1), Some(addr_2), None, false);
+    server_store.apply_network_bundle(b3.raw_bytes()).unwrap();
+    rt_1.apply_latest_from_store().unwrap();
+    assert!(!iroh_1.allowlist().is_allowed(&id_client));
+    assert!(!iroh_2.allowlist().is_allowed(&id_client));
+
+    inst_client.stop().await;
+    inst_2.stop().await;
+    inst_1.stop().await;
+    iroh_client.close().await;
+    iroh_2.close().await;
+    iroh_1.close().await;
 }

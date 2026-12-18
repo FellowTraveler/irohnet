@@ -1,18 +1,25 @@
-//! Persistent device secret key storage with `0600` permission enforcement and
-//! an advisory daemon lock.
+//! Persistent device secret key storage with strict permission enforcement
+//! and an exclusive daemon lock (Unix `flock` / Windows `LockFileEx`).
 //!
 //! Only the running daemon may bind an `iroh::Endpoint` with the device key
 //! (design decision D11: iroh relays allow one live connection per key).
-//! [`load_or_create_and_lock`] holds an exclusive advisory lock on the key file
-//! for the lifetime of the returned [`DeviceKey`]. CLI commands such as `info`
-//! call [`read_endpoint_id`], which derives or reads only the public
-//! [`EndpointId`] without taking the daemon lock or opening an endpoint.
+//! [`load_or_create_and_lock`] holds an exclusive lock on the key file for the
+//! lifetime of the returned [`DeviceKey`]. CLI commands such as `info` call
+//! [`read_endpoint_id`], which derives or reads only the public [`EndpointId`]
+//! without taking the daemon lock or opening an endpoint.
+
+#[cfg(unix)]
+#[path = "key_store_unix.rs"]
+mod platform;
+
+#[cfg(windows)]
+#[path = "key_store_windows.rs"]
+mod platform;
 
 use std::{
     fmt,
-    fs::{self, File, OpenOptions, TryLockError},
+    fs::{self, File, TryLockError},
     io::{ErrorKind, Read as _, Write as _},
-    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     str::FromStr as _,
 };
@@ -24,16 +31,9 @@ use zeroize::Zeroizing;
 
 use crate::bundle_store::{atomic_write_with_mode, read_bounded_file};
 
-/// Exact mode for newly created device secret key files (`rw-------`).
-const SECRET_KEY_MODE: u32 = 0o600;
-
-/// Permission bits forbidden on a user-owned secret key file (any group/other access).
-const FORBIDDEN_MODE_BITS: u32 = 0o077;
-
-/// Permission bits forbidden on a root-owned key shared read-only with a
-/// service group (forbids group-write, group-exec, and all world access; allows
-/// `0600`, `0400`, `0640`, and `0440`).
-const FORBIDDEN_ROOT_GROUP_MODE_BITS: u32 = 0o037;
+/// Exact Unix mode for newly created device secret key files (`rw-------`).
+#[cfg(unix)]
+pub(super) const SECRET_KEY_MODE: u32 = 0o600;
 
 /// Mode for the sibling public endpoint ID file (`rw-r--r--`).
 const PUBLIC_ID_MODE: u32 = 0o644;
@@ -43,8 +43,8 @@ const SECRET_HEX_LEN: usize = 64;
 
 /// A loaded device key paired with the open exclusive lock on its key file.
 ///
-/// Dropping this handle releases the advisory lock so a restarted daemon can
-/// bind the same key.
+/// Dropping this handle releases the lock so a restarted daemon can bind the
+/// same key.
 pub struct DeviceKey {
     secret_key: SecretKey,
     _lock: File,
@@ -82,8 +82,8 @@ pub fn public_id_path(key_path: &Path) -> PathBuf {
     }
 }
 
-/// Creates a new `0600` device key at `key_path` if missing, or validates the
-/// existing one, writes the sibling `.pub` file, and returns its [`EndpointId`].
+/// Creates a new device key at `key_path` if missing, or validates the existing
+/// one, writes the sibling `.pub` file, and returns its [`EndpointId`].
 pub fn init_key(key_path: &Path) -> anyhow::Result<EndpointId> {
     let device_key = load_or_create_and_lock(key_path)?;
     let id = device_key.endpoint_id();
@@ -104,9 +104,9 @@ pub fn init_key(key_path: &Path) -> anyhow::Result<EndpointId> {
     Ok(id)
 }
 
-/// Loads `key_path` (creating it with mode `0600` if it does not yet exist),
-/// verifies permissions via `fstat`, acquires an exclusive non-blocking lock,
-/// refreshes the sibling `.pub` file, and returns [`DeviceKey`].
+/// Loads `key_path` (creating it with restricted permissions if it does not yet
+/// exist), verifies permissions, acquires an exclusive non-blocking lock, and
+/// returns [`DeviceKey`].
 pub fn load_or_create_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
     ensure!(
         key_path.extension().and_then(|ext| ext.to_str()) != Some("pub"),
@@ -127,10 +127,10 @@ pub fn load_or_create_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
 }
 
 /// Loads an existing `key_path` read-only, verifies ownership and permissions,
-/// and acquires an exclusive non-blocking advisory lock without writing to the
-/// key's directory.
+/// and acquires an exclusive non-blocking lock without writing to the key's
+/// directory.
 pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
-    let mut file = open_and_check_permissions(key_path)?;
+    let mut file = platform::open_and_check_permissions(key_path)?;
     match file.try_lock() {
         Ok(()) => {}
         Err(TryLockError::WouldBlock) => {
@@ -155,40 +155,43 @@ pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
 /// Reads the device's public [`EndpointId`] without taking the daemon lock and
 /// without binding an iroh endpoint.
 ///
-/// If `key_path` is readable, verifies its `0600` permissions and derives the
-/// ID directly. If `key_path` returns `PermissionDenied` (for example, a
-/// root-owned LaunchDaemon key read by a non-root user), falls back to the
-/// sibling `.pub` file.
+/// If `key_path` is readable, verifies its permissions and derives the ID
+/// directly. If `key_path` returns permission denied (or a mandatory lock
+/// violation on Windows while the daemon is running), falls back to the sibling
+/// `.pub` file.
 pub fn read_endpoint_id(key_path: &Path) -> anyhow::Result<EndpointId> {
-    match OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(key_path)
-    {
+    match platform::open_readonly_no_follow(key_path) {
         Ok(mut file) => {
-            verify_file_permissions(&file, key_path)?;
-            let secret = read_secret_from_file(&mut file, key_path)?;
-            Ok(secret.public())
+            platform::verify_file_permissions(&file, key_path)?;
+            match read_secret_from_file(&mut file, key_path) {
+                Ok(secret) => Ok(secret.public()),
+                Err(err) if platform::is_lock_violation_error(&err) => {
+                    read_fallback_public_id(key_path)
+                }
+                Err(err) => Err(err),
+            }
         }
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            let pub_path = public_id_path(key_path);
-            let bytes = read_bounded_file(&pub_path, 256).with_context(|| {
-                format!(
-                    "cannot read key {} (permission denied) and fallback {} is unavailable",
-                    key_path.display(),
-                    pub_path.display()
-                )
-            })?;
-            let raw = String::from_utf8(bytes)
-                .with_context(|| format!("non-UTF-8 endpoint ID in {}", pub_path.display()))?;
-            raw.trim()
-                .parse::<EndpointId>()
-                .with_context(|| format!("invalid endpoint ID in {}", pub_path.display()))
-        }
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => read_fallback_public_id(key_path),
         Err(err) => {
             Err(err).with_context(|| format!("failed to open device key {}", key_path.display()))
         }
     }
+}
+
+fn read_fallback_public_id(key_path: &Path) -> anyhow::Result<EndpointId> {
+    let pub_path = public_id_path(key_path);
+    let bytes = read_bounded_file(&pub_path, 256).with_context(|| {
+        format!(
+            "cannot read key {} and fallback {} is unavailable",
+            key_path.display(),
+            pub_path.display()
+        )
+    })?;
+    let raw = String::from_utf8(bytes)
+        .with_context(|| format!("non-UTF-8 endpoint ID in {}", pub_path.display()))?;
+    raw.trim()
+        .parse::<EndpointId>()
+        .with_context(|| format!("invalid endpoint ID in {}", pub_path.display()))
 }
 
 fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
@@ -210,15 +213,8 @@ fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
     tmp_name.push(format!(".tmp.{suffix}"));
     let tmp_path = PathBuf::from(tmp_name);
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(SECRET_KEY_MODE)
-        .open(&tmp_path)
-        .with_context(|| format!("failed to create temp device key {}", tmp_path.display()))?;
-
+    let mut file = platform::create_restricted_temp_key(&tmp_path)?;
     let write_res = (|| -> std::io::Result<()> {
-        file.set_permissions(fs::Permissions::from_mode(SECRET_KEY_MODE))?;
         file.write_all(encoded.as_bytes())?;
         file.write_all(b"\n")?;
         file.sync_all()?;
@@ -236,11 +232,7 @@ fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
     let _ = fs::remove_file(&tmp_path);
     match link_res {
         Ok(()) => {
-            if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty())
-                && let Ok(dir) = File::open(parent)
-            {
-                let _ = dir.sync_all();
-            }
+            platform::finalize_created_key(key_path)?;
             let pub_path = public_id_path(key_path);
             if pub_path != key_path {
                 write_public_id_file(&pub_path, secret.public())?;
@@ -252,56 +244,6 @@ fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
             Err(err).with_context(|| format!("failed to install device key {}", key_path.display()))
         }
     }
-}
-
-fn open_and_check_permissions(key_path: &Path) -> anyhow::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(key_path)
-        .with_context(|| format!("failed to open device key {}", key_path.display()))?;
-    verify_file_permissions(&file, key_path)?;
-    Ok(file)
-}
-
-fn verify_file_permissions(file: &File, key_path: &Path) -> anyhow::Result<()> {
-    let meta = file
-        .metadata()
-        .with_context(|| format!("failed to stat device key {}", key_path.display()))?;
-    ensure!(
-        meta.is_file(),
-        "device key path {} is not a regular file",
-        key_path.display()
-    );
-    // SAFETY: `geteuid()` is a standard POSIX query with no memory safety preconditions.
-    let euid = unsafe { libc::geteuid() };
-    check_key_owner_and_mode(meta.uid(), euid, meta.permissions().mode(), key_path)
-}
-
-fn check_key_owner_and_mode(uid: u32, euid: u32, mode: u32, key_path: &Path) -> anyhow::Result<()> {
-    let perms = mode & 0o777;
-    if uid == 0 {
-        ensure!(
-            perms & FORBIDDEN_ROOT_GROUP_MODE_BITS == 0,
-            "refusing to use root-owned device key {} with insecure permissions {:04o}; expected 0600, 0400, 0640, or 0440",
-            key_path.display(),
-            perms
-        );
-        return Ok(());
-    }
-    ensure!(
-        uid == euid,
-        "refusing to use device key {} owned by uid {} (expected current euid {euid} or root uid 0)",
-        key_path.display(),
-        uid
-    );
-    ensure!(
-        perms & FORBIDDEN_MODE_BITS == 0,
-        "refusing to use device key {} with insecure permissions {:04o}; expected 0600 or 0400",
-        key_path.display(),
-        perms
-    );
-    Ok(())
 }
 
 fn read_secret_from_file(file: &mut File, key_path: &Path) -> anyhow::Result<SecretKey> {

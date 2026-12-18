@@ -126,3 +126,50 @@ fn route_source_hint_prefers_an_owner_address_inside_the_route() {
         );
     }
 }
+
+#[test]
+fn shared_subnet_allows_distinct_host_ips_and_rejects_duplicates_or_mismatched_masks() {
+    let mut ifcfg = SharedIfConfig::default();
+    ifcfg.apply_member_claims(
+        member_id(1),
+        SharedIfConfigClaims {
+            ipv4_addresses: BTreeSet::from(["10.77.0.10/16".parse().unwrap()]),
+            ipv4_routes: BTreeSet::from([route("192.168.50.0/24")]),
+            ..Default::default()
+        },
+    );
+
+    let sibling = SharedIfConfigClaims {
+        ipv4_addresses: BTreeSet::from(["10.77.0.11/16".parse().unwrap()]),
+        ipv4_routes: BTreeSet::from([route("192.168.50.0/24")]),
+        ..Default::default()
+    };
+    // Disjoint mode still rejects overlapping subnets by default.
+    assert!(ifcfg.ensure_disjoint(member_id(2), &sibling).is_err());
+    // Shared-subnet mode allows distinct host IPs on the exact same subnet + identical routes.
+    assert!(
+        ifcfg
+            .ensure_disjoint_with_options(member_id(2), &sibling, true)
+            .is_ok()
+    );
+
+    let duplicate_ip = SharedIfConfigClaims {
+        ipv4_addresses: BTreeSet::from(["10.77.0.10/16".parse().unwrap()]),
+        ..Default::default()
+    };
+    assert!(
+        ifcfg
+            .ensure_disjoint_with_options(member_id(2), &duplicate_ip, true)
+            .is_err()
+    );
+
+    let mismatched_mask = SharedIfConfigClaims {
+        ipv4_addresses: BTreeSet::from(["10.77.1.11/24".parse().unwrap()]),
+        ..Default::default()
+    };
+    assert!(
+        ifcfg
+            .ensure_disjoint_with_options(member_id(2), &mismatched_mask, true)
+            .is_err()
+    );
+}

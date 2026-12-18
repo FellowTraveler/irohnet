@@ -414,3 +414,93 @@ exit_routes = ["203.0.113.0/24"]
             .contains(&"203.0.113.0/24".parse().unwrap())
     );
 }
+
+#[test]
+fn validates_extra_key_paths_and_excludes_cohosted_siblings() {
+    let admin = SecretKey::generate();
+    let k1 = SecretKey::generate();
+    let k2 = SecretKey::generate();
+    let remote = SecretKey::generate();
+
+    // extra_key_paths requires bundle mode.
+    let static_err = r#"
+hostname = "host-a"
+virtual_ipv4 = "10.77.0.1/16"
+key_path = "/tmp/k1.key"
+extra_key_paths = ["/tmp/k2.key"]
+"#;
+    assert!(NodeConfig::from_toml_str(static_err).is_err());
+
+    // Duplicate key path must be rejected.
+    let dup_err = format!(
+        r#"
+key_path = "/tmp/k1.key"
+extra_key_paths = ["/tmp/k1.key"]
+admin_pubkey = "{}"
+bundle_path = "/tmp/bundle.signed"
+no_tun = true
+"#,
+        admin.public()
+    );
+    assert!(NodeConfig::from_toml_str(&dup_err).is_err());
+
+    // Valid multi-key bundle config excludes sibling IDs from outbound peers.
+    let ok_toml = format!(
+        r#"
+key_path = "/tmp/k1.key"
+extra_key_paths = ["/tmp/k2.key"]
+admin_pubkey = "{}"
+bundle_path = "/tmp/bundle.signed"
+dev_name = "utun9"
+"#,
+        admin.public()
+    );
+    let cfg = NodeConfig::from_toml_str(&ok_toml).unwrap();
+    assert_eq!(cfg.all_key_paths().len(), 2);
+    assert_eq!(cfg.effective_dev_name().as_deref(), Some("utun9"));
+
+    let payload = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "corp".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: vec![],
+        devices: vec![
+            BundleDevice {
+                name: "svc-a".to_owned(),
+                endpoint_id: k1.public(),
+                ipv4: "10.77.0.10".parse().unwrap(),
+                tags: vec!["services".to_owned()],
+                direct_addrs: vec![],
+                advertise_routes: vec![],
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "svc-b".to_owned(),
+                endpoint_id: k2.public(),
+                ipv4: "10.77.0.11".parse().unwrap(),
+                tags: vec!["services".to_owned()],
+                direct_addrs: vec![],
+                advertise_routes: vec![],
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "client".to_owned(),
+                endpoint_id: remote.public(),
+                ipv4: "10.77.0.1".parse().unwrap(),
+                tags: vec!["workstations".to_owned()],
+                direct_addrs: vec![],
+                advertise_routes: vec![],
+                exit_node: false,
+            },
+        ],
+        policy: PolicySpec::default(),
+    };
+    let signed = SignedBundle::sign(&payload, &admin).unwrap();
+
+    let resolved = cfg
+        .resolve_with_bundle_excluding(k1.public(), &signed, &[k2.public()], false)
+        .unwrap();
+    assert_eq!(resolved.peers.len(), 1);
+    assert_eq!(resolved.peers[0].endpoint_id, remote.public());
+}

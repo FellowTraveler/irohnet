@@ -1,9 +1,18 @@
+use tokio_util::sync::CancellationToken;
+
 use super::*;
 
 #[tokio::test]
 async fn status_server_round_trips_snapshot_and_cleans_up_socket() {
-    let dir = tempfile::tempdir().unwrap();
-    let sock = dir.path().join("irohnet.sock");
+    #[cfg(unix)]
+    let _dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let sock = _dir.path().join("irohnet.sock");
+    #[cfg(windows)]
+    let sock = std::path::PathBuf::from(format!(
+        r"\\.\pipe\irohnet-status-test-{}",
+        std::process::id()
+    ));
     let expected = StatusSnapshot {
         version: "0.1.0".to_owned(),
         mode: "signed-bundle".to_owned(),
@@ -41,22 +50,24 @@ async fn status_server_round_trips_snapshot_and_cleans_up_socket() {
             remote_addr: Some("ip:192.168.1.5:41641".to_owned()),
             max_datagram: Some(1288),
         }],
+        extra_identities: Vec::new(),
     };
 
     let snap_clone = expected.clone();
     let server = StatusServer::bind(sock.clone(), Arc::new(move || snap_clone.clone())).unwrap();
     let cancel = CancellationToken::new();
-    server.spawn(cancel.clone());
+    let handle = server.spawn(cancel.clone());
 
     let got = query_status(&sock).await.unwrap();
     assert_eq!(got, expected);
 
-    // Second bind on an active socket must fail instead of stealing it.
+    // Second bind on an active socket/pipe must fail instead of stealing it.
     let snap_clone2 = expected.clone();
     assert!(StatusServer::bind(sock.clone(), Arc::new(move || snap_clone2.clone())).is_err());
 
     cancel.cancel();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = handle.await;
+    #[cfg(unix)]
     assert!(
         !sock.exists(),
         "status socket should be unlinked on shutdown"

@@ -1,44 +1,46 @@
-//! Read-only Unix domain socket status IPC for `irohnet status` / `meshctl status`
-//! (design decision D11: only the daemon binds the device key; CLI queries it).
+//! Read-only IPC status server for `irohnet status` (Unix domain socket on
+//! Linux/macOS, Windows Named Pipe on Windows).
 //!
 //! Exposes only public operational metadata (endpoint IDs, path types, bundle
-//! serial, and guard counters) — never secret keys or private tokens.
+//! serial, hosted identities, and guard counters) — never secret keys or tokens.
+
+#[cfg(unix)]
+#[path = "status_unix.rs"]
+mod imp;
+
+#[cfg(windows)]
+#[path = "status_windows.rs"]
+mod imp;
 
 use std::{
-    fs,
-    os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _},
-    path::{Path, PathBuf},
     sync::{Arc, Mutex, atomic::Ordering},
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, ensure};
 use iroh::endpoint::Connection;
 use serde::{Deserialize, Serialize};
-use tokio::{
-    io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::{UnixListener, UnixStream},
-    sync::Semaphore,
-    task::JoinHandle,
-};
-use tokio_util::sync::CancellationToken;
-
-const SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(250);
-const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
 
 use crate::{guard::GuardStats, tunnel::path_kind_label};
 
-/// Default Unix socket path used by installed daemons and `irohnet status`.
+pub use imp::{StatusServer, query_status};
+
+pub(crate) const SNAPSHOT_CACHE_TTL: Duration = Duration::from_millis(250);
+pub(crate) const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+pub(crate) const MAX_STATUS_BYTES: usize = 256 * 1024;
+pub(crate) const MAX_CONCURRENT_CLIENTS: usize = 16;
+pub(crate) const IO_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Default status IPC path used by installed daemons and `irohnet status`.
 #[cfg(target_os = "linux")]
 pub const DEFAULT_STATUS_SOCKET: &str = "/run/irohnet/irohnet.sock";
 
-/// Default Unix socket path used by installed daemons and `irohnet status`.
-#[cfg(not(target_os = "linux"))]
+/// Default status IPC path used by installed daemons and `irohnet status`.
+#[cfg(all(unix, not(target_os = "linux")))]
 pub const DEFAULT_STATUS_SOCKET: &str = "/var/run/irohnet.sock";
 
-const MAX_STATUS_BYTES: usize = 256 * 1024;
-const MAX_CONCURRENT_CLIENTS: usize = 16;
-const IO_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default Windows Named Pipe path used by installed daemons and `irohnet status`.
+#[cfg(windows)]
+pub const DEFAULT_STATUS_SOCKET: &str = r"\\.\pipe\irohnet-status";
 
 /// Snapshot of [`GuardStats`] counters for JSON status output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +114,16 @@ impl PeerStatusEntry {
     }
 }
 
+/// Summary of an additional identity hosted in the same daemon via `extra_key_paths`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostedIdentityStatus {
+    pub hostname: String,
+    pub endpoint_id: String,
+    pub virtual_ipv4: String,
+    pub connected_peers: usize,
+    pub guard: Option<GuardStatsSnapshot>,
+}
+
 /// Full operational status returned by the running `irohnet` daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
@@ -131,219 +143,32 @@ pub struct StatusSnapshot {
     pub using_exit_node: Option<String>,
     pub guard: Option<GuardStatsSnapshot>,
     pub peers: Vec<PeerStatusEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_identities: Vec<HostedIdentityStatus>,
 }
 
 /// Callback supplying a fresh [`StatusSnapshot`] for each `irohnet status` query.
 pub type StatusProvider = Arc<dyn Fn() -> StatusSnapshot + Send + Sync>;
 
-type SnapshotCache = Arc<Mutex<Option<(Instant, Arc<Vec<u8>>)>>>;
+pub(crate) type SnapshotCache = Arc<Mutex<Option<(Instant, Arc<Vec<u8>>)>>>;
 
-/// Unix domain socket server emitting read-only JSON status snapshots.
-pub struct StatusServer {
-    listener: UnixListener,
-    socket_path: PathBuf,
-    bound_identity: (u64, u64),
-    provider: StatusProvider,
-}
-
-impl StatusServer {
-    /// Binds a fresh Unix socket at `socket_path` (removing any stale socket
-    /// left by a previous crashed daemon).
-    pub fn bind(socket_path: PathBuf, provider: StatusProvider) -> anyhow::Result<Self> {
-        let parent = match socket_path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => {
-                fs::create_dir_all(p).with_context(|| {
-                    format!("failed to create status socket dir {}", p.display())
-                })?;
-                p
-            }
-            _ => Path::new("."),
-        };
-
-        let parent_meta = fs::metadata(parent)
-            .with_context(|| format!("failed to stat status socket dir {}", parent.display()))?;
-        let parent_mode = parent_meta.permissions().mode();
-        // SAFETY: `geteuid()` is a standard POSIX query with no memory safety preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if euid == 0 {
-            ensure!(
-                parent_meta.uid() == 0 && (parent_mode & 0o002 == 0),
-                "refusing to bind root status socket {} in untrusted/world-writable directory {}",
-                socket_path.display(),
-                parent.display()
-            );
-        }
-
-        match fs::symlink_metadata(&socket_path) {
-            Ok(meta) => {
-                ensure!(
-                    meta.file_type().is_socket(),
-                    "refusing to remove non-socket path at status_socket_path {}",
-                    socket_path.display()
-                );
-                // Probe whether another live daemon owns this socket before unlinking.
-                match std::os::unix::net::UnixStream::connect(&socket_path) {
-                    Ok(_) => {
-                        anyhow::bail!(
-                            "status socket {} is already served by another running irohnet daemon",
-                            socket_path.display()
-                        );
-                    }
-                    Err(err)
-                        if matches!(
-                            err.kind(),
-                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        fs::remove_file(&socket_path).with_context(|| {
-                            format!("failed to remove stale socket {}", socket_path.display())
-                        })?;
-                    }
-                    Err(err) => {
-                        return Err(err).with_context(|| {
-                            format!(
-                                "failed to probe existing status socket {}",
-                                socket_path.display()
-                            )
-                        });
-                    }
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!("failed to inspect status socket {}", socket_path.display())
-                });
-            }
-        }
-
-        let listener = UnixListener::bind(&socket_path)
-            .with_context(|| format!("failed to bind status socket {}", socket_path.display()))?;
-
-        let bound_meta = fs::symlink_metadata(&socket_path).with_context(|| {
-            format!(
-                "failed to stat bound status socket {}",
-                socket_path.display()
-            )
-        })?;
-        ensure!(
-            bound_meta.file_type().is_socket(),
-            "status socket path {} changed unexpectedly after bind",
-            socket_path.display()
-        );
-        // Read-only public status endpoint: allow non-root users to run `irohnet status`.
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666)).with_context(
-            || {
-                format!(
-                    "failed to set permissions on status socket {}",
-                    socket_path.display()
-                )
-            },
-        )?;
-        Ok(Self {
-            listener,
-            socket_path,
-            bound_identity: (bound_meta.dev(), bound_meta.ino()),
-            provider,
-        })
+pub(crate) fn render_cached_snapshot(
+    cache: &SnapshotCache,
+    provider: &StatusProvider,
+) -> Option<Arc<Vec<u8>>> {
+    let now = Instant::now();
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, ref bytes)) = *guard
+        && now.saturating_duration_since(at) < SNAPSHOT_CACHE_TTL
+    {
+        return Some(bytes.clone());
     }
-
-    pub fn socket_path(&self) -> &Path {
-        &self.socket_path
-    }
-
-    /// Spawns the status accept loop until `cancel` triggers, then unlinks the socket.
-    pub fn spawn(self, cancel: CancellationToken) -> JoinHandle<()> {
-        tokio::spawn(async move {
-            let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_CLIENTS));
-            let cache: SnapshotCache = Arc::new(Mutex::new(None));
-            loop {
-                let (mut stream, _) = tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => break,
-                    res = self.listener.accept() => match res {
-                        Ok(pair) => pair,
-                        Err(err) => {
-                            tracing::debug!(%err, "status socket accept error");
-                            tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => break,
-                                () = tokio::time::sleep(ACCEPT_ERROR_BACKOFF) => {}
-                            }
-                            continue;
-                        }
-                    },
-                };
-                let Ok(permit) = permits.clone().try_acquire_owned() else {
-                    continue;
-                };
-                let provider = self.provider.clone();
-                let cache = cache.clone();
-                tokio::spawn(async move {
-                    let _permit = permit;
-                    let payload = {
-                        let now = Instant::now();
-                        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some((at, ref bytes)) = *guard
-                            && now.saturating_duration_since(at) < SNAPSHOT_CACHE_TTL
-                        {
-                            Some(bytes.clone())
-                        } else {
-                            let snapshot = provider();
-                            if let Ok(mut bytes) = serde_json::to_vec(&snapshot) {
-                                bytes.push(b'\n');
-                                let arc = Arc::new(bytes);
-                                *guard = Some((Instant::now(), arc.clone()));
-                                Some(arc)
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    if let Some(payload) = payload {
-                        let _ = tokio::time::timeout(IO_TIMEOUT, async {
-                            stream.write_all(&payload).await?;
-                            stream.shutdown().await
-                        })
-                        .await;
-                    }
-                });
-            }
-            if fs::symlink_metadata(&self.socket_path).is_ok_and(|meta| {
-                meta.file_type().is_socket() && (meta.dev(), meta.ino()) == self.bound_identity
-            }) {
-                let _ = fs::remove_file(&self.socket_path);
-            }
-        })
-    }
-}
-
-/// Connects to a running daemon's Unix status socket and reads its [`StatusSnapshot`].
-pub async fn query_status(socket_path: &Path) -> anyhow::Result<StatusSnapshot> {
-    let stream = tokio::time::timeout(IO_TIMEOUT, UnixStream::connect(socket_path))
-        .await
-        .context("timed out connecting to irohnet status socket")?
-        .with_context(|| {
-            format!(
-                "failed to connect to irohnet status socket {} (is the daemon running?)",
-                socket_path.display()
-            )
-        })?;
-    let mut buf = Vec::new();
-    tokio::time::timeout(
-        IO_TIMEOUT,
-        stream
-            .take((MAX_STATUS_BYTES as u64) + 1)
-            .read_to_end(&mut buf),
-    )
-    .await
-    .context("timed out reading status response")?
-    .context("failed reading status response")?;
-    ensure!(
-        buf.len() <= MAX_STATUS_BYTES,
-        "status response exceeded {MAX_STATUS_BYTES} bytes"
-    );
-    serde_json::from_slice(&buf).context("failed to decode status JSON")
+    let snapshot = provider();
+    let mut bytes = serde_json::to_vec(&snapshot).ok()?;
+    bytes.push(b'\n');
+    let arc = Arc::new(bytes);
+    *guard = Some((Instant::now(), arc.clone()));
+    Some(arc)
 }
 
 #[cfg(test)]

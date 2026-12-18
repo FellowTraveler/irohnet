@@ -316,6 +316,7 @@ pub fn atomic_write_with_mode(path: &Path, content: &[u8], mode: u32) -> anyhow:
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn create_unique_temp_file(target: &Path, mode: u32) -> anyhow::Result<(File, PathBuf)> {
     #[cfg(unix)]
     use std::os::unix::fs::OpenOptionsExt as _;

@@ -62,6 +62,11 @@ pub struct NodeConfig {
     pub virtual_ipv4: Option<Ipv4Inet>,
     /// Path to the persistent `0600` device secret key file.
     pub key_path: PathBuf,
+    /// Optional additional device secret key files hosted in the same daemon process
+    /// (signed-bundle mode only). Each key gets its own mesh identity, IPv4, DNS name,
+    /// and policy tags while sharing one OS TUN interface, DNS responder, and bundle store.
+    #[serde(default)]
+    pub extra_key_paths: Vec<PathBuf>,
     /// Pinned Ed25519 admin public key for verifying signed bundles (M4).
     #[serde(default)]
     pub admin_pubkey: Option<PublicKey>,
@@ -198,6 +203,26 @@ impl NodeConfig {
         DEFAULT_DNS_TLD.to_owned()
     }
 
+    /// Returns all configured device key paths (primary `key_path` followed by `extra_key_paths`).
+    pub fn all_key_paths(&self) -> Vec<&Path> {
+        std::iter::once(self.key_path.as_path())
+            .chain(self.extra_key_paths.iter().map(PathBuf::as_path))
+            .collect()
+    }
+
+    /// Returns the effective TUN device name. When `extra_key_paths` is non-empty
+    /// and TUN is enabled, all co-hosted identities share one named TUN (`"iroh0"`
+    /// by default on Linux/Windows, or explicit `dev_name`).
+    pub fn effective_dev_name(&self) -> Option<String> {
+        if let Some(ref explicit) = self.dev_name {
+            return Some(explicit.clone());
+        }
+        if !self.extra_key_paths.is_empty() && !self.no_tun && !cfg!(target_os = "macos") {
+            return Some("iroh0".to_owned());
+        }
+        None
+    }
+
     /// Checks configuration invariants before starting the daemon.
     pub fn validate(&self) -> anyhow::Result<()> {
         ensure!(
@@ -213,6 +238,37 @@ impl NodeConfig {
             !self.key_path.as_os_str().is_empty(),
             "key_path must not be empty"
         );
+        if !self.extra_key_paths.is_empty() {
+            ensure!(
+                self.is_bundle_mode(),
+                "extra_key_paths requires signed-bundle mode (set admin_pubkey and bundle_path)"
+            );
+            ensure!(
+                self.bind_addr.is_none(),
+                "bind_addr cannot be combined with extra_key_paths"
+            );
+            let mut seen = std::collections::HashSet::new();
+            seen.insert(self.key_path.as_path());
+            for extra in &self.extra_key_paths {
+                ensure!(
+                    !extra.as_os_str().is_empty(),
+                    "extra_key_paths entries must not be empty"
+                );
+                ensure!(
+                    seen.insert(extra.as_path()),
+                    "duplicate key path {} in extra_key_paths",
+                    extra.display()
+                );
+            }
+            if cfg!(target_os = "macos") && !self.no_tun {
+                ensure!(
+                    self.dev_name
+                        .as_deref()
+                        .is_some_and(|n| !n.trim().is_empty()),
+                    "extra_key_paths on macOS requires an explicit dev_name (for example dev_name = \"utun9\")"
+                );
+            }
+        }
         ensure!(
             !self.relay_only || self.bind_addr.is_none(),
             "bind_addr cannot be combined with relay_only = true"
@@ -292,70 +348,7 @@ impl NodeConfig {
         local_id: EndpointId,
         bundle: &SignedBundle,
     ) -> anyhow::Result<ResolvedBundleConfig> {
-        let payload = bundle.payload();
-        let Some(local_dev) = payload.device_by_id(&local_id) else {
-            anyhow::bail!(
-                "local endpoint ID {local_id} is not enrolled in signed bundle serial {}",
-                bundle.serial()
-            );
-        };
-        ensure!(
-            !self.relay_only || !payload.relay_urls.is_empty(),
-            "relay_only = true requires at least one relay_url in the signed bundle"
-        );
-        ensure!(
-            !self.require_relay_v3 || !payload.relay_urls.is_empty(),
-            "require_relay_v3 = true requires at least one relay_url in the signed bundle"
-        );
-
-        let virtual_ipv4 = Ipv4Inet::new(local_dev.ipv4, payload.subnet.network_length())
-            .context("failed to build virtual_ipv4 from bundle")?;
-        if let Some(dns_addr) = self.dns_listen_addr {
-            ensure!(
-                dns_addr.ip().is_loopback() || dns_addr.ip() == IpAddr::V4(local_dev.ipv4),
-                "dns_listen_addr {dns_addr} must be loopback or this node's bundle virtual_ipv4 ({})",
-                local_dev.ipv4
-            );
-        }
-        let peers = payload
-            .devices
-            .iter()
-            .filter(|dev| dev.endpoint_id != local_id)
-            .map(|dev| NodePeerConfig {
-                name: dev.name.clone(),
-                endpoint_id: dev.endpoint_id,
-                direct_addrs: dev.direct_addrs.clone(),
-            })
-            .collect();
-
-        let peer_routes = if self.accept_routes {
-            payload
-                .devices
-                .iter()
-                .filter(|dev| dev.endpoint_id != local_id)
-                .flat_map(|dev| dev.advertise_routes.iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        let (exit_node_ip, exit_routes) =
-            self.resolve_exit_routes(local_id, bundle, &peer_routes)?;
-
-        let dns_tld = self.effective_dns_tld(Some(&payload.network_name));
-        Ok(ResolvedBundleConfig {
-            hostname: local_dev.name.clone(),
-            virtual_ipv4,
-            network_name: payload.network_name.clone(),
-            dns_tld,
-            relay_urls: payload.relay_urls.clone(),
-            peers,
-            advertise_routes: local_dev.advertise_routes.clone(),
-            peer_routes,
-            enable_exit_node: local_dev.exit_node,
-            exit_node_ip,
-            exit_routes,
-        })
+        self.resolve_with_bundle_excluding(local_id, bundle, &[], true)
     }
 }
 

@@ -9,6 +9,7 @@ use iroh::EndpointId;
 use tokio_util::sync::CancellationToken;
 
 use super::{BundleRuntime, watcher::disk_watch_loop};
+use crate::bundle::ApplyOutcome;
 
 const PERIODIC_GOSSIP_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_PEER_BACKOFF: Duration = Duration::from_secs(120);
@@ -103,6 +104,16 @@ impl BundleRuntime {
 
     /// Spawns background tasks for local bundle file reload and periodic gossip.
     pub fn spawn_background_tasks(self: &Arc<Self>, cancel: CancellationToken) {
+        self.spawn_background_tasks_with_watcher(cancel, true);
+    }
+
+    /// Spawns periodic gossip and (optionally) the disk file watcher. Co-hosted
+    /// secondary identities pass `watch_disk = false` so only one watcher runs.
+    pub fn spawn_background_tasks_with_watcher(
+        self: &Arc<Self>,
+        cancel: CancellationToken,
+        watch_disk: bool,
+    ) {
         let child_cancel = self.cancel.clone();
         let parent_cancel = cancel.clone();
         tokio::spawn(async move {
@@ -110,11 +121,13 @@ impl BundleRuntime {
             child_cancel.cancel();
         });
 
-        let rt_disk = self.clone();
-        let cancel_disk = cancel.clone();
-        tokio::spawn(async move {
-            disk_watch_loop(rt_disk, cancel_disk).await;
-        });
+        if watch_disk {
+            let rt_disk = self.clone();
+            let cancel_disk = cancel.clone();
+            tokio::spawn(async move {
+                disk_watch_loop(rt_disk, cancel_disk).await;
+            });
+        }
 
         let rt_gossip = self.clone();
         tokio::spawn(async move {
@@ -131,5 +144,81 @@ impl BundleRuntime {
                 }
             }
         });
+    }
+
+    pub(super) fn notify_cohosted_runtimes(&self) {
+        let siblings: Vec<Arc<BundleRuntime>> = {
+            let mut guard = self.cohosted.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::new();
+            guard.retain(|w| {
+                if let Some(strong) = w.upgrade() {
+                    live.push(strong);
+                    true
+                } else {
+                    false
+                }
+            });
+            live
+        };
+        for sibling in siblings {
+            match sibling.apply_latest_local_only() {
+                Ok(true) => sibling.spawn_gossip_to_peers(),
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(
+                        local_id = %sibling.local_id.fmt_short(),
+                        %err,
+                        "failed to propagate verified bundle to co-hosted identity"
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) async fn ingest_peer_bundle_async(
+        self: &Arc<Self>,
+        remote: EndpointId,
+        peer_bytes: Vec<u8>,
+    ) {
+        let store = self.store.clone();
+        let res = match tokio::task::spawn_blocking(move || store.apply_network_bundle(&peer_bytes))
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                tracing::error!(remote = %remote.fmt_short(), %err, "bundle ingest task panicked");
+                return;
+            }
+        };
+        match res {
+            Ok(ApplyOutcome::Applied(new_bundle)) => match self.apply_latest_from_store() {
+                Ok(true) => self.spawn_gossip_to_peers(),
+                Ok(false) => {}
+                Err(err) => {
+                    tracing::error!(
+                        remote = %remote.fmt_short(),
+                        serial = new_bundle.serial(),
+                        %err,
+                        "failed to apply verified bundle from peer"
+                    );
+                }
+            },
+            Ok(ApplyOutcome::AlreadyCurrent { .. }) => {}
+            Ok(ApplyOutcome::RejectedRollback { current, offered }) => {
+                tracing::warn!(
+                    remote = %remote.fmt_short(),
+                    current,
+                    offered,
+                    "rejected older bundle replay from peer"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    remote = %remote.fmt_short(),
+                    %err,
+                    "rejected invalid or forged bundle from peer"
+                );
+            }
+        }
     }
 }

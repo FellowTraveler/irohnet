@@ -1,13 +1,19 @@
 use super::*;
 
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
 #[test]
 fn creates_0600_key_and_reloads_same_endpoint_id() {
     let dir = tempfile::tempdir().unwrap();
     let key_path = dir.path().join("nested").join("device.key");
 
     let id1 = init_key(&key_path).unwrap();
-    let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    #[cfg(unix)]
+    {
+        let mode = fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 
     let pub_text = fs::read_to_string(public_id_path(&key_path)).unwrap();
     assert_eq!(pub_text.trim(), id1.to_string());
@@ -19,6 +25,7 @@ fn creates_0600_key_and_reloads_same_endpoint_id() {
     assert_eq!(loaded.endpoint_id(), id1);
 }
 
+#[cfg(unix)]
 #[test]
 fn refuses_group_or_other_readable_key_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -41,6 +48,7 @@ fn refuses_group_or_other_readable_key_file() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn allows_root_owned_group_readonly_key_and_rejects_unsafe_owners_or_modes() {
     let p = Path::new("/etc/irohnet/home/device.key");
@@ -48,11 +56,11 @@ fn allows_root_owned_group_readonly_key_and_rejects_unsafe_owners_or_modes() {
     // Hardened service setup: root:irohnet 0640 or 0440 read by unprivileged daemon (uid 993) or root (uid 0).
     for mode in [0o600, 0o400, 0o640, 0o440] {
         assert!(
-            check_key_owner_and_mode(0, 993, mode, p).is_ok(),
+            platform::check_key_owner_and_mode(0, 993, mode, p).is_ok(),
             "root-owned {mode:04o} should be allowed for service uid"
         );
         assert!(
-            check_key_owner_and_mode(0, 0, mode, p).is_ok(),
+            platform::check_key_owner_and_mode(0, 0, mode, p).is_ok(),
             "root-owned {mode:04o} should be allowed for root"
         );
     }
@@ -60,20 +68,20 @@ fn allows_root_owned_group_readonly_key_and_rejects_unsafe_owners_or_modes() {
     // Root-owned key must still forbid group-write, group-exec, and world access.
     for bad_mode in [0o660, 0o650, 0o644, 0o641, 0o604, 0o666] {
         assert!(
-            check_key_owner_and_mode(0, 993, bad_mode, p).is_err(),
+            platform::check_key_owner_and_mode(0, 993, bad_mode, p).is_err(),
             "root-owned {bad_mode:04o} must be rejected"
         );
     }
 
     // Self-owned non-root key allows 0600/0400 and rejects any group/world bits.
-    assert!(check_key_owner_and_mode(993, 993, 0o600, p).is_ok());
-    assert!(check_key_owner_and_mode(993, 993, 0o400, p).is_ok());
-    assert!(check_key_owner_and_mode(993, 993, 0o640, p).is_err());
-    assert!(check_key_owner_and_mode(993, 993, 0o644, p).is_err());
+    assert!(platform::check_key_owner_and_mode(993, 993, 0o600, p).is_ok());
+    assert!(platform::check_key_owner_and_mode(993, 993, 0o400, p).is_ok());
+    assert!(platform::check_key_owner_and_mode(993, 993, 0o640, p).is_err());
+    assert!(platform::check_key_owner_and_mode(993, 993, 0o644, p).is_err());
 
     // Key owned by an unrelated non-root uid is always rejected.
-    assert!(check_key_owner_and_mode(1000, 993, 0o600, p).is_err());
-    assert!(check_key_owner_and_mode(1000, 993, 0o640, p).is_err());
+    assert!(platform::check_key_owner_and_mode(1000, 993, 0o600, p).is_err());
+    assert!(platform::check_key_owner_and_mode(1000, 993, 0o640, p).is_err());
 }
 
 #[test]
@@ -85,13 +93,13 @@ fn refuses_malformed_or_truncated_key_file() {
         ("nonhex.key", &"z".repeat(64)),
     ] {
         let key_path = dir.path().join(name);
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&key_path)
-            .unwrap();
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut f = opts.open(&key_path).unwrap();
         f.write_all(content.as_bytes()).unwrap();
+        drop(f);
         assert!(
             load_and_lock(&key_path).is_err(),
             "expected error for {name}"

@@ -12,6 +12,9 @@ cargo build --release --target x86_64-apple-darwin -p easytier-iroh --bin irohne
 
 # Linux:
 cargo build --release -p easytier-iroh --bin irohnet
+
+# Windows (see docs/WINDOWS.md for Wintun + NRPT setup):
+cargo build --release -p easytier-iroh --bin irohnet
 ```
 
 ## 2. Installing on macOS (LaunchDaemon + log rotation + `meshctl`)
@@ -56,8 +59,11 @@ sudo ./deploy/macos/uninstall-macos.sh --purge   # removes everything
 ```sh
 cargo build --release -p easytier-iroh --bin irohnet
 sudo IROHNET_BIN=target/release/irohnet ./deploy/linux/install-linux.sh
-sudo irohnet join 'irohnet://invite/...'
-sudo chown -R irohnet:irohnet /etc/irohnet
+
+# Turnkey system join: creates the `irohnet` system user (home /var/lib/irohnet) if missing,
+# places bundle.signed in the service home dir, keeps /etc/irohnet read-only (0440 key),
+# and configures all ownership and permissions automatically:
+sudo irohnet join --psk "$JOIN_PSK" --system irohnet 'irohnet://invite/...'
 sudo systemctl enable --now irohnet
 meshctl status
 ```
@@ -73,26 +79,42 @@ sudo ./deploy/linux/uninstall-linux.sh
 `install-linux.sh` also installs a systemd template unit (`irohnet@.service`) so one host can join multiple independent meshes (for example `work`, `home`, `family`) at the same time:
 
 1. Give each mesh a **non-overlapping `subnet`** in its `bundle.toml` (e.g. `10.77.0.0/16`, `10.78.0.0/16`, `10.79.0.0/16`).
-2. Join each network into its own directory under `/etc/irohnet/<name>`:
+2. Join each network with `--system <user> --multi <name>` (places config in `/etc/irohnet/<name>`, mutable `bundle.signed` in `<service_home>/<name>`, and `status_socket_path` in `/run/irohnet/<name>/status.sock` with hardened permissions):
    ```sh
-   sudo irohnet join 'irohnet://invite/...' --out-dir /etc/irohnet/work
-   sudo irohnet join 'irohnet://invite/...' --out-dir /etc/irohnet/home
+   sudo irohnet join --psk "$WORK_PSK" --system irohnet --multi work 'irohnet://invite/...'
+   sudo irohnet join --psk "$HOME_PSK" --system irohnet --multi home 'irohnet://invite/...'
    ```
-3. Keep `/etc/irohnet/<name>` read-only (`root:irohnet`, `0440`/`0640` on `device.key`) and put mutable bundle state in `/var/lib/irohnet/<name>/` (created automatically by systemd's `StateDirectory=irohnet/%i`):
-   - `bundle_path = "/var/lib/irohnet/<name>/bundle.signed"` (or keep `bundle_path` in `/etc` and set `serial_state_path = "/var/lib/irohnet/<name>/bundle.signed.serial"` if bundles are managed out-of-band)
-   - unique `dev_name` (e.g. `iroh-work`, `iroh-home`), `status_socket_path = "/run/irohnet/<name>/irohnet.sock"`, and `dns_listen_addr = "<local-virtual-ipv4>:10053"` (or loopback) with distinct `dns_tld`.
-   - With `dns_listen_addr` bound to each mesh's local TUN IPv4, `systemd-resolved` per-interface split-DNS works natively for every network:
-     ```sh
-     sudo resolvectl dns iroh-home 10.77.0.1:10053
-     sudo resolvectl domain iroh-home '~home'
-     sudo resolvectl dnssec iroh-home no
-     ```
+3. Set a fixed `dev_name` (e.g. `iroh-work`, `iroh-home`) and `dns_listen_addr = "<local-virtual-ipv4>:10053"` in each `/etc/irohnet/<name>/node.toml` if you want firewall-pinned interface names and per-interface `systemd-resolved` split-DNS:
+   ```sh
+   sudo resolvectl dns iroh-home 10.77.0.1:10053
+   sudo resolvectl domain iroh-home '~home'
+   sudo resolvectl dnssec iroh-home no
+   ```
 4. Start each instance:
    ```sh
    sudo systemctl enable --now irohnet@work irohnet@home
-   meshctl status --socket /run/irohnet/work/irohnet.sock
-   meshctl status --socket /run/irohnet/home/irohnet.sock
+   meshctl status --socket /run/irohnet/work/status.sock
+   meshctl status --socket /run/irohnet/home/status.sock
    ```
+
+### Multiple device keys / identities in one process (`extra_key_paths`)
+
+When one server hosts multiple services (for example file storage, database, and internal web apps) and you want each service to have its own cryptographic `device.key`, virtual IPv4, DNS name, and policy tags so you can migrate any service to another host later without re-addressing clients:
+
+```toml
+# /etc/irohnet/node.toml
+key_path = "/etc/irohnet/host.key"
+extra_key_paths = [
+    "/etc/irohnet/files.key",
+    "/etc/irohnet/db.key",
+    "/etc/irohnet/wiki.key",
+]
+dev_name = "iroh0"   # optional on Linux/Windows (defaults to "iroh0"); required on macOS (e.g. "utun9")
+admin_pubkey = "..."
+bundle_path = "/var/lib/irohnet/bundle.signed"
+```
+
+All co-hosted keys share **one OS TUN interface** (assigning each identity's IPv4 to `iroh0` and dispatching outbound packets by source IP with zero routing-table conflicts), **one `BundleStore`**, **one DNS responder**, and **one `irohnet status` IPC socket**. Enroll each key into the signed bundle (`irohnet init --key ...` or `irohnet join`) and assign each service its own DNS name and tags; to migrate a service later, simply move its `.key` file to the new host.
 
 ### LAN direct discovery when internet is down (`mdns`)
 

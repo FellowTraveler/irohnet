@@ -144,6 +144,26 @@ impl NativeInstanceFactory {
         self
     }
 
+    /// Allows multiple instances on the same mesh subnet with distinct host
+    /// addresses to share a single named OS TUN interface.
+    #[cfg(feature = "tun")]
+    pub fn with_shared_subnet_tun(mut self) -> Self {
+        self.shared_virtual_nic_registry = Arc::new(Mutex::new(
+            SharedVirtualNicRegistry::new().with_shared_subnet(true),
+        ));
+        self
+    }
+
+    /// Creates an instance using a per-instance external transport while still
+    /// sharing this factory's process runtime and shared virtual NIC registry.
+    pub fn create_with_external_transport(
+        &self,
+        config: TomlConfig,
+        transport: NativeExternalTransport,
+    ) -> anyhow::Result<Arc<NativeCoreInstance>> {
+        self.create_inner(config, Some(transport))
+    }
+
     #[cfg(all(
         feature = "logging",
         any(feature = "management", feature = "management-rpc")
@@ -176,6 +196,16 @@ impl InstanceFactory for NativeInstanceFactory {
         config: TomlConfig,
         (): Self::CreateContext,
     ) -> Result<Arc<Self::Instance>, Self::Error> {
+        self.create_inner(config, self.external_transport.clone())
+    }
+}
+
+impl NativeInstanceFactory {
+    fn create_inner(
+        &self,
+        config: TomlConfig,
+        external_transport: Option<NativeExternalTransport>,
+    ) -> anyhow::Result<Arc<NativeCoreInstance>> {
         let executor = if self.compact_runtime {
             None
         } else if let Some(executor) = &self.shared_executor {
@@ -199,7 +229,7 @@ impl InstanceFactory for NativeInstanceFactory {
             self.shared_virtual_nic_registry.clone(),
             self.compact_runtime,
             executor,
-            self.external_transport.clone(),
+            external_transport,
         )?;
         #[cfg(feature = "logging")]
         if self.log_cli_events {

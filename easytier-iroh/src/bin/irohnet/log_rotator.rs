@@ -4,10 +4,11 @@
 //! rotation unlinks the open log file while the daemon keeps writing into the
 //! dead inode forever.
 
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -119,12 +120,14 @@ impl<'a> MakeWriter<'a> for RotatingFileWriter {
 }
 
 fn open_log_file(path: &Path) -> anyhow::Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o644)
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o644);
+    let file = opts
         .open(path)
         .with_context(|| format!("failed to open log file {}", path.display()))?;
+    #[cfg(unix)]
     let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
     Ok(file)
 }

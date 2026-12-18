@@ -199,7 +199,7 @@ impl NodeConfig {
         let mut flags = config.get_flags();
         flags.mtu = self.mtu;
         flags.no_tun = self.no_tun;
-        flags.dev_name = self.dev_name.clone().unwrap_or_default();
+        flags.dev_name = self.effective_dev_name().unwrap_or_default();
         flags.enable_encryption = false;
         flags.private_mode = true;
         flags.data_compress_algo = CompressionAlgoPb::None as i32;
@@ -219,6 +219,82 @@ impl NodeConfig {
         config.set_flags(flags);
 
         Ok(config)
+    }
+
+    /// Resolves authoritative bundle settings for `local_id`, excluding any
+    /// co-hosted sibling `EndpointId`s from outbound peer dials and peer routes.
+    pub fn resolve_with_bundle_excluding(
+        &self,
+        local_id: EndpointId,
+        bundle: &SignedBundle,
+        exclude_peers: &[EndpointId],
+        check_dns_addr: bool,
+    ) -> anyhow::Result<ResolvedBundleConfig> {
+        let payload = bundle.payload();
+        let Some(local_dev) = payload.device_by_id(&local_id) else {
+            anyhow::bail!(
+                "local endpoint ID {local_id} is not enrolled in signed bundle serial {}",
+                bundle.serial()
+            );
+        };
+        ensure!(
+            !self.relay_only || !payload.relay_urls.is_empty(),
+            "relay_only = true requires at least one relay_url in the signed bundle"
+        );
+        ensure!(
+            !self.require_relay_v3 || !payload.relay_urls.is_empty(),
+            "require_relay_v3 = true requires at least one relay_url in the signed bundle"
+        );
+
+        let virtual_ipv4 = Ipv4Inet::new(local_dev.ipv4, payload.subnet.network_length())
+            .context("failed to build virtual_ipv4 from bundle")?;
+        if check_dns_addr && let Some(dns_addr) = self.dns_listen_addr {
+            ensure!(
+                dns_addr.ip().is_loopback() || dns_addr.ip() == IpAddr::V4(local_dev.ipv4),
+                "dns_listen_addr {dns_addr} must be loopback or this node's bundle virtual_ipv4 ({})",
+                local_dev.ipv4
+            );
+        }
+        let is_remote = |id: EndpointId| id != local_id && !exclude_peers.contains(&id);
+        let peers = payload
+            .devices
+            .iter()
+            .filter(|dev| is_remote(dev.endpoint_id))
+            .map(|dev| NodePeerConfig {
+                name: dev.name.clone(),
+                endpoint_id: dev.endpoint_id,
+                direct_addrs: dev.direct_addrs.clone(),
+            })
+            .collect();
+
+        let peer_routes = if self.accept_routes {
+            payload
+                .devices
+                .iter()
+                .filter(|dev| is_remote(dev.endpoint_id))
+                .flat_map(|dev| dev.advertise_routes.iter().copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let (exit_node_ip, exit_routes) =
+            self.resolve_exit_routes(local_id, bundle, &peer_routes)?;
+
+        let dns_tld = self.effective_dns_tld(Some(&payload.network_name));
+        Ok(ResolvedBundleConfig {
+            hostname: local_dev.name.clone(),
+            virtual_ipv4,
+            network_name: payload.network_name.clone(),
+            dns_tld,
+            relay_urls: payload.relay_urls.clone(),
+            peers,
+            advertise_routes: local_dev.advertise_routes.clone(),
+            peer_routes,
+            enable_exit_node: local_dev.exit_node,
+            exit_node_ip,
+            exit_routes,
+        })
     }
 
     pub(super) fn resolve_exit_routes(

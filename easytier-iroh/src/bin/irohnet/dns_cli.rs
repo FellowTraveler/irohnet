@@ -101,6 +101,15 @@ pub fn run_dns_command(cmd: DnsCommand) -> Result<()> {
             println!("sudo resolvectl dns <tun> {}:{}", addr.ip(), addr.port());
             println!("sudo resolvectl domain <tun> '~{tld}'");
             println!("resolvectl query <device>.{tld}");
+            println!();
+            println!(
+                "# Windows (PowerShell as Administrator — NRPT split-DNS uses port 53 on your local TUN IP):"
+            );
+            println!("# Set dns_listen_addr = \"<your_mesh_ipv4>:53\" in node.toml, then run:");
+            println!(
+                "Add-DnsClientNrptRule -Namespace \".{tld}\" -NameServers \"<your_mesh_ipv4>\""
+            );
+            println!("Resolve-DnsName <device>.{tld}");
             Ok(())
         }
     }

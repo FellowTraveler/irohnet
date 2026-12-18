@@ -12,7 +12,7 @@ mod wire;
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -27,7 +27,7 @@ use self::wire::{
 };
 use crate::{
     BUNDLE_ALPN,
-    bundle::{ApplyOutcome, BundleStore, SignedBundle},
+    bundle::{BundleStore, SignedBundle},
     dns::{DnsCatalog, DnsCatalogHandle},
     endpoint::{IrohEndpoint, PeerHint},
     guard::MeshGuard,
@@ -57,6 +57,8 @@ pub struct BundleRuntime {
     pub(super) outbound_sem: Arc<Semaphore>,
     pub(super) outbound_peers: Mutex<HashSet<EndpointId>>,
     pub(super) peer_backoff: Mutex<HashMap<EndpointId, (u32, Instant)>>,
+    pub(super) sibling_ids: HashSet<EndpointId>,
+    pub(super) cohosted: Mutex<Vec<Weak<BundleRuntime>>>,
     pub(super) cancel: CancellationToken,
 }
 
@@ -79,6 +81,26 @@ impl BundleRuntime {
         registry: Arc<ConnectionRegistry>,
         dns_catalog: Option<DnsCatalogHandle>,
     ) -> Arc<Self> {
+        Self::with_siblings(
+            local_id,
+            iroh,
+            store,
+            guard,
+            registry,
+            dns_catalog,
+            HashSet::new(),
+        )
+    }
+
+    pub fn with_siblings(
+        local_id: EndpointId,
+        iroh: IrohEndpoint,
+        store: Arc<BundleStore>,
+        guard: Arc<MeshGuard>,
+        registry: Arc<ConnectionRegistry>,
+        dns_catalog: Option<DnsCatalogHandle>,
+        sibling_ids: HashSet<EndpointId>,
+    ) -> Arc<Self> {
         let initial_serial = store.current().serial();
         Arc::new(Self {
             local_id,
@@ -93,8 +115,25 @@ impl BundleRuntime {
             outbound_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_OUTBOUND_SYNCS)),
             outbound_peers: Mutex::new(HashSet::new()),
             peer_backoff: Mutex::new(HashMap::new()),
+            sibling_ids,
+            cohosted: Mutex::new(Vec::new()),
             cancel: CancellationToken::new(),
         })
+    }
+
+    /// Links co-hosted runtimes sharing one [`BundleStore`] so any verified
+    /// bundle update received by one identity propagates immediately to all
+    /// siblings in the same process.
+    pub fn link_cohosted(runtimes: &[Arc<Self>]) {
+        for (i, rt) in runtimes.iter().enumerate() {
+            let mut peers = rt.cohosted.lock().unwrap_or_else(|e| e.into_inner());
+            peers.clear();
+            for (j, other) in runtimes.iter().enumerate() {
+                if i != j {
+                    peers.push(Arc::downgrade(other));
+                }
+            }
+        }
     }
 
     pub fn store(&self) -> &Arc<BundleStore> {
@@ -112,6 +151,14 @@ impl BundleRuntime {
     /// Applies the store's latest verified bundle monotonically under `applied_serial`
     /// so concurrent callers can never overwrite a newer bundle with an older one.
     pub fn apply_latest_from_store(&self) -> anyhow::Result<bool> {
+        let applied = self.apply_latest_local_only()?;
+        if applied {
+            self.notify_cohosted_runtimes();
+        }
+        Ok(applied)
+    }
+
+    pub(super) fn apply_latest_local_only(&self) -> anyhow::Result<bool> {
         let mut last_applied = self
             .applied_serial
             .lock()
@@ -165,13 +212,15 @@ impl BundleRuntime {
             .devices
             .iter()
             .map(|dev| dev.endpoint_id)
-            .filter(|id| *id != self.local_id)
+            .filter(|id| *id != self.local_id && !self.sibling_ids.contains(id))
             .collect();
 
         let peer_hints: Vec<PeerHint> = payload
             .devices
             .iter()
-            .filter(|dev| dev.endpoint_id != self.local_id)
+            .filter(|dev| {
+                dev.endpoint_id != self.local_id && !self.sibling_ids.contains(&dev.endpoint_id)
+            })
             .map(|dev| PeerHint {
                 id: dev.endpoint_id,
                 direct_addrs: dev.direct_addrs.clone(),
@@ -285,7 +334,10 @@ impl BundleRuntime {
     /// Pushes our current signed bundle to `peer_id` over `irohnet/bundle/1`
     /// and applies any newer bundle the peer replies with.
     pub async fn sync_with_peer(self: &Arc<Self>, peer_id: EndpointId) -> anyhow::Result<()> {
-        if peer_id == self.local_id || !self.iroh.allowlist().is_allowed(&peer_id) {
+        if peer_id == self.local_id
+            || self.sibling_ids.contains(&peer_id)
+            || !self.iroh.allowlist().is_allowed(&peer_id)
+        {
             return Ok(());
         }
         let exchange = async {
@@ -335,49 +387,6 @@ impl BundleRuntime {
             () = self.cancel.cancelled() => Ok(()),
             timed = tokio::time::timeout(SYNC_TOTAL_TIMEOUT, exchange) => {
                 timed.context("timed out during bundle sync")?
-            }
-        }
-    }
-
-    async fn ingest_peer_bundle_async(self: &Arc<Self>, remote: EndpointId, peer_bytes: Vec<u8>) {
-        let store = self.store.clone();
-        let res = match tokio::task::spawn_blocking(move || store.apply_network_bundle(&peer_bytes))
-            .await
-        {
-            Ok(res) => res,
-            Err(err) => {
-                tracing::error!(remote = %remote.fmt_short(), %err, "bundle ingest task panicked");
-                return;
-            }
-        };
-        match res {
-            Ok(ApplyOutcome::Applied(new_bundle)) => match self.apply_latest_from_store() {
-                Ok(true) => self.spawn_gossip_to_peers(),
-                Ok(false) => {}
-                Err(err) => {
-                    tracing::error!(
-                        remote = %remote.fmt_short(),
-                        serial = new_bundle.serial(),
-                        %err,
-                        "failed to apply verified bundle from peer"
-                    );
-                }
-            },
-            Ok(ApplyOutcome::AlreadyCurrent { .. }) => {}
-            Ok(ApplyOutcome::RejectedRollback { current, offered }) => {
-                tracing::warn!(
-                    remote = %remote.fmt_short(),
-                    current,
-                    offered,
-                    "rejected older bundle replay from peer"
-                );
-            }
-            Err(err) => {
-                tracing::warn!(
-                    remote = %remote.fmt_short(),
-                    %err,
-                    "rejected invalid or forged bundle from peer"
-                );
             }
         }
     }

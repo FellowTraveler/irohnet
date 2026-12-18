@@ -80,6 +80,25 @@ jobs:
       - name: Build release binary (x86_64-apple-darwin)
         run: cargo build --locked --release --target x86_64-apple-darwin -p easytier-iroh --bin irohnet
 
+  windows-x86_64:
+    name: Windows x86_64 clippy, test & release build
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install protoc
+        shell: pwsh
+        run: choco install protoc -y --no-progress
+      - uses: dtolnay/rust-toolchain@1.95
+      - name: Ensure clippy component
+        run: rustup component add clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy (easytier-iroh)
+        run: cargo clippy --locked -p easytier-iroh --all-targets --no-deps -- -D warnings
+      - name: Test (easytier-iroh)
+        run: cargo test --locked -p easytier-iroh
+      - name: Build release binary (windows-x86_64)
+        run: cargo build --locked --release -p easytier-iroh --bin irohnet
+
   security-audit:
     name: Dependency policy & advisory audit
     runs-on: ubuntu-24.04

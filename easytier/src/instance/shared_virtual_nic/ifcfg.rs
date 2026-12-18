@@ -114,26 +114,72 @@ pub(crate) struct SharedIfConfigConflict {
 }
 
 impl SharedIfConfig {
+    #[cfg(test)]
     pub(crate) fn ensure_disjoint(
         &self,
         member_id: SharedVirtualNicMemberId,
         claims: &SharedIfConfigClaims,
+    ) -> anyhow::Result<()> {
+        self.ensure_disjoint_with_options(member_id, claims, false)
+    }
+
+    pub(crate) fn ensure_disjoint_with_options(
+        &self,
+        member_id: SharedVirtualNicMemberId,
+        claims: &SharedIfConfigClaims,
+        allow_shared_subnet: bool,
     ) -> anyhow::Result<()> {
         let magic_dns = Ipv4Cidr::new(crate::instance::dns_server::MAGIC_DNS_FAKE_IP.parse()?, 32)?;
         for (other_id, other) in &self.member_claims {
             if *other_id == member_id {
                 continue;
             }
+            if allow_shared_subnet {
+                for requested in &claims.ipv4_addresses {
+                    if let Some(existing) = other
+                        .ipv4_addresses
+                        .iter()
+                        .find(|existing| existing.address() == requested.address())
+                    {
+                        return Err(SharedIfConfigConflict {
+                            requested: requested.to_string(),
+                            member_id: *other_id,
+                            existing: existing.to_string(),
+                        }
+                        .into());
+                    }
+                }
+                for requested in &claims.ipv6_addresses {
+                    if let Some(existing) = other
+                        .ipv6_addresses
+                        .iter()
+                        .find(|existing| existing.address() == requested.address())
+                    {
+                        return Err(SharedIfConfigConflict {
+                            requested: requested.to_string(),
+                            member_id: *other_id,
+                            existing: existing.to_string(),
+                        }
+                        .into());
+                    }
+                }
+            }
             for (requested, requested_is_route) in claims.ipv4_destinations() {
                 if let Some((existing, _)) =
                     other
                         .ipv4_destinations()
                         .find(|(existing, existing_is_route)| {
-                            !(requested_is_route
+                            if requested_is_route
                                 && *existing_is_route
                                 && requested == magic_dns
-                                && *existing == magic_dns)
-                                && ipv4_cidrs_overlap(requested, *existing)
+                                && *existing == magic_dns
+                            {
+                                return false;
+                            }
+                            if allow_shared_subnet && requested == *existing {
+                                return false;
+                            }
+                            ipv4_cidrs_overlap(requested, *existing)
                         })
                 {
                     return Err(SharedIfConfigConflict {
@@ -145,10 +191,12 @@ impl SharedIfConfig {
                 }
             }
             for requested in claims.ipv6_destinations() {
-                if let Some(existing) = other
-                    .ipv6_destinations()
-                    .find(|existing| ipv6_cidrs_overlap(requested, *existing))
-                {
+                if let Some(existing) = other.ipv6_destinations().find(|existing| {
+                    if allow_shared_subnet && requested == *existing {
+                        return false;
+                    }
+                    ipv6_cidrs_overlap(requested, *existing)
+                }) {
                     return Err(SharedIfConfigConflict {
                         requested: requested.to_string(),
                         member_id: *other_id,

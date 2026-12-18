@@ -116,6 +116,24 @@ fn print_human_status(s: &StatusSnapshot) {
             );
         }
     }
+    if !s.extra_identities.is_empty() {
+        println!("  extra_identities ({}):", s.extra_identities.len());
+        for id in &s.extra_identities {
+            let short_id: String = id
+                .endpoint_id
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(10)
+                .collect();
+            println!(
+                "    {:<18} {:<18} {} peers={}",
+                sanitize_terminal(&id.hostname),
+                sanitize_terminal(&id.virtual_ipv4),
+                short_id,
+                id.connected_peers
+            );
+        }
+    }
     println!("  peers ({}):", s.peers.len());
     for peer in &s.peers {
         let label = sanitize_terminal(peer.name.as_deref().unwrap_or("-"));

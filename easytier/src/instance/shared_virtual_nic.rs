@@ -49,6 +49,7 @@ static SHARED_VIRTUAL_NIC_RUNTIME: LazyLock<Runtime> = LazyLock::new(|| {
 pub struct SharedVirtualNic {
     nic: Arc<Mutex<VirtualNic>>,
     ifcfg: SharedIfConfig,
+    allow_shared_subnet: bool,
     valid: Arc<AtomicBool>,
     member_tunnel_table: SharedVirtualNicMemberTunnelTable,
     member_registrations: BTreeMap<SharedVirtualNicMemberId, SharedVirtualNicMemberRegistrationId>,
@@ -57,9 +58,14 @@ pub struct SharedVirtualNic {
 
 impl SharedVirtualNic {
     pub fn new(config: VirtualNicConfig) -> Self {
+        Self::new_with_shared_subnet(config, false)
+    }
+
+    pub fn new_with_shared_subnet(config: VirtualNicConfig, allow_shared_subnet: bool) -> Self {
         Self {
             nic: Arc::new(Mutex::new(VirtualNic::new(config))),
             ifcfg: SharedIfConfig::default(),
+            allow_shared_subnet,
             valid: Arc::new(AtomicBool::new(true)),
             member_tunnel_table: SharedVirtualNicMemberTunnelTable::default(),
             member_registrations: BTreeMap::new(),
@@ -172,7 +178,8 @@ impl SharedVirtualNic {
         configure_os: bool,
     ) -> Result<(), Error> {
         self.ensure_valid()?;
-        self.ifcfg.ensure_disjoint(member_id, &claims)?;
+        self.ifcfg
+            .ensure_disjoint_with_options(member_id, &claims, self.allow_shared_subnet)?;
 
         let mut next_ifcfg = self.ifcfg.clone();
         next_ifcfg.apply_member_claims(member_id, claims.clone());
@@ -783,6 +790,7 @@ impl SharedVirtualNicMember {
 #[derive(Default)]
 pub struct SharedVirtualNicRegistry {
     nics: BTreeMap<SharedVirtualNicRegistryKey, SharedVirtualNicRegistryEntry>,
+    allow_shared_subnet: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -833,6 +841,11 @@ impl SharedVirtualNicRegistry {
         Self::default()
     }
 
+    pub fn with_shared_subnet(mut self, allow_shared_subnet: bool) -> Self {
+        self.allow_shared_subnet = allow_shared_subnet;
+        self
+    }
+
     #[cfg(test)]
     pub(crate) fn get(
         &self,
@@ -868,7 +881,9 @@ impl SharedVirtualNicRegistry {
         let key = SharedVirtualNicRegistryKey::new(dev_name, &config);
         let needs_new_entry = self.nics.get(&key).is_none_or(|entry| !entry.is_valid());
         if needs_new_entry {
-            let entry = SharedVirtualNicRegistryEntry::new(SharedVirtualNic::new(config));
+            let entry = SharedVirtualNicRegistryEntry::new(
+                SharedVirtualNic::new_with_shared_subnet(config, self.allow_shared_subnet),
+            );
             self.nics.insert(key.clone(), entry);
         }
 
