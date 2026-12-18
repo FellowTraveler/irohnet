@@ -100,13 +100,12 @@ impl StatusServer {
                     let _permit = permit;
                     let mut pipe = client_pipe;
                     if let Some(payload) = render_cached_snapshot(&cache, &provider) {
-                        let _ = tokio::time::timeout(IO_TIMEOUT, async {
-                            pipe.write_all(&payload).await?;
-                            pipe.flush().await
-                        })
-                        .await;
+                        let _ = tokio::time::timeout(IO_TIMEOUT, pipe.write_all(&payload)).await;
                     }
-                    let _ = pipe.disconnect();
+                    // Drop `pipe` (CloseHandle) rather than calling `disconnect()`, which
+                    // invokes `DisconnectNamedPipe` and discards unread buffered bytes
+                    // with `ERROR_PIPE_NOT_CONNECTED (233)`.
+                    drop(pipe);
                 });
             }
         })
@@ -115,7 +114,21 @@ impl StatusServer {
 
 /// Connects to a running daemon's Windows Named Pipe and reads its [`StatusSnapshot`].
 pub async fn query_status(pipe_path: &Path) -> anyhow::Result<StatusSnapshot> {
-    let client = ClientOptions::new().open(pipe_path).with_context(|| {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let client = tokio::time::timeout(IO_TIMEOUT, async {
+        loop {
+            match ClientOptions::new().open(pipe_path) {
+                Ok(c) => return Ok(c),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    })
+    .await
+    .context("timed out connecting to irohnet status pipe")?
+    .with_context(|| {
         format!(
             "failed to connect to irohnet status pipe {} (is the daemon running?)",
             pipe_path.display()
