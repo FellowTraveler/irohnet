@@ -346,3 +346,32 @@ pub(super) async fn read_framed_json<T: for<'de> Deserialize<'de>>(
     }
     serde_json::from_slice(&buf).context("failed to parse enrollment JSON")
 }
+
+/// Validates constant-time token and optional out-of-band PSK proof on an
+/// incoming enrollment request. Returns `Ok(psk_matched)` or `Err((msg, tag))`.
+pub(super) fn verify_enroll_auth(
+    req: &EnrollRequest,
+    expected_secret: &[u8; 16],
+    expected_psk: Option<&str>,
+    inviter_id: EndpointId,
+    remote_id: EndpointId,
+) -> Result<bool, (&'static str, &'static [u8])> {
+    use subtle::ConstantTimeEq as _;
+
+    let token_valid = crate::hex::decode_fixed::<16>(&req.token_hex)
+        .map(|offered| bool::from(offered.ct_eq(expected_secret)))
+        .unwrap_or(false);
+    if !token_valid {
+        return Err(("invalid invite token", b"invalid token"));
+    }
+    let Some(psk) = expected_psk else {
+        return Ok(false);
+    };
+    let ok = req.psk_proof_hex.as_deref().is_some_and(|offered| {
+        verify_psk_proof(psk, inviter_id, remote_id, expected_secret, offered)
+    });
+    if !ok {
+        return Err(("invalid or missing invite PSK", b"invalid psk"));
+    }
+    Ok(true)
+}

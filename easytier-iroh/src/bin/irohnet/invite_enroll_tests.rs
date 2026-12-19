@@ -1,0 +1,151 @@
+use easytier_iroh::{
+    bundle::{BUNDLE_FORMAT_VERSION, PolicySpec},
+    key_store::load_or_create_and_lock,
+};
+use iroh::SecretKey;
+
+use super::*;
+
+#[tokio::test]
+async fn concurrent_enrollments_serialize_serials_and_ips_with_file_lock() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin_key_path = dir.path().join("admin.key");
+    let admin = load_or_create_and_lock(&admin_key_path).unwrap();
+    let admin_pub = admin.endpoint_id();
+    drop(admin);
+
+    let existing_id = SecretKey::generate().public();
+    let initial = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "mesh".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![BundleDevice {
+            name: "seed".to_owned(),
+            endpoint_id: existing_id,
+            ipv4: "10.77.0.1".parse().unwrap(),
+            tags: Vec::new(),
+            direct_addrs: Vec::new(),
+            advertise_routes: Vec::new(),
+            exit_node: false,
+        }],
+        policy: PolicySpec::default(),
+    };
+    let bundle_path = dir.path().join("bundle.toml");
+    let bundle_out = dir.path().join("bundle.signed");
+    std::fs::write(&bundle_path, toml::to_string_pretty(&initial).unwrap()).unwrap();
+
+    let mk_ctx = |tag: &str| EnrollContext {
+        admin_key_path: admin_key_path.clone(),
+        admin_pubkey: admin_pub,
+        bundle_path: bundle_path.clone(),
+        bundle_out_path: bundle_out.clone(),
+        push_bundle: None,
+        source_kind: BundleSourceKind::UnsignedToml,
+        in_place_signed: false,
+        auto_approve: true,
+        fixed_name: None,
+        fixed_ip: None,
+        tags: vec![tag.to_owned()],
+        dns_tld: "mesh".to_owned(),
+        pending_toml: Arc::new(Mutex::new(None)),
+        latest_payload: Arc::new(Mutex::new(initial.clone())),
+        active_lock: Arc::new(Mutex::new(None)),
+    };
+
+    let ctx1 = mk_ctx("ssh");
+    let ctx2 = mk_ctx("windows");
+    let id1 = SecretKey::generate().public();
+    let id2 = SecretKey::generate().public();
+
+    let t1 = tokio::spawn(async move {
+        let dec = approve_joiner(
+            &ctx1,
+            PendingJoin {
+                endpoint_id: id1,
+                requested_hostname: "laptop".to_owned(),
+                psk_matched: true,
+            },
+        )
+        .await
+        .unwrap();
+        // Simulate QUIC delivery latency while holding the exclusive file lock.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let ApprovalDecision::Approve {
+            signed_bundle,
+            assigned_name,
+            assigned_ipv4,
+            ..
+        } = dec
+        else {
+            panic!("expected approve");
+        };
+        let serial = signed_bundle.serial();
+        commit_enrolled_device(
+            &ctx1,
+            &EnrolledDevice {
+                endpoint_id: id1,
+                name: assigned_name,
+                ipv4: assigned_ipv4,
+                serial,
+                signed_bundle: *signed_bundle,
+            },
+        )
+        .unwrap();
+        (serial, assigned_ipv4)
+    });
+
+    let t2 = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        let dec = approve_joiner(
+            &ctx2,
+            PendingJoin {
+                endpoint_id: id2,
+                requested_hostname: "winbox".to_owned(),
+                psk_matched: true,
+            },
+        )
+        .await
+        .unwrap();
+        let ApprovalDecision::Approve {
+            signed_bundle,
+            assigned_name,
+            assigned_ipv4,
+            ..
+        } = dec
+        else {
+            panic!("expected approve");
+        };
+        let serial = signed_bundle.serial();
+        commit_enrolled_device(
+            &ctx2,
+            &EnrolledDevice {
+                endpoint_id: id2,
+                name: assigned_name,
+                ipv4: assigned_ipv4,
+                serial,
+                signed_bundle: *signed_bundle,
+            },
+        )
+        .unwrap();
+        (serial, assigned_ipv4)
+    });
+
+    let (r1, r2) = tokio::join!(t1, t2);
+    let (s1, ip1) = r1.unwrap();
+    let (s2, ip2) = r2.unwrap();
+    assert_ne!(s1, s2, "parallel enrollments must never reuse a serial");
+    assert_ne!(
+        ip1, ip2,
+        "parallel enrollments must never assign the same IP"
+    );
+    assert_eq!(s1.min(s2), 2);
+    assert_eq!(s1.max(s2), 3);
+
+    let (_, final_payload) = load_bundle_source(&bundle_path, admin_pub).unwrap();
+    assert_eq!(final_payload.serial, 3);
+    assert_eq!(final_payload.devices.len(), 3);
+    assert!(final_payload.device_by_id(&id1).is_some());
+    assert!(final_payload.device_by_id(&id2).is_some());
+}

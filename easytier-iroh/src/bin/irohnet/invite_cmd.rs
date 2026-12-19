@@ -23,7 +23,7 @@ use easytier_iroh::{
 use iroh::RelayUrl;
 
 use crate::{
-    invite_enroll::{EnrollContext, approve_joiner, commit_enrolled_device},
+    invite_enroll::{EnrollContext, approve_joiner, commit_enrolled_device, release_enroll_lock},
     invite_ui::{
         BundleSourceKind, default_admin_dir, load_bundle_source, preflight_tags,
         print_invite_banner, read_secret_arg, validate_requested_ip, warn_if_unwritable,
@@ -280,13 +280,15 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
         dns_tld,
         pending_toml: Arc::new(Mutex::new(None)),
         latest_payload: Arc::new(Mutex::new(initial_payload)),
+        active_lock: Arc::new(Mutex::new(None)),
     };
 
     let max_uses_opt = (args.max_uses > 0).then_some(args.max_uses);
     let approve_ctx = ctx.clone();
     let commit_ctx = ctx.clone();
+    let finalize_ctx = ctx.clone();
     let enrolled = tokio::select! {
-        res = server.accept_many_async(
+        res = server.accept_many_with_finalize(
             max_uses_opt,
             move |pending| {
                 let c = approve_ctx.clone();
@@ -297,6 +299,7 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
                 let dev = device.clone();
                 async move { commit_enrolled_device(&c, &dev) }
             },
+            move || release_enroll_lock(&finalize_ctx),
         ) => res?,
         _ = tokio::signal::ctrl_c() => {
             bail!("invite cancelled by user");

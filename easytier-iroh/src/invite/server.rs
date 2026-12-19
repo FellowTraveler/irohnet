@@ -8,9 +8,8 @@ use iroh::{
     endpoint::{QuicTransportConfig, VarInt, presets},
 };
 use rand::RngCore as _;
-use subtle::ConstantTimeEq as _;
 
-use crate::{ENROLL_ALPN, endpoint::validate_relay_auth_token, hex};
+use crate::{ENROLL_ALPN, endpoint::validate_relay_auth_token};
 
 pub use super::wire::{ApprovalDecision, EnrolledDevice, InviteServerConfig, PendingJoin};
 use super::{
@@ -19,7 +18,7 @@ use super::{
     wire::{
         CODE_ENROLL_ERROR, ENROLL_HANDSHAKE_TIMEOUT, ENROLL_STEP_TIMEOUT, EnrollRequest,
         MAX_ENROLL_REQ_BYTES, MAX_INVALID_TOKEN_ATTEMPTS, collect_direct_addrs,
-        deliver_approved_bundle, read_framed_json, send_rejection, verify_psk_proof,
+        deliver_approved_bundle, read_framed_json, send_rejection, verify_enroll_auth,
     },
 };
 
@@ -166,14 +165,35 @@ impl InviteServer {
     pub async fn accept_many_async<F, Fut, G, Gut>(
         self,
         max_uses: Option<usize>,
-        mut approve_fn: F,
-        mut on_enrolled: G,
+        approve_fn: F,
+        on_enrolled: G,
     ) -> anyhow::Result<Vec<EnrolledDevice>>
     where
         F: FnMut(PendingJoin) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<ApprovalDecision>>,
         G: FnMut(&EnrolledDevice) -> Gut,
         Gut: std::future::Future<Output = anyhow::Result<()>>,
+    {
+        self.accept_many_with_finalize(max_uses, approve_fn, on_enrolled, || {})
+            .await
+    }
+
+    /// Like [`Self::accept_many_async`], invoking `on_finalize` after every
+    /// approval attempt completes (whether delivered, rejected, or failed) so
+    /// callers holding cross-process locks can release them reliably.
+    pub async fn accept_many_with_finalize<F, Fut, G, Gut, H>(
+        self,
+        max_uses: Option<usize>,
+        mut approve_fn: F,
+        mut on_enrolled: G,
+        mut on_finalize: H,
+    ) -> anyhow::Result<Vec<EnrolledDevice>>
+    where
+        F: FnMut(PendingJoin) -> Fut,
+        Fut: std::future::Future<Output = anyhow::Result<ApprovalDecision>>,
+        G: FnMut(&EnrolledDevice) -> Gut,
+        Gut: std::future::Future<Output = anyhow::Result<()>>,
+        H: FnMut(),
     {
         let expires_at = self.invite.expires_at;
         let expected_secret = self.invite.secret;
@@ -273,40 +293,17 @@ impl InviteServer {
                 }
             };
 
-            let token_valid = hex::decode_fixed::<16>(&req.token_hex)
-                .map(|offered| bool::from(offered.ct_eq(&expected_secret)))
-                .unwrap_or(false);
-            if !token_valid {
-                tracing::warn!(peer = %remote_id.fmt_short(), "rejected enroll request with invalid token");
-                send_rejection(&mut send, &conn, "invalid invite token", b"invalid token").await;
-                invalid_token_attempts += 1;
-                if invalid_token_attempts >= MAX_INVALID_TOKEN_ATTEMPTS {
-                    break Err(anyhow!(
-                        "aborting invite after {MAX_INVALID_TOKEN_ATTEMPTS} invalid token attempts"
-                    ));
-                }
-                continue;
-            }
-
-            let psk_matched = if let Some(ref expected_psk) = self.psk {
-                let ok = req.psk_proof_hex.as_deref().is_some_and(|offered| {
-                    verify_psk_proof(
-                        expected_psk,
-                        inviter_id,
-                        remote_id,
-                        &expected_secret,
-                        offered,
-                    )
-                });
-                if !ok {
-                    tracing::warn!(peer = %remote_id.fmt_short(), "rejected enroll request with missing or invalid PSK");
-                    send_rejection(
-                        &mut send,
-                        &conn,
-                        "invalid or missing invite PSK",
-                        b"invalid psk",
-                    )
-                    .await;
+            let psk_matched = match verify_enroll_auth(
+                &req,
+                &expected_secret,
+                self.psk.as_deref(),
+                inviter_id,
+                remote_id,
+            ) {
+                Ok(matched) => matched,
+                Err((reason, tag)) => {
+                    tracing::warn!(peer = %remote_id.fmt_short(), reason, "rejected enroll request");
+                    send_rejection(&mut send, &conn, reason, tag).await;
                     invalid_token_attempts += 1;
                     if invalid_token_attempts >= MAX_INVALID_TOKEN_ATTEMPTS {
                         break Err(anyhow!(
@@ -315,9 +312,6 @@ impl InviteServer {
                     }
                     continue;
                 }
-                true
-            } else {
-                false
             };
 
             if now_unix_secs() >= expires_at {
@@ -337,6 +331,7 @@ impl InviteServer {
             let decision = match approve_fn(pending).await {
                 Ok(decision) => decision,
                 Err(err) => {
+                    on_finalize();
                     send_rejection(&mut send, &conn, &err.to_string(), b"approval error").await;
                     if max_uses == Some(1) {
                         break Err(err);
@@ -353,7 +348,7 @@ impl InviteServer {
                     assigned_ipv4,
                     dns_tld,
                 } => {
-                    match deliver_approved_bundle(
+                    let delivered = deliver_approved_bundle(
                         &mut send,
                         &conn,
                         remote_id,
@@ -362,13 +357,16 @@ impl InviteServer {
                         assigned_ipv4,
                         dns_tld,
                     )
-                    .await
-                    {
+                    .await;
+                    match delivered {
                         Ok(device) => {
-                            on_enrolled(&device).await?;
+                            let commit_res = on_enrolled(&device).await;
+                            on_finalize();
+                            commit_res?;
                             enrolled_list.push(device);
                         }
                         Err(err) => {
+                            on_finalize();
                             if max_uses == Some(1) {
                                 break Err(err);
                             }
@@ -377,6 +375,7 @@ impl InviteServer {
                     }
                 }
                 ApprovalDecision::Reject { reason } => {
+                    on_finalize();
                     send_rejection(&mut send, &conn, &reason, b"rejected").await;
                     if max_uses == Some(1) {
                         break Err(anyhow!("enrollment rejected by admin: {reason}"));
