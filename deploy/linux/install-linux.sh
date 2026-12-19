@@ -27,7 +27,7 @@ if ! getent group irohnet >/dev/null 2>&1; then
   groupadd --system irohnet
 fi
 if ! id -u irohnet >/dev/null 2>&1; then
-  useradd --system --gid irohnet --home-dir /nonexistent --shell /usr/sbin/nologin irohnet
+  useradd --system --gid irohnet --home-dir "$STATE_DIR" --shell /usr/sbin/nologin irohnet
 fi
 
 install -d -m 0755 /usr/local/bin
@@ -53,11 +53,10 @@ systemctl daemon-reload
 
 echo "Install complete. Next steps:"
 if [[ ! -f "$CONFIG_DIR/node.toml" ]]; then
-  echo "  1. Join a mesh:      sudo irohnet join 'irohnet://invite/...'"
-  echo "  2. Keep /etc read-only: move bundle.signed to $STATE_DIR/ and point bundle_path there"
-  echo "     (and set root:irohnet 0640 on $CONFIG_DIR/device.key)"
+  echo "  1. Join a mesh:      sudo irohnet join --system irohnet 'irohnet://invite/...'"
+  echo "     (with PSK):       sudo IROHNET_INVITE_PSK='<psk>' irohnet join --system irohnet 'irohnet://invite/...'"
 fi
-echo "  3. Enable & start:   sudo systemctl enable --now irohnet"
-echo "  4. Check status:     meshctl status   (or: irohnet status)"
-echo "  5. Follow logs:      journalctl -u irohnet -f"
-echo "  Multi-network mode:  put configs in /etc/irohnet/<name>/node.toml and enable irohnet@<name>"
+echo "  2. Enable & start:   sudo systemctl enable --now irohnet"
+echo "  3. Check status:     meshctl status   (or: irohnet status)"
+echo "  4. Follow logs:      journalctl -u irohnet -f"
+echo "  Multi-network mode:  sudo irohnet join --system irohnet --multi <name> 'irohnet://invite/...'"

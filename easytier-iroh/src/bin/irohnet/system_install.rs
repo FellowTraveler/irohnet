@@ -59,6 +59,22 @@ pub(crate) fn validate_multi_name(name: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Maps placeholder/unusable system home directories (such as `/nonexistent` or
+/// `/var/empty` left by legacy `useradd` scripts) to `/var/lib/<username>`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn normalize_system_home(username: &str, home: PathBuf) -> PathBuf {
+    let unusable = home.as_os_str().is_empty()
+        || matches!(
+            home.to_str(),
+            Some("/" | "/nonexistent" | "/dev/null" | "/var/empty")
+        );
+    if unusable {
+        PathBuf::from(format!("/var/lib/{username}"))
+    } else {
+        home
+    }
+}
+
 /// Computes config/state/key/bundle/socket paths for `irohnet join`.
 pub(crate) fn plan_join_paths(
     explicit_out_dir: Option<&Path>,
@@ -246,11 +262,8 @@ fn lookup_passwd(username: &str) -> anyhow::Result<Option<SystemAccount>> {
             // SAFETY: `pw_dir` points to a NUL-terminated string inside `buf`.
             unsafe { CStr::from_ptr(pwd.pw_dir).to_bytes() }
         };
-        let home_dir = PathBuf::from(OsStr::from_bytes(home_bytes));
-        ensure!(
-            !home_dir.as_os_str().is_empty(),
-            "system user {username:?} has an empty home directory in /etc/passwd"
-        );
+        let home_dir =
+            normalize_system_home(username, PathBuf::from(OsStr::from_bytes(home_bytes)));
         return Ok(Some(SystemAccount {
             username: username.to_owned(),
             uid: pwd.pw_uid,
@@ -315,6 +328,20 @@ mod tests {
         assert_eq!(
             multi.status_socket,
             PathBuf::from("/run/irohnet/corp/status.sock")
+        );
+    }
+
+    #[test]
+    fn normalizes_placeholder_system_home_dirs_to_var_lib() {
+        for bad in ["", "/", "/nonexistent", "/dev/null", "/var/empty"] {
+            assert_eq!(
+                normalize_system_home("irohnet", PathBuf::from(bad)),
+                PathBuf::from("/var/lib/irohnet")
+            );
+        }
+        assert_eq!(
+            normalize_system_home("svc", PathBuf::from("/var/lib/custom-svc")),
+            PathBuf::from("/var/lib/custom-svc")
         );
     }
 }
