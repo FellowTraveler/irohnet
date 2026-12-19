@@ -76,7 +76,7 @@ impl LazyTunnelController {
         let mut pool = MglruPeerPool::new(options.mglru, now);
         if !options
             .mode
-            .is_lazy_for(initial_policy_peers.len(), options.mglru.max_active)
+            .is_lazy_for(initial_policy_peers.len(), options.mglru.initial_active)
         {
             for &peer in &initial_policy_peers {
                 pool.touch(peer, now, true);
@@ -128,18 +128,26 @@ impl LazyTunnelController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .len();
-        let cap = self
+        let threshold = self
             .pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .config()
-            .max_active;
-        self.mode.is_lazy_for(policy_count, cap)
+            .initial_active;
+        self.mode.is_lazy_for(policy_count, threshold)
     }
 
     /// Returns the number of peers currently tracked in the MGLRU pool.
     pub fn active_pool_len(&self) -> usize {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    /// Returns the current adaptive MGLRU target capacity.
+    pub fn pool_target_active(&self) -> usize {
+        self.pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .target_active()
     }
 
     /// Runs one idle-reap cycle immediately at `now` (used by the background
@@ -196,10 +204,11 @@ impl LazyTunnelController {
         }
 
         let mut evicted = {
+            let now = Instant::now();
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             let mut removed = pool.retain_allowed(new_policy_peers);
             if !was_lazy {
-                removed.extend(pool.trim_to_capacity());
+                removed.extend(pool.trim_to_capacity(now));
             }
             removed
         };

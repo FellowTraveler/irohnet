@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     BundleRuntime,
     kademlia::{
-        FORCED_RANDOM_PEERS, KADEMLIA_BUCKET_K, PERIODIC_RANDOM_PEERS, select_gossip_targets,
+        FORCED_RANDOM_PEERS, PERIODIC_RANDOM_PEERS, optimal_bucket_k, select_gossip_targets,
     },
     watcher::disk_watch_loop,
     wire::{
@@ -46,10 +46,11 @@ impl BundleRuntime {
         };
         let peers = {
             let backoff = self.peer_backoff.lock().unwrap_or_else(|e| e.into_inner());
+            let bucket_k = optimal_bucket_k(candidates.len().saturating_add(1));
             select_gossip_targets(
                 self.local_id,
                 &candidates,
-                KADEMLIA_BUCKET_K,
+                bucket_k,
                 random_extra,
                 force,
                 |peer_id| backoff.get(peer_id).is_some_and(|&(_, next)| now < next),

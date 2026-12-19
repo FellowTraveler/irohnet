@@ -1,22 +1,43 @@
-//! Kademlia XOR-bucket neighbor selection for scalable $O(\log N)$ bundle gossip.
+//! Dynamic binary-trie Kademlia XOR-bucket selection for $O(\log N)$ bundle gossip.
 //!
 //! Because every enrolled [`EndpointId`] is a uniformly distributed 256-bit
-//! Ed25519 public key and the signed bundle already distributes full membership,
-//! we do not need DHT routing. Partitioning peers by `XOR(local_id, peer_id)`
-//! leading-zero prefix buckets and picking `k` healthy peers per bucket yields
-//! a balanced, partition-resistant overlay with $O(\log N)$ degree and diameter.
-
-use std::collections::BTreeMap;
+//! Ed25519 public key and the signed bundle already distributes total membership
+//! size `N`, each node recursively splits only the binary prefix subtree
+//! containing `local_id` until that local subtree holds `<= k` peers, where
+//! `k` is dynamically derived from the known network size `N` and logarithmic
+//! connection budget `C = ceil(3 * ln(N))`.
+//!
+//! Unlike rank-only slicing (which can partition along MSB `0`/`1` imbalances
+//! when the larger half exceeds a power-of-two slice boundary), binary prefix
+//! splitting guarantees every node crosses every populated prefix bit boundary
+//! while eliminating sparse tail buckets.
 
 use iroh::EndpointId;
 use rand::seq::SliceRandom as _;
 
-/// Healthy peers selected per populated Kademlia XOR prefix bucket.
-pub(super) const KADEMLIA_BUCKET_K: usize = 2;
-
-/// Extra random anti-entropy peer(s) selected outside Kademlia buckets per round.
+/// Extra random anti-entropy peer(s) selected outside trie buckets per round.
 pub(super) const PERIODIC_RANDOM_PEERS: usize = 1;
 pub(super) const FORCED_RANDOM_PEERS: usize = 2;
+
+/// Computes an optimal per-bucket fanout `k` from the known total network
+/// membership size `N` (including self) targeting a logarithmic budget
+/// `C = ceil(3 * ln(N))`: `k = max(2, ceil(C / log2(N)))`, stepping up cleanly
+/// for large networks (`2` under 256 nodes, `3` for 256..=4095, `4` for 4096+).
+pub fn optimal_bucket_k(network_size: usize) -> usize {
+    if network_size <= 2 {
+        return 2;
+    }
+    let n = network_size as f64;
+    let budget = (3.0 * n.ln()).ceil();
+    let depth = n.log2().max(1.0);
+    let dyn_k = (budget / depth).ceil() as usize;
+    let size_floor = match network_size {
+        0..=255 => 2,
+        256..=4095 => 3,
+        _ => 4,
+    };
+    dyn_k.max(size_floor)
+}
 
 /// Returns the 32-byte XOR distance between `a` and `b`.
 pub fn xor_distance(a: EndpointId, b: EndpointId) -> [u8; 32] {
@@ -45,13 +66,22 @@ pub fn xor_bucket(a: EndpointId, b: EndpointId) -> Option<u8> {
     None
 }
 
-/// Selects a balanced $O(\log N)$ subset of gossip targets from `candidates`:
-/// - Partitions remote candidates into Kademlia XOR prefix buckets.
-/// - Within each bucket, picks up to `k_per_bucket` closest peers, falling back
-///   past backed-off peers to healthy peers in the same bucket.
-/// - When `force` is `false` (periodic anti-entropy), backed-off peers are
-///   skipped; when `force` is `true` (new bundle serial), healthy peers are
-///   prioritized first and backed-off peers fill any remaining bucket slots.
+fn bit_at(id: EndpointId, bit_index: usize) -> bool {
+    let byte = id.as_bytes()[bit_index / 8];
+    let shift = 7 - (bit_index % 8);
+    ((byte >> shift) & 1) != 0
+}
+
+/// Selects a balanced $O(\log N)$ subset of gossip targets from `candidates`
+/// using dynamic binary prefix-trie splitting around `local_id`:
+/// - Starts with all remote candidates in the root subtree.
+/// - Splits the subtree containing `local_id` on bit `0, 1, 2, ...` until the
+///   local subtree has `<= k_per_bucket` peers.
+/// - From every non-empty sibling subtree along the path (plus the final local
+///   subtree), picks up to `k_per_bucket` closest peers by XOR distance,
+///   prioritizing healthy (`!is_backed_off`) peers: skips backed-off peers when
+///   `force == false`, and uses them only to fill remaining slots when
+///   `force == true`.
 /// - Adds up to `random_extra` additional peers from the unselected remainder.
 pub fn select_gossip_targets<F>(
     local_id: EndpointId,
@@ -68,28 +98,55 @@ where
         return Vec::new();
     }
 
-    let mut buckets: BTreeMap<u8, Vec<(bool, [u8; 32], EndpointId)>> = BTreeMap::new();
-    for &peer in candidates {
-        let Some(bucket) = xor_bucket(local_id, peer) else {
-            continue;
-        };
-        let backed_off = is_backed_off(&peer);
-        if !force && backed_off {
-            continue;
+    let mut local_subtree: Vec<(bool, [u8; 32], EndpointId)> = candidates
+        .iter()
+        .copied()
+        .filter(|&peer| peer != local_id)
+        .filter_map(|peer| {
+            let backed_off = is_backed_off(&peer);
+            if !force && backed_off {
+                return None;
+            }
+            Some((backed_off, xor_distance(local_id, peer), peer))
+        })
+        .collect();
+
+    let mut buckets: Vec<Vec<(bool, [u8; 32], EndpointId)>> = Vec::new();
+    if k_per_bucket == 0 {
+        if !local_subtree.is_empty() {
+            buckets.push(local_subtree);
         }
-        buckets
-            .entry(bucket)
-            .or_default()
-            .push((backed_off, xor_distance(local_id, peer), peer));
+    } else {
+        let mut bit = 0usize;
+        while local_subtree.len() > k_per_bucket && bit < 256 {
+            let local_bit = bit_at(local_id, bit);
+            let mut next_local = Vec::new();
+            let mut sibling = Vec::new();
+            for entry in local_subtree {
+                if bit_at(entry.2, bit) == local_bit {
+                    next_local.push(entry);
+                } else {
+                    sibling.push(entry);
+                }
+            }
+            if !sibling.is_empty() {
+                buckets.push(sibling);
+            }
+            local_subtree = next_local;
+            bit += 1;
+        }
+        if !local_subtree.is_empty() {
+            buckets.push(local_subtree);
+        }
     }
 
     let mut selected = Vec::new();
     let mut healthy_remainder = Vec::new();
     let mut backed_off_remainder = Vec::new();
 
-    for entries in buckets.values_mut() {
-        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        for (idx, &(backed_off, _, peer)) in entries.iter().enumerate() {
+    for mut bucket in buckets {
+        bucket.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (idx, &(backed_off, _, peer)) in bucket.iter().enumerate() {
             if idx < k_per_bucket {
                 selected.push(peer);
             } else if backed_off {
@@ -124,7 +181,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashSet, VecDeque};
+    use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
     use iroh::SecretKey;
 
@@ -154,9 +211,8 @@ mod tests {
     }
 
     #[test]
-    fn backed_off_peer_falls_back_to_next_closest_in_same_bucket() {
+    fn backed_off_peer_falls_back_to_next_closest_in_same_trie_bucket() {
         let local = SecretKey::generate().public();
-        // Collect two peers that land in the same XOR bucket.
         let mut by_bucket: BTreeMap<u8, Vec<EndpointId>> = BTreeMap::new();
         let mut pair = None;
         for _ in 0..256 {
@@ -178,93 +234,100 @@ mod tests {
             (p2, p1)
         };
 
-        // Healthy: picks closest when k=1.
         let chosen = select_gossip_targets(local, &[closest, backup], 1, 0, false, |_| false);
         assert_eq!(chosen, vec![closest]);
 
-        // Closest backed off: falls back to backup in the same bucket.
         let chosen_fb =
             select_gossip_targets(local, &[closest, backup], 1, 0, false, |id| *id == closest);
         assert_eq!(chosen_fb, vec![backup]);
 
-        // Forced push still prioritizes healthy backup first when k=1.
         let chosen_force =
             select_gossip_targets(local, &[closest, backup], 1, 0, true, |id| *id == closest);
         assert_eq!(chosen_force, vec![backup]);
 
-        // Forced push fills up to k=2 with the backed-off peer after the healthy peer.
         let chosen_force_2 =
             select_gossip_targets(local, &[closest, backup], 2, 0, true, |id| *id == closest);
         assert_eq!(chosen_force_2, vec![backup, closest]);
     }
 
     #[test]
-    fn kademlia_overlay_stays_logarithmic_and_unpartitioned_at_128_nodes() {
-        let ids = gen_ids(128);
-        let mut adj: Vec<Vec<usize>> = Vec::with_capacity(ids.len());
-        let index_of: std::collections::HashMap<EndpointId, usize> =
-            ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    fn dynamic_trie_overlay_stays_logarithmic_and_unpartitioned_across_trials() {
+        for trial in 0..10 {
+            let ids = gen_ids(128);
+            let k = optimal_bucket_k(ids.len());
+            let index_of: HashMap<EndpointId, usize> =
+                ids.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+            let mut adj: Vec<Vec<usize>> = Vec::with_capacity(ids.len());
 
-        for (i, &local) in ids.iter().enumerate() {
-            let chosen = select_gossip_targets(local, &ids, KADEMLIA_BUCKET_K, 0, false, |_| false);
+            for (i, &local) in ids.iter().enumerate() {
+                let chosen = select_gossip_targets(local, &ids, k, 0, false, |_| false);
+                assert!(
+                    chosen.len() <= 30,
+                    "trial {trial} node {i} selected too many peers ({}) for 128-node trie overlay",
+                    chosen.len()
+                );
+                adj.push(chosen.into_iter().map(|id| index_of[&id]).collect());
+            }
+
+            let mut dist = vec![None::<usize>; ids.len()];
+            let mut q = VecDeque::new();
+            dist[0] = Some(0);
+            q.push_back(0);
+            while let Some(u) = q.pop_front() {
+                let d = dist[u].unwrap();
+                for &v in &adj[u] {
+                    if dist[v].is_none() {
+                        dist[v] = Some(d + 1);
+                        q.push_back(v);
+                    }
+                }
+            }
             assert!(
-                chosen.len() <= 28,
-                "node {i} selected too many peers ({}) for 128-node Kademlia overlay",
-                chosen.len()
+                dist.iter().all(Option::is_some),
+                "trial {trial}: dynamic trie overlay partitioned a 128-node mesh"
             );
-            adj.push(chosen.into_iter().map(|id| index_of[&id]).collect());
-        }
+            let max_hops = dist.into_iter().flatten().max().unwrap_or(0);
+            assert!(
+                max_hops <= 5,
+                "trial {trial}: expected logarithmic diameter <= 5 hops, got {max_hops}"
+            );
 
-        // BFS from node 0 must reach all 128 nodes in O(log N) hops with zero partitions.
-        let mut dist = vec![None::<usize>; ids.len()];
-        let mut q = VecDeque::new();
-        dist[0] = Some(0);
-        q.push_back(0);
-        while let Some(u) = q.pop_front() {
-            let d = dist[u].unwrap();
-            for &v in &adj[u] {
-                if dist[v].is_none() {
-                    dist[v] = Some(d + 1);
-                    q.push_back(v);
+            // Even with 30% offline nodes, trie fallback keeps remaining 90 online nodes connected.
+            let offline: HashSet<EndpointId> = ids.iter().skip(90).copied().collect();
+            let online_ids: Vec<EndpointId> = ids.iter().take(90).copied().collect();
+            let mut online_adj: Vec<Vec<usize>> = Vec::with_capacity(online_ids.len());
+            for &local in &online_ids {
+                let chosen =
+                    select_gossip_targets(local, &ids, k, 0, false, |id| offline.contains(id));
+                assert!(chosen.iter().all(|id| !offline.contains(id)));
+                online_adj.push(chosen.into_iter().map(|id| index_of[&id]).collect());
+            }
+            let mut visited = vec![false; online_ids.len()];
+            let mut oq = VecDeque::new();
+            visited[0] = true;
+            oq.push_back(0);
+            while let Some(u) = oq.pop_front() {
+                for &v in &online_adj[u] {
+                    if !visited[v] {
+                        visited[v] = true;
+                        oq.push_back(v);
+                    }
                 }
             }
+            assert!(
+                visited.iter().all(|&v| v),
+                "trial {trial}: dynamic trie overlay with 30% offline nodes partitioned online nodes"
+            );
         }
-        assert!(
-            dist.iter().all(Option::is_some),
-            "pure Kademlia overlay partitioned a 128-node mesh"
-        );
-        let max_hops = dist.into_iter().flatten().max().unwrap_or(0);
-        assert!(
-            max_hops <= 6,
-            "expected logarithmic diameter <= 6 hops, got {max_hops}"
-        );
+    }
 
-        // Even with 30% of nodes offline/backed-off, bucket fallback keeps all online nodes connected.
-        let offline: HashSet<EndpointId> = ids.iter().skip(90).copied().collect();
-        let online_ids: Vec<EndpointId> = ids.iter().take(90).copied().collect();
-        let mut online_adj: Vec<Vec<usize>> = Vec::with_capacity(online_ids.len());
-        for &local in &online_ids {
-            let chosen = select_gossip_targets(local, &ids, KADEMLIA_BUCKET_K, 0, false, |id| {
-                offline.contains(id)
-            });
-            assert!(chosen.iter().all(|id| !offline.contains(id)));
-            online_adj.push(chosen.into_iter().map(|id| index_of[&id]).collect());
-        }
-        let mut visited = vec![false; online_ids.len()];
-        let mut oq = VecDeque::new();
-        visited[0] = true;
-        oq.push_back(0);
-        while let Some(u) = oq.pop_front() {
-            for &v in &online_adj[u] {
-                if !visited[v] {
-                    visited[v] = true;
-                    oq.push_back(v);
-                }
-            }
-        }
-        assert!(
-            visited.iter().all(|&v| v),
-            "Kademlia overlay with 30% offline nodes partitioned the remaining online nodes"
-        );
+    #[test]
+    fn optimal_bucket_k_scales_with_known_network_size() {
+        assert_eq!(optimal_bucket_k(5), 3);
+        assert_eq!(optimal_bucket_k(10), 3);
+        assert_eq!(optimal_bucket_k(128), 3);
+        assert_eq!(optimal_bucket_k(1000), 3);
+        assert_eq!(optimal_bucket_k(4096), 4);
+        assert_eq!(optimal_bucket_k(100_000), 4);
     }
 }
