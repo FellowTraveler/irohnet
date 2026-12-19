@@ -1,26 +1,43 @@
 use std::net::SocketAddr;
 
-use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey, endpoint::VarInt, endpoint::presets};
+use iroh::{
+    Endpoint, EndpointAddr, RelayMode, SecretKey,
+    endpoint::{QuicTransportConfig, VarInt, presets},
+};
 
 use super::*;
 
 const TEST_ALPN: &[u8] = b"irohnet/bundle-wire-test/1";
 
-async fn bind_loopback_endpoint(alpns: Vec<Vec<u8>>) -> Endpoint {
-    Endpoint::builder(presets::Minimal)
+async fn bind_loopback_endpoint_with_window(
+    alpns: Vec<Vec<u8>>,
+    stream_receive_window: Option<VarInt>,
+) -> Endpoint {
+    let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(SecretKey::generate())
         .alpns(alpns)
         .relay_mode(RelayMode::Disabled)
         .clear_ip_transports()
         .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-        .unwrap()
-        .bind()
-        .await
-        .unwrap()
+        .unwrap();
+    if let Some(window) = stream_receive_window {
+        let transport = QuicTransportConfig::builder()
+            .stream_receive_window(window)
+            .build();
+        builder = builder.transport_config(transport);
+    }
+    builder.bind().await.unwrap()
 }
 
-async fn connect_pair() -> (Endpoint, Endpoint, Connection, Connection) {
-    let server_ep = bind_loopback_endpoint(vec![TEST_ALPN.to_vec()]).await;
+async fn bind_loopback_endpoint(alpns: Vec<Vec<u8>>) -> Endpoint {
+    bind_loopback_endpoint_with_window(alpns, None).await
+}
+
+async fn connect_pair_with_server_window(
+    stream_receive_window: Option<VarInt>,
+) -> (Endpoint, Endpoint, Connection, Connection) {
+    let server_ep =
+        bind_loopback_endpoint_with_window(vec![TEST_ALPN.to_vec()], stream_receive_window).await;
     let client_ep = bind_loopback_endpoint(Vec::new()).await;
     let server_addr = EndpointAddr::new(server_ep.id())
         .with_ip_addr(server_ep.bound_sockets().into_iter().next().unwrap());
@@ -32,12 +49,17 @@ async fn connect_pair() -> (Endpoint, Endpoint, Connection, Connection) {
     (client_ep, server_ep, client_conn, server_conn)
 }
 
+async fn connect_pair() -> (Endpoint, Endpoint, Connection, Connection) {
+    connect_pair_with_server_window(None).await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_bundle_stream_fails_when_peer_stops_after_length_prefix() {
     for stop_code in [VarInt::from_u32(7), VarInt::from_u32(0)] {
-        let (client_ep, server_ep, client_conn, server_conn) = connect_pair().await;
-        // Large enough to ensure payload packets span multiple frames so STOP_SENDING
-        // arrives before FIN acknowledgement.
+        // Bound the server's QUIC stream receive window below payload size so
+        // the sender cannot finish and receive FIN ACK before `recv.stop()`.
+        let (client_ep, server_ep, client_conn, server_conn) =
+            connect_pair_with_server_window(Some(VarInt::from_u32(16 * 1024))).await;
         let payload = vec![0xA5u8; 64 * 1024];
 
         let server_task = tokio::spawn(async move {
