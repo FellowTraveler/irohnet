@@ -9,11 +9,14 @@
 mod dial_sync;
 mod gossip;
 mod kademlia;
+mod lazy_dial;
+mod packet_queue;
 mod watcher;
 mod wire;
 
 pub use self::dial_sync::{DialPeersSync, attach_instance_dial_sync};
 pub use self::kademlia::{select_gossip_targets, xor_bucket, xor_distance};
+pub use self::lazy_dial::{LazyTunnelController, LazyTunnelOptions};
 
 use std::{
     collections::{HashMap, HashSet},

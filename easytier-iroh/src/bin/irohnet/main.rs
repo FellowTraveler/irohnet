@@ -194,9 +194,11 @@ fn cmd_info(config: Option<PathBuf>, key: Option<PathBuf>) -> anyhow::Result<()>
             println!("virtual_ipv4: {}", resolved.virtual_ipv4);
             print_relays(&resolved.relay_urls);
             println!(
-                "peers:        {} ({} policy-dialed)",
+                "peers:        {} ({} policy-permitted, {} initial-dial, lazy={})",
                 resolved.peers.len(),
-                resolved.dial_peers.len()
+                resolved.policy_peers.len(),
+                resolved.dial_peers.len(),
+                resolved.lazy_active,
             );
             println!("policy_rules: {}", bundle.payload().policy.rules.len());
             if !resolved.advertise_routes.is_empty() {

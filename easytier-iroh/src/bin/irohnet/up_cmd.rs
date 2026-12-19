@@ -9,12 +9,12 @@ use std::{
 };
 
 use anyhow::{Context as _, bail, ensure};
-use easytier::instance::factory::{NativeCoreInstance, NativeInstanceFactory};
+use easytier::instance::factory::NativeInstanceFactory;
 use easytier_core::process_runtime::CoreProcessRuntime;
 use easytier_iroh::{
     SCHEME, build_external_transport, build_guarded_external_transport,
     bundle::BundleStore,
-    bundle_sync::{BundleRuntime, attach_instance_dial_sync},
+    bundle_sync::BundleRuntime,
     config::NodeConfig,
     dns::{DnsCatalog, DnsCatalogHandle},
     endpoint::IrohEndpoint,
@@ -29,16 +29,10 @@ use iroh::EndpointId;
 use tokio_util::sync::CancellationToken;
 
 use crate::up_status::{
-    HostedBundleIdentity, bind_mesh_dns, build_bundle_status_provider,
-    build_static_status_provider, wait_for_shutdown_signal,
+    HostedBundleIdentity, RunningIdentity, attach_bundle_tunnel_controller, bind_mesh_dns,
+    build_bundle_status_provider, build_static_status_provider, shutdown_all,
+    wait_for_shutdown_signal,
 };
-
-struct RunningIdentity {
-    local_id: EndpointId,
-    device_key: DeviceKey,
-    iroh: IrohEndpoint,
-    instance: Arc<NativeCoreInstance>,
-}
 
 pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
     let node_cfg = NodeConfig::from_file(&config_path)?;
@@ -255,7 +249,9 @@ async fn start_bundle_mode(
             bundle_serial = initial_bundle.serial(),
             relays = resolved.relay_urls.len(),
             peers = resolved.peers.len(),
+            policy_peers = resolved.policy_peers.len(),
             dial_peers = resolved.dial_peers.len(),
+            lazy_tunnels = resolved.lazy_active,
             policy_rules = initial_bundle.payload().policy.rules.len(),
             cohosted = all_ids.len(),
             "starting irohnet identity (signed-bundle + mesh guard)"
@@ -280,13 +276,21 @@ async fn start_bundle_mode(
         let instance = factory
             .create_with_external_transport(et_config, transport)
             .with_context(|| format!("failed to create EasyTier instance for {local_id}"))?;
-        attach_instance_dial_sync(&runtime, &instance);
+        let tunnel_controller = attach_bundle_tunnel_controller(
+            node_cfg,
+            &resolved,
+            &runtime,
+            &instance,
+            bg_cancel.clone(),
+        )
+        .await;
 
         runtimes.push(runtime.clone());
         hosted.push(HostedBundleIdentity {
             local_id,
             runtime,
             resolved,
+            tunnel_controller,
         });
         running.push(RunningIdentity {
             local_id,
@@ -371,24 +375,4 @@ async fn start_static_mode(
         status_provider,
         Vec::new(),
     ))
-}
-
-async fn shutdown_all(
-    bg_cancel: CancellationToken,
-    status_handle: Option<tokio::task::JoinHandle<()>>,
-    identities: Vec<RunningIdentity>,
-    timeout: std::time::Duration,
-    close_endpoints: bool,
-) {
-    bg_cancel.cancel();
-    if let Some(handle) = status_handle {
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(2), handle).await;
-    }
-    for id in identities {
-        let _ = tokio::time::timeout(timeout, id.instance.stop()).await;
-        if close_endpoints {
-            let _ = tokio::time::timeout(timeout, id.iroh.close()).await;
-        }
-        drop(id.device_key);
-    }
 }

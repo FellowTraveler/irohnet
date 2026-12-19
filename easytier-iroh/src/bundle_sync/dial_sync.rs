@@ -54,7 +54,10 @@ pub fn attach_instance_dial_sync(runtime: &BundleRuntime, instance: &Arc<NativeC
     }));
 }
 
-fn sync_instance_connectors(instance: &NativeCoreInstance, desired: &HashSet<EndpointId>) {
+pub(super) fn sync_instance_connectors(
+    instance: &NativeCoreInstance,
+    desired: &HashSet<EndpointId>,
+) {
     let mut existing = HashSet::new();
     for snap in instance.list_connectors() {
         if let Ok(peer_id) = parse_endpoint_url(&snap.url) {

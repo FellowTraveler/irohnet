@@ -258,7 +258,7 @@ impl NodeConfig {
         }
         let is_remote = |id: EndpointId| id != local_id && !exclude_peers.contains(&id);
         let compiled = CompiledPolicy::compile(payload)?;
-        let policy_peers = compiled.policy_peers(local_id);
+        let permitted_ids = compiled.policy_peers(local_id);
         let peers: Vec<NodePeerConfig> = payload
             .devices
             .iter()
@@ -269,11 +269,19 @@ impl NodeConfig {
                 direct_addrs: dev.direct_addrs.clone(),
             })
             .collect();
-        let dial_peers = peers
+        let policy_peers: Vec<NodePeerConfig> = peers
             .iter()
-            .filter(|peer| policy_peers.contains(&peer.endpoint_id))
+            .filter(|peer| permitted_ids.contains(&peer.endpoint_id))
             .cloned()
             .collect();
+        let lazy_active = self
+            .tunnel_mode
+            .is_lazy_for(policy_peers.len(), self.max_active_tunnels);
+        let dial_peers = if lazy_active {
+            Vec::new()
+        } else {
+            policy_peers.clone()
+        };
 
         let peer_routes = if self.accept_routes {
             payload
@@ -297,7 +305,9 @@ impl NodeConfig {
             dns_tld,
             relay_urls: payload.relay_urls.clone(),
             peers,
+            policy_peers,
             dial_peers,
+            lazy_active,
             advertise_routes: local_dev.advertise_routes.clone(),
             peer_routes,
             enable_exit_node: local_dev.exit_node,

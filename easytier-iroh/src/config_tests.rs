@@ -587,4 +587,28 @@ fn resolve_with_bundle_scopes_easytier_dial_peers_to_policy_while_keeping_full_g
     assert!(res_c.dial_peers.is_empty());
     let et_c = cfg.to_bundle_easytier_config(k_c.public(), &res_c).unwrap();
     assert!(et_c.get_peers().is_empty());
+
+    // Explicit lazy mode starts with 0 EasyTier connectors even when policy permits peers.
+    let mut lazy_cfg = cfg.clone();
+    lazy_cfg.tunnel_mode = TunnelPoolMode::Lazy;
+    let res_lazy = lazy_cfg.resolve_with_bundle(k_a.public(), &signed).unwrap();
+    assert!(res_lazy.lazy_active);
+    assert_eq!(res_lazy.policy_peers.len(), 1);
+    assert!(res_lazy.dial_peers.is_empty());
+    let et_lazy = lazy_cfg
+        .to_bundle_easytier_config(k_a.public(), &res_lazy)
+        .unwrap();
+    assert!(et_lazy.get_peers().is_empty());
+
+    // Validation rejects max_active_tunnels = 0 or idle_tunnel_timeout_secs < 10.
+    let bad_cap = format!(
+        "key_path = \"/tmp/a.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/b.signed\"\nmax_active_tunnels = 0\n",
+        admin.public()
+    );
+    assert!(NodeConfig::from_toml_str(&bad_cap).is_err());
+    let bad_idle = format!(
+        "key_path = \"/tmp/a.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/b.signed\"\nidle_tunnel_timeout_secs = 5\n",
+        admin.public()
+    );
+    assert!(NodeConfig::from_toml_str(&bad_idle).is_err());
 }

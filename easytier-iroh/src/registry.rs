@@ -23,8 +23,13 @@ pub const CODE_PEER_REVOKED: VarInt = VarInt::from_u32(0x1003);
 /// relay URL was removed by a newer signed bundle.
 pub const CODE_RELAY_CHANGED: VarInt = VarInt::from_u32(0x1004);
 
+/// Application close code sent when an idle or cold peer tunnel is evicted by
+/// the MGLRU on-demand tunnel pool.
+pub const CODE_TUNNEL_IDLE: VarInt = VarInt::from_u32(0x1006);
+
 const REASON_PEER_REVOKED: &[u8] = b"peer revoked";
 const REASON_RELAY_CHANGED: &[u8] = b"relay removed by bundle";
+const REASON_TUNNEL_IDLE: &[u8] = b"tunnel idle";
 
 /// Maximum concurrent active connections retained per allowed peer.
 const MAX_CONNS_PER_PEER: usize = 4;
@@ -91,6 +96,18 @@ impl ConnectionRegistry {
             .remove(peer)
             .unwrap_or_default();
         close_connections(removed, CODE_PEER_REVOKED, REASON_PEER_REVOKED)
+    }
+
+    /// Closes tracked connections belonging to `peer` with [`CODE_TUNNEL_IDLE`]
+    /// when evicted by the MGLRU on-demand tunnel pool.
+    pub fn close_idle_peer(&self, peer: &EndpointId) -> usize {
+        let removed = self
+            .conns
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(peer)
+            .unwrap_or_default();
+        close_connections(removed, CODE_TUNNEL_IDLE, REASON_TUNNEL_IDLE)
     }
 
     /// Closes and removes all tracked connections whose remote [`EndpointId`]

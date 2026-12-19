@@ -23,6 +23,10 @@ use crate::{
     dns::{DEFAULT_DNS_TLD, validate_dns_tld},
     endpoint::validate_relay_auth_token,
     mdns::MdnsMode,
+    mglru::{
+        DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS, DEFAULT_MAX_ACTIVE_TUNNELS, MIN_IDLE_TUNNEL_TIMEOUT_SECS,
+        TunnelPoolMode,
+    },
 };
 
 /// Default virtual interface MTU: sized so full-MTU IPv4 packets plus EasyTier's
@@ -133,6 +137,15 @@ pub struct NodeConfig {
     /// (for example `/var/run/irohnet.sock`).
     #[serde(default)]
     pub status_socket_path: Option<PathBuf>,
+    /// Data-plane tunnel lifecycle mode (`"auto"` default, `"eager"`, or `"lazy"`).
+    #[serde(default)]
+    pub tunnel_mode: TunnelPoolMode,
+    /// Maximum concurrent active data-plane tunnels in MGLRU / `auto` mode.
+    #[serde(default = "default_max_active_tunnels")]
+    pub max_active_tunnels: usize,
+    /// Idle teardown timeout (seconds) for warm/hot data-plane tunnels in lazy mode.
+    #[serde(default = "default_idle_tunnel_timeout_secs")]
+    pub idle_tunnel_timeout_secs: u64,
     /// Allowed mesh peers in static mode (ignored in M4 bundle mode).
     #[serde(default)]
     pub peers: Vec<NodePeerConfig>,
@@ -148,8 +161,12 @@ pub struct ResolvedBundleConfig {
     pub relay_urls: Vec<RelayUrl>,
     /// All remote enrolled peers (fed to iroh allowlist + lookup for bundle gossip).
     pub peers: Vec<NodePeerConfig>,
-    /// Policy-permitted subset of `peers` dialed on the EasyTier data plane.
+    /// All policy-permitted remote peers (regardless of eager vs lazy startup).
+    pub policy_peers: Vec<NodePeerConfig>,
+    /// Initial EasyTier connectors to dial at startup (empty in lazy mode).
     pub dial_peers: Vec<NodePeerConfig>,
+    /// `true` when on-demand lazy dialing + MGLRU eviction is active at startup.
+    pub lazy_active: bool,
     pub advertise_routes: Vec<Ipv4Cidr>,
     pub peer_routes: Vec<Ipv4Cidr>,
     pub enable_exit_node: bool,
@@ -167,6 +184,14 @@ fn default_mtu() -> u32 {
 
 fn default_accept_routes() -> bool {
     true
+}
+
+fn default_max_active_tunnels() -> usize {
+    DEFAULT_MAX_ACTIVE_TUNNELS
+}
+
+fn default_idle_tunnel_timeout_secs() -> u64 {
+    DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS
 }
 
 impl NodeConfig {
@@ -302,6 +327,15 @@ impl NodeConfig {
         if let Some(ref tld) = self.dns_tld {
             validate_dns_tld(tld)?;
         }
+        ensure!(
+            self.max_active_tunnels >= 1,
+            "max_active_tunnels must be at least 1"
+        );
+        ensure!(
+            self.idle_tunnel_timeout_secs >= MIN_IDLE_TUNNEL_TIMEOUT_SECS,
+            "idle_tunnel_timeout_secs ({}) must be at least {MIN_IDLE_TUNNEL_TIMEOUT_SECS}",
+            self.idle_tunnel_timeout_secs
+        );
 
         if !self.is_bundle_mode() {
             ensure!(

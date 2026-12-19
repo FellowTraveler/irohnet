@@ -27,6 +27,7 @@ pub mod invite;
 pub mod key_store;
 pub mod listener;
 pub mod mdns;
+pub mod mglru;
 pub mod packet_parse;
 pub mod path_selector;
 pub mod policy;

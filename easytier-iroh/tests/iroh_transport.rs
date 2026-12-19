@@ -23,6 +23,9 @@ use easytier_iroh::{
     guard::MeshGuard,
     key_store::load_or_create_and_lock,
     mdns::MdnsMode,
+    mglru::{
+        DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS, DEFAULT_MAX_ACTIVE_TUNNELS, MglruConfig, TunnelPoolMode,
+    },
     policy::CompiledPolicy,
     registry::{CODE_PEER_REVOKED, ConnectionRegistry},
 };
@@ -61,6 +64,9 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         use_exit_node: None,
         exit_routes: Vec::new(),
         status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Auto,
+        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: vec![NodePeerConfig {
             name: "node-b".to_owned(),
             endpoint_id: id_b,
@@ -101,6 +107,9 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         use_exit_node: None,
         exit_routes: Vec::new(),
         status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Auto,
+        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: vec![NodePeerConfig {
             name: "node-a".to_owned(),
             endpoint_id: id_a,
@@ -317,6 +326,9 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
         use_exit_node: None,
         exit_routes: Vec::new(),
         status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Auto,
+        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: Vec::new(),
     };
     let cfg_b = NodeConfig {
@@ -509,6 +521,9 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         use_exit_node: None,
         exit_routes: Vec::new(),
         status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Auto,
+        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: vec![NodePeerConfig {
             name: "relay-b".to_owned(),
             endpoint_id: id_b,
@@ -545,6 +560,9 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         use_exit_node: None,
         exit_routes: Vec::new(),
         status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Auto,
+        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: vec![NodePeerConfig {
             name: "relay-a".to_owned(),
             endpoint_id: id_a,
@@ -708,6 +726,9 @@ async fn cohosted_multi_key_identities_share_factory_and_propagate_bundles() {
         use_exit_node: None,
         exit_routes: Vec::new(),
         status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Auto,
+        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: Vec::new(),
     };
     let client_cfg = NodeConfig {
@@ -968,6 +989,9 @@ async fn policy_scoped_peering_and_dynamic_bundle_reload() {
         use_exit_node: None,
         exit_routes: Vec::new(),
         status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Auto,
+        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: Vec::new(),
     };
     let cfg_a = mk_cfg("a.key", path_a);
@@ -1123,6 +1147,243 @@ async fn policy_scoped_peering_and_dynamic_bundle_reload() {
     inst_b.stop().await;
     inst_a.stop().await;
     iroh_c.close().await;
+    iroh_b.close().await;
+    iroh_a.close().await;
+}
+
+fn build_test_icmp_echo_v4(src: [u8; 4], dst: [u8; 4]) -> Vec<u8> {
+    let mut pkt = vec![0u8; 28];
+    pkt[0] = 0x45; // IPv4, IHL=5
+    pkt[2..4].copy_from_slice(&(28u16).to_be_bytes());
+    pkt[8] = 64; // TTL
+    pkt[9] = 1; // ICMP
+    pkt[12..16].copy_from_slice(&src);
+    pkt[16..20].copy_from_slice(&dst);
+    // IPv4 header checksum
+    let mut sum: u32 = 0;
+    for chunk in pkt[..20].chunks_exact(2) {
+        sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let csum = !(sum as u16);
+    pkt[10..12].copy_from_slice(&csum.to_be_bytes());
+    // ICMP Echo Request (type=8, code=0, id=1, seq=1)
+    pkt[20] = 8;
+    pkt[24..26].copy_from_slice(&1u16.to_be_bytes());
+    pkt[26..28].copy_from_slice(&1u16.to_be_bytes());
+    let mut isum: u32 = 0;
+    for chunk in pkt[20..28].chunks_exact(2) {
+        isum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+    }
+    while (isum >> 16) != 0 {
+        isum = (isum & 0xffff) + (isum >> 16);
+    }
+    let icsum = !(isum as u16);
+    pkt[22..24].copy_from_slice(&icsum.to_be_bytes());
+    pkt
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lazy_tunnel_dials_on_first_packet_replays_burst_and_reaps_idle() {
+    use std::sync::atomic::Ordering;
+
+    use easytier_core::host::packet::HostPacket;
+    use easytier_iroh::bundle_sync::{LazyTunnelController, LazyTunnelOptions};
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin = SecretKey::generate();
+    let key_a = load_or_create_and_lock(&dir.path().join("a.key")).unwrap();
+    let key_b = load_or_create_and_lock(&dir.path().join("b.key")).unwrap();
+    let (id_a, id_b) = (key_a.endpoint_id(), key_b.endpoint_id());
+
+    let payload = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: DEFAULT_NETWORK_NAME.to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![
+            BundleDevice {
+                name: "lazy-a".to_owned(),
+                endpoint_id: id_a,
+                ipv4: "10.77.11.1".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "lazy-b".to_owned(),
+                endpoint_id: id_b,
+                ipv4: "10.77.11.2".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+        ],
+        policy: PolicySpec {
+            rules: vec![PolicyRuleSpec {
+                src: vec!["device:lazy-a".to_owned()],
+                dst: vec!["device:lazy-b".to_owned()],
+                proto: PolicyProto::Icmp,
+                ports: Vec::new(),
+            }],
+        },
+    };
+    let b1 = SignedBundle::sign(&payload, &admin).unwrap();
+    let path_a = dir.path().join("a.signed");
+    let path_b = dir.path().join("b.signed");
+    std::fs::write(&path_a, b1.raw_bytes()).unwrap();
+    std::fs::write(&path_b, b1.raw_bytes()).unwrap();
+
+    let store_a = Arc::new(BundleStore::load(admin.public(), path_a.clone(), None).unwrap());
+    let store_b = Arc::new(BundleStore::load(admin.public(), path_b.clone(), None).unwrap());
+
+    let mk_cfg = |key_file: &str, bundle_path: std::path::PathBuf| NodeConfig {
+        hostname: String::new(),
+        virtual_ipv4: None,
+        key_path: dir.path().join(key_file),
+        extra_key_paths: Vec::new(),
+        admin_pubkey: Some(admin.public()),
+        bundle_path: Some(bundle_path),
+        serial_state_path: None,
+        network_name: DEFAULT_NETWORK_NAME.to_owned(),
+        mtu: DEFAULT_MESH_MTU,
+        no_tun: true,
+        dev_name: None,
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        relay_urls: Vec::new(),
+        relay_only: false,
+        require_relay_v3: false,
+        relay_auth_token: None,
+        mdns: MdnsMode::Off,
+        exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: None,
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
+        status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Lazy,
+        max_active_tunnels: 4,
+        idle_tunnel_timeout_secs: 60,
+        peers: Vec::new(),
+    };
+    let cfg_a = mk_cfg("a.key", path_a);
+    let cfg_b = mk_cfg("b.key", path_b);
+
+    let res_a = cfg_a.resolve_with_bundle(id_a, &b1).unwrap();
+    let res_b = cfg_b.resolve_with_bundle(id_b, &b1).unwrap();
+    assert!(res_a.lazy_active);
+    assert!(res_a.dial_peers.is_empty());
+    assert!(res_b.dial_peers.is_empty());
+
+    let iroh_a =
+        IrohEndpoint::bind(cfg_a.to_bundle_endpoint_config(key_a.secret_key().clone(), &res_a))
+            .await
+            .unwrap();
+    let iroh_b =
+        IrohEndpoint::bind(cfg_b.to_bundle_endpoint_config(key_b.secret_key().clone(), &res_b))
+            .await
+            .unwrap();
+    let addr_a = iroh_a.endpoint().addr().ip_addrs().next().copied().unwrap();
+    let addr_b = iroh_b.endpoint().addr().ip_addrs().next().copied().unwrap();
+    iroh_a.set_peer_addrs(id_b, &[addr_b]);
+    iroh_b.set_peer_addrs(id_a, &[addr_a]);
+
+    let pol = Arc::new(CompiledPolicy::compile(b1.payload()).unwrap());
+    let guard_a = Arc::new(MeshGuard::new(id_a, pol.clone()));
+    let guard_b = Arc::new(MeshGuard::new(id_b, pol));
+    let rt_a = BundleRuntime::new(
+        id_a,
+        iroh_a.clone(),
+        store_a,
+        guard_a.clone(),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_a.allowlist().clone(),
+        )),
+    );
+    let rt_b = BundleRuntime::new(
+        id_b,
+        iroh_b.clone(),
+        store_b,
+        guard_b.clone(),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_b.allowlist().clone(),
+        )),
+    );
+
+    let inst_a = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(&iroh_a, rt_a.clone()))
+        .create(cfg_a.to_bundle_easytier_config(id_a, &res_a).unwrap(), ())
+        .unwrap();
+    let inst_b = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(&iroh_b, rt_b.clone()))
+        .create(cfg_b.to_bundle_easytier_config(id_b, &res_b).unwrap(), ())
+        .unwrap();
+
+    let cancel = CancellationToken::new();
+    let opts = LazyTunnelOptions {
+        mode: TunnelPoolMode::Lazy,
+        mglru: MglruConfig::from_limits(4, Duration::from_secs(60)),
+        exit_node_ip: None,
+        exit_routes: Vec::new(),
+    };
+    let ctrl_a = LazyTunnelController::attach(&rt_a, &inst_a, opts.clone(), cancel.clone()).await;
+    let ctrl_b = LazyTunnelController::attach(&rt_b, &inst_b, opts, cancel.clone()).await;
+
+    inst_a.start().await.unwrap();
+    inst_b.start().await.unwrap();
+
+    // At startup in Lazy mode, neither side has connectors or live QUIC tunnels.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(inst_a.list_connectors().is_empty());
+    assert!(inst_b.list_connectors().is_empty());
+    assert!(rt_a.registry().live_connections().is_empty());
+    assert_eq!(ctrl_a.active_pool_len(), 0);
+
+    // Inject ONE outbound IPv4 ICMP packet from A -> B; LazyTunnelController must
+    // dial B on demand AND replay the queued packet once EasyTier routes it!
+    let icmp_pkt = build_test_icmp_echo_v4([10, 77, 11, 1], [10, 77, 11, 2]);
+    inst_a
+        .packet_plane()
+        .send_local_ip_packet(HostPacket::copy_from_payload(&icmp_pkt))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let connected = rt_a
+                .registry()
+                .live_connections()
+                .iter()
+                .any(|(p, _)| *p == id_b);
+            let delivered = guard_b.stats().allowed_data.load(Ordering::Relaxed) >= 1;
+            if connected && delivered {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("lazy tunnel did not dial and replay initial packet to B in time");
+    assert_eq!(ctrl_a.active_pool_len(), 1);
+    assert_eq!(ctrl_b.active_pool_len(), 1);
+
+    // Deterministic idle reap tears down connector and closes QUIC tunnel cleanly.
+    let evicted = ctrl_a.reap_at(std::time::Instant::now() + Duration::from_secs(120));
+    assert_eq!(evicted, vec![id_b]);
+    assert!(inst_a.list_connectors().is_empty());
+    assert!(rt_a.registry().live_connections().is_empty());
+    assert_eq!(ctrl_a.active_pool_len(), 0);
+
+    cancel.cancel();
+    inst_b.stop().await;
+    inst_a.stop().await;
     iroh_b.close().await;
     iroh_a.close().await;
 }

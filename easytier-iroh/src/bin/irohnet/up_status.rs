@@ -3,22 +3,74 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
+use easytier::instance::factory::NativeCoreInstance;
 use easytier_iroh::{
-    bundle_sync::BundleRuntime,
+    bundle_sync::{BundleRuntime, LazyTunnelController, LazyTunnelOptions},
     config::{NodeConfig, ResolvedBundleConfig},
+    endpoint::IrohEndpoint,
+    key_store::DeviceKey,
+    mglru::MglruConfig,
     status::{
         GuardStatsSnapshot, HostedIdentityStatus, PeerStatusEntry, StatusProvider, StatusSnapshot,
     },
 };
 use iroh::EndpointId;
+use tokio_util::sync::CancellationToken;
+
+pub(crate) struct RunningIdentity {
+    pub(crate) local_id: EndpointId,
+    pub(crate) device_key: DeviceKey,
+    pub(crate) iroh: IrohEndpoint,
+    pub(crate) instance: Arc<NativeCoreInstance>,
+}
+
+pub(crate) async fn shutdown_all(
+    bg_cancel: CancellationToken,
+    status_handle: Option<tokio::task::JoinHandle<()>>,
+    identities: Vec<RunningIdentity>,
+    timeout: Duration,
+    close_endpoints: bool,
+) {
+    bg_cancel.cancel();
+    if let Some(handle) = status_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+    for id in identities {
+        let _ = tokio::time::timeout(timeout, id.instance.stop()).await;
+        if close_endpoints {
+            let _ = tokio::time::timeout(timeout, id.iroh.close()).await;
+        }
+        drop(id.device_key);
+    }
+}
 
 pub(crate) struct HostedBundleIdentity {
     pub(crate) local_id: EndpointId,
     pub(crate) runtime: Arc<BundleRuntime>,
     pub(crate) resolved: ResolvedBundleConfig,
+    pub(crate) tunnel_controller: Arc<LazyTunnelController>,
+}
+
+pub(crate) async fn attach_bundle_tunnel_controller(
+    node_cfg: &NodeConfig,
+    resolved: &ResolvedBundleConfig,
+    runtime: &Arc<BundleRuntime>,
+    instance: &Arc<NativeCoreInstance>,
+    cancel: CancellationToken,
+) -> Arc<LazyTunnelController> {
+    let options = LazyTunnelOptions {
+        mode: node_cfg.tunnel_mode,
+        mglru: MglruConfig::from_limits(
+            node_cfg.max_active_tunnels,
+            Duration::from_secs(node_cfg.idle_tunnel_timeout_secs),
+        ),
+        exit_node_ip: resolved.exit_node_ip,
+        exit_routes: resolved.exit_routes.clone(),
+    };
+    LazyTunnelController::attach(runtime, instance, options, cancel).await
 }
 
 pub(crate) fn build_bundle_status_provider(
@@ -85,6 +137,7 @@ pub(crate) fn build_bundle_status_provider(
             .guard()
             .policy()
             .policy_peers(primary.local_id);
+        let lazy_active = primary.tunnel_controller.is_lazy_active();
         let peers = payload
             .devices
             .iter()
@@ -100,10 +153,12 @@ pub(crate) fn build_bundle_status_provider(
                     endpoint_id: d.endpoint_id.to_string(),
                     ipv4: Some(d.ipv4.to_string()),
                     connected: false,
-                    path: if policy_peers.contains(&d.endpoint_id) {
-                        "disconnected".to_owned()
-                    } else {
+                    path: if !policy_peers.contains(&d.endpoint_id) {
                         "policy-isolated".to_owned()
+                    } else if lazy_active {
+                        "idle (on-demand)".to_owned()
+                    } else {
+                        "disconnected".to_owned()
                     },
                     remote_addr: None,
                     max_datagram: None,

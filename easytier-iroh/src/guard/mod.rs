@@ -13,7 +13,7 @@ mod stats;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU32, Ordering},
     },
     time::Instant,
@@ -32,6 +32,20 @@ use crate::{conntrack::Conntrack, policy::CompiledPolicy};
 pub use self::stats::{GuardDecision, GuardDropReason, GuardStats};
 pub use crate::packet_parse::{ParsedIpv4, ParsedL4, parse_ipv4_packet};
 
+/// Callback invoked when [`MeshGuard`] allows a data-plane IPv4 packet on
+/// ingress or egress, used by the MGLRU tunnel pool to keep active peers warm.
+pub type DataActivityHook = Arc<dyn Fn(EndpointId) + Send + Sync>;
+
+struct ActivityHookSlot(OnceLock<DataActivityHook>);
+
+impl std::fmt::Debug for ActivityHookSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActivityHookSlot")
+            .field("attached", &self.0.get().is_some())
+            .finish()
+    }
+}
+
 /// Shared, dynamically updatable mesh guard installed on every [`IrohTunnel`](crate::tunnel::IrohTunnel).
 #[derive(Debug)]
 pub struct MeshGuard {
@@ -43,6 +57,7 @@ pub struct MeshGuard {
     pub(super) conntrack: Mutex<Conntrack>,
     control_buckets: Mutex<HashMap<EndpointId, ControlBucket>>,
     stats: Arc<GuardStats>,
+    data_activity: ActivityHookSlot,
 }
 
 impl MeshGuard {
@@ -56,7 +71,14 @@ impl MeshGuard {
             conntrack: Mutex::new(ct),
             control_buckets: Mutex::new(HashMap::new()),
             stats: Arc::new(GuardStats::default()),
+            data_activity: ActivityHookSlot(OnceLock::new()),
         }
+    }
+
+    /// Registers a one-time zero-lock hook invoked on every allowed data packet
+    /// (both ingress and egress) with the authenticated remote [`EndpointId`].
+    pub fn set_data_activity_hook(&self, hook: DataActivityHook) {
+        let _ = self.data_activity.0.set(hook);
     }
 
     /// Explicitly binds this guard's local EasyTier `peer_id` for strict
@@ -113,6 +135,9 @@ impl MeshGuard {
             Ok(is_data) => {
                 if is_data {
                     self.stats.allowed_data.fetch_add(1, Ordering::Relaxed);
+                    if let Some(hook) = self.data_activity.0.get() {
+                        hook(remote_id);
+                    }
                 } else {
                     self.stats.allowed_control.fetch_add(1, Ordering::Relaxed);
                 }
