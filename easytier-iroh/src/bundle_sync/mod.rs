@@ -8,18 +8,19 @@
 
 mod dial_sync;
 mod gossip;
+mod kademlia;
 mod watcher;
 mod wire;
 
 pub use self::dial_sync::{DialPeersSync, attach_instance_dial_sync};
+pub use self::kademlia::{select_gossip_targets, xor_bucket, xor_distance};
 
 use std::{
     collections::{HashMap, HashSet},
     sync::{Arc, Mutex, Weak},
-    time::{Duration, Instant},
+    time::Instant,
 };
 
-use anyhow::Context as _;
 use iroh::{EndpointId, endpoint::Connection};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -30,7 +31,6 @@ use self::wire::{
     send_bundle_stream,
 };
 use crate::{
-    BUNDLE_ALPN,
     bundle::{BundleStore, SignedBundle},
     dns::{DnsCatalog, DnsCatalogHandle},
     endpoint::{IrohEndpoint, PeerHint},
@@ -47,9 +47,9 @@ const MAX_CONCURRENT_OUTBOUND_SYNCS: usize = 8;
 /// peer gossip.
 #[derive(Debug)]
 pub struct BundleRuntime {
-    local_id: EndpointId,
+    pub(super) local_id: EndpointId,
     pub(super) iroh: IrohEndpoint,
-    store: Arc<BundleStore>,
+    pub(super) store: Arc<BundleStore>,
     guard: Arc<MeshGuard>,
     registry: Arc<ConnectionRegistry>,
     dns_catalog: Option<DnsCatalogHandle>,
@@ -333,66 +333,6 @@ impl BundleRuntime {
             conn.close(CODE_SYNC_DONE, b"bundle sync done");
         } else {
             conn.close(CODE_SYNC_FAILED, b"bundle sync failed");
-        }
-    }
-
-    /// Pushes our current signed bundle to `peer_id` over `irohnet/bundle/1`
-    /// and applies any newer bundle the peer replies with.
-    pub async fn sync_with_peer(self: &Arc<Self>, peer_id: EndpointId) -> anyhow::Result<()> {
-        if peer_id == self.local_id
-            || self.sibling_ids.contains(&peer_id)
-            || !self.iroh.allowlist().is_allowed(&peer_id)
-        {
-            return Ok(());
-        }
-        let exchange = async {
-            let conn = self
-                .iroh
-                .endpoint()
-                .connect(peer_id, BUNDLE_ALPN)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to connect for bundle sync to {}",
-                        peer_id.fmt_short()
-                    )
-                })?;
-
-            let our_bundle = self.store.current();
-            let (send_res, recv_res) = tokio::join!(
-                send_bundle_stream(&conn, our_bundle.raw_bytes()),
-                recv_bundle_stream(&conn)
-            );
-
-            let received_ok = match recv_res {
-                Ok(peer_bytes) => {
-                    self.ingest_peer_bundle_async(peer_id, peer_bytes).await;
-                    true
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        remote = %peer_id.fmt_short(),
-                        %err,
-                        "failed reading bundle reply on outbound sync"
-                    );
-                    false
-                }
-            };
-            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
-            if received_ok {
-                conn.close(CODE_SYNC_DONE, b"bundle sync done");
-            } else {
-                conn.close(CODE_SYNC_FAILED, b"bundle sync failed");
-            }
-            send_res
-        };
-
-        tokio::select! {
-            biased;
-            () = self.cancel.cancelled() => Ok(()),
-            timed = tokio::time::timeout(SYNC_TOTAL_TIMEOUT, exchange) => {
-                timed.context("timed out during bundle sync")?
-            }
         }
     }
 }

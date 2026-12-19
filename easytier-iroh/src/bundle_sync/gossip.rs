@@ -5,19 +5,30 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Context as _;
 use iroh::EndpointId;
 use tokio_util::sync::CancellationToken;
 
-use super::{BundleRuntime, watcher::disk_watch_loop};
-use crate::bundle::ApplyOutcome;
+use super::{
+    BundleRuntime,
+    kademlia::{
+        FORCED_RANDOM_PEERS, KADEMLIA_BUCKET_K, PERIODIC_RANDOM_PEERS, select_gossip_targets,
+    },
+    watcher::disk_watch_loop,
+    wire::{
+        CODE_SYNC_DONE, CODE_SYNC_FAILED, SYNC_TOTAL_TIMEOUT, recv_bundle_stream,
+        send_bundle_stream,
+    },
+};
+use crate::{BUNDLE_ALPN, bundle::ApplyOutcome};
 
 const PERIODIC_GOSSIP_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_PEER_BACKOFF: Duration = Duration::from_secs(120);
 
 impl BundleRuntime {
-    /// Concurrently gossips the active signed bundle to all allowed peers
-    /// with per-peer deduplication, exponential backoff for unreachable peers,
-    /// and bounded concurrency.
+    /// Concurrently gossips the active signed bundle to a Kademlia XOR-bucket
+    /// $O(\log N)$ subset of allowed peers (plus random anti-entropy peers) with
+    /// per-peer deduplication, backoff-aware failover, and bounded concurrency.
     pub fn spawn_gossip_to_peers(self: &Arc<Self>) {
         self.spawn_gossip_inner(true);
     }
@@ -27,16 +38,24 @@ impl BundleRuntime {
             return;
         }
         let now = Instant::now();
-        let peers: Vec<EndpointId> = self.iroh.allowlist().snapshot().into_iter().collect();
+        let candidates: Vec<EndpointId> = self.iroh.allowlist().snapshot().into_iter().collect();
+        let random_extra = if force {
+            FORCED_RANDOM_PEERS
+        } else {
+            PERIODIC_RANDOM_PEERS
+        };
+        let peers = {
+            let backoff = self.peer_backoff.lock().unwrap_or_else(|e| e.into_inner());
+            select_gossip_targets(
+                self.local_id,
+                &candidates,
+                KADEMLIA_BUCKET_K,
+                random_extra,
+                force,
+                |peer_id| backoff.get(peer_id).is_some_and(|&(_, next)| now < next),
+            )
+        };
         for peer_id in peers {
-            if !force {
-                let backoff = self.peer_backoff.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(&(_, next_try)) = backoff.get(&peer_id)
-                    && now < next_try
-                {
-                    continue;
-                }
-            }
             let inserted = self
                 .outbound_peers
                 .lock()
@@ -233,6 +252,66 @@ impl BundleRuntime {
                     %err,
                     "rejected invalid or forged bundle from peer"
                 );
+            }
+        }
+    }
+
+    /// Pushes our current signed bundle to `peer_id` over `irohnet/bundle/1`
+    /// and applies any newer bundle the peer replies with.
+    pub async fn sync_with_peer(self: &Arc<Self>, peer_id: EndpointId) -> anyhow::Result<()> {
+        if peer_id == self.local_id
+            || self.sibling_ids.contains(&peer_id)
+            || !self.iroh.allowlist().is_allowed(&peer_id)
+        {
+            return Ok(());
+        }
+        let exchange = async {
+            let conn = self
+                .iroh
+                .endpoint()
+                .connect(peer_id, BUNDLE_ALPN)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to connect for bundle sync to {}",
+                        peer_id.fmt_short()
+                    )
+                })?;
+
+            let our_bundle = self.store.current();
+            let (send_res, recv_res) = tokio::join!(
+                send_bundle_stream(&conn, our_bundle.raw_bytes()),
+                recv_bundle_stream(&conn)
+            );
+
+            let received_ok = match recv_res {
+                Ok(peer_bytes) => {
+                    self.ingest_peer_bundle_async(peer_id, peer_bytes).await;
+                    true
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        remote = %peer_id.fmt_short(),
+                        %err,
+                        "failed reading bundle reply on outbound sync"
+                    );
+                    false
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            if received_ok {
+                conn.close(CODE_SYNC_DONE, b"bundle sync done");
+            } else {
+                conn.close(CODE_SYNC_FAILED, b"bundle sync failed");
+            }
+            send_res
+        };
+
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Ok(()),
+            timed = tokio::time::timeout(SYNC_TOTAL_TIMEOUT, exchange) => {
+                timed.context("timed out during bundle sync")?
             }
         }
     }
