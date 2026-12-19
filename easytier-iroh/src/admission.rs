@@ -7,13 +7,18 @@
 
 use std::{
     collections::HashSet,
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use iroh::{
     EndpointAddr, EndpointId,
     endpoint::{AfterHandshakeOutcome, BeforeConnectOutcome, Connection, EndpointHooks, VarInt},
 };
+
+use crate::BUNDLE_ALPN;
 
 /// Application close code sent when `after_handshake` rejects an unlisted peer.
 pub const CODE_PEER_NOT_ALLOWED: VarInt = VarInt::from_u32(0x1001);
@@ -27,6 +32,7 @@ const REASON_PEER_NOT_ALLOWED: &[u8] = b"peer not allowed";
 #[derive(Debug, Clone, Default)]
 pub struct PeerAllowlist {
     allowed: Arc<RwLock<HashSet<EndpointId>>>,
+    allow_provisional_bundle: Arc<AtomicBool>,
 }
 
 impl PeerAllowlist {
@@ -35,7 +41,22 @@ impl PeerAllowlist {
     pub fn new(allowed: impl IntoIterator<Item = EndpointId>) -> Self {
         Self {
             allowed: Arc::new(RwLock::new(allowed.into_iter().collect())),
+            allow_provisional_bundle: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Enables or disables provisional inbound QUIC handshakes on
+    /// [`BUNDLE_ALPN`] for unlisted peers so newly enrolled devices can present
+    /// an admin-signed newer bundle to bootstrap themselves into the mesh.
+    /// Data-plane [`PEER_ALPN`](crate::PEER_ALPN) connections and all outbound
+    /// dials remain strictly allowlist-gated.
+    pub fn set_allow_provisional_bundle(&self, enabled: bool) {
+        self.allow_provisional_bundle
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn allows_provisional_bundle(&self) -> bool {
+        self.allow_provisional_bundle.load(Ordering::Acquire)
     }
 
     /// Returns `true` if `id` is currently admitted.
@@ -81,6 +102,12 @@ impl EndpointHooks for PeerAllowlist {
     async fn after_handshake(&self, conn: &Connection) -> AfterHandshakeOutcome {
         let remote = conn.remote_id();
         if self.is_allowed(&remote) {
+            AfterHandshakeOutcome::Accept
+        } else if self.allows_provisional_bundle() && conn.alpn() == BUNDLE_ALPN {
+            tracing::debug!(
+                remote = %remote.fmt_short(),
+                "admitting provisional unlisted peer on bundle sync ALPN for signed-bundle verification"
+            );
             AfterHandshakeOutcome::Accept
         } else {
             tracing::warn!(
@@ -215,5 +242,93 @@ mod tests {
         server.close().await;
         allowed_client.close().await;
         denied_client.close().await;
+    }
+
+    #[tokio::test]
+    async fn provisional_bundle_alpn_admits_unlisted_only_on_bundle_alpn() {
+        let allowlist = PeerAllowlist::default();
+        allowlist.set_allow_provisional_bundle(true);
+
+        let unlisted = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+
+        // Outbound before_connect must still reject unlisted peers even on BUNDLE_ALPN.
+        assert!(matches!(
+            allowlist
+                .before_connect(&EndpointAddr::new(unlisted.id()), BUNDLE_ALPN)
+                .await,
+            BeforeConnectOutcome::Reject
+        ));
+
+        let server = Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .alpns(vec![PEER_ALPN.to_vec(), BUNDLE_ALPN.to_vec()])
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .unwrap()
+            .hooks(allowlist)
+            .bind()
+            .await
+            .unwrap();
+        let server_addr = EndpointAddr::new(server.id())
+            .with_ip_addr(server.bound_sockets().into_iter().next().unwrap());
+
+        let accept_task = tokio::spawn({
+            let server = server.clone();
+            async move {
+                loop {
+                    let incoming = server.accept().await?;
+                    if let Ok(conn) = incoming.await {
+                        return Some(conn);
+                    }
+                }
+            }
+        });
+
+        // Data-plane PEER_ALPN must still reject unlisted peer with CODE_PEER_NOT_ALLOWED.
+        let peer_res = tokio::time::timeout(
+            Duration::from_secs(5),
+            unlisted.connect(server_addr.clone(), PEER_ALPN),
+        )
+        .await
+        .unwrap();
+        if let Ok(conn) = peer_res {
+            let err = tokio::time::timeout(Duration::from_secs(5), conn.closed())
+                .await
+                .unwrap();
+            assert!(matches!(
+                err,
+                iroh::endpoint::ConnectionError::ApplicationClosed(ref f)
+                    if f.error_code == CODE_PEER_NOT_ALLOWED
+            ));
+        }
+
+        // Provisional BUNDLE_ALPN must admit the unlisted peer for signed-bundle verification.
+        let bundle_conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            unlisted.connect(server_addr, BUNDLE_ALPN),
+        )
+        .await
+        .unwrap()
+        .expect("provisional BUNDLE_ALPN connect should be admitted");
+        let server_conn = tokio::time::timeout(Duration::from_secs(5), accept_task)
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("server should yield provisional bundle connection");
+        assert_eq!(server_conn.alpn(), BUNDLE_ALPN);
+        assert_eq!(server_conn.remote_id(), unlisted.id());
+        drop(bundle_conn);
+
+        server.close().await;
+        unlisted.close().await;
     }
 }

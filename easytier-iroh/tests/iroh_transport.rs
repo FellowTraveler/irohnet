@@ -1387,3 +1387,323 @@ async fn lazy_tunnel_dials_on_first_packet_replays_burst_and_reaps_idle() {
     iroh_b.close().await;
     iroh_a.close().await;
 }
+
+async fn push_raw_provisional_bundle(
+    client_ep: &Endpoint,
+    server_addr: iroh::EndpointAddr,
+    bundle_bytes: &[u8],
+) -> iroh::endpoint::ConnectionError {
+    let conn = client_ep
+        .connect(server_addr, BUNDLE_ALPN)
+        .await
+        .expect("provisional BUNDLE_ALPN connect should succeed");
+    let mut send = conn.open_uni().await.unwrap();
+    let len_buf = (bundle_bytes.len() as u32).to_be_bytes();
+    let _ = send.write_all(&len_buf).await;
+    let _ = send.write_all(bundle_bytes).await;
+    let _ = send.finish();
+    // Server must NOT leak its bundle to an unauthenticated/rejected provisional peer.
+    let recv_probe = tokio::time::timeout(Duration::from_millis(150), conn.accept_uni()).await;
+    assert!(
+        !matches!(recv_probe, Ok(Ok(_))),
+        "server leaked an outbound bundle stream to an unverified provisional peer!"
+    );
+    tokio::time::timeout(Duration::from_secs(5), conn.closed())
+        .await
+        .expect("rejected provisional connection did not close")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn newly_invited_peer_self_bootstraps_via_provisional_bundle_and_forgers_are_rejected() {
+    use easytier_iroh::bundle_sync::attach_instance_dial_sync;
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin = SecretKey::generate();
+    let rogue_admin = SecretKey::generate();
+    let key_a = load_or_create_and_lock(&dir.path().join("a.key")).unwrap();
+    let key_b = load_or_create_and_lock(&dir.path().join("b.key")).unwrap();
+    let key_c = load_or_create_and_lock(&dir.path().join("c.key")).unwrap();
+    let (id_a, id_b, id_c) = (
+        key_a.endpoint_id(),
+        key_b.endpoint_id(),
+        key_c.endpoint_id(),
+    );
+
+    let make_bundle = |serial: u64,
+                       signer: &SecretKey,
+                       addr_a: Option<std::net::SocketAddr>,
+                       addr_b: Option<std::net::SocketAddr>,
+                       addr_c: Option<std::net::SocketAddr>,
+                       include_c: bool| {
+        let mut devices = vec![
+            BundleDevice {
+                name: "node-a".to_owned(),
+                endpoint_id: id_a,
+                ipv4: "10.77.12.1".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: addr_a.into_iter().collect(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "node-b".to_owned(),
+                endpoint_id: id_b,
+                ipv4: "10.77.12.2".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: addr_b.into_iter().collect(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+        ];
+        if include_c {
+            devices.push(BundleDevice {
+                name: "node-c".to_owned(),
+                endpoint_id: id_c,
+                ipv4: "10.77.12.3".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: addr_c.into_iter().collect(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            });
+        }
+        let payload = BundlePayload {
+            version: BUNDLE_FORMAT_VERSION,
+            serial,
+            network_name: DEFAULT_NETWORK_NAME.to_owned(),
+            subnet: "10.77.0.0/16".parse().unwrap(),
+            relay_urls: Vec::new(),
+            devices,
+            policy: PolicySpec {
+                rules: vec![PolicyRuleSpec {
+                    src: vec!["*".to_owned()],
+                    dst: vec!["*".to_owned()],
+                    proto: PolicyProto::Icmp,
+                    ports: Vec::new(),
+                }],
+            },
+        };
+        SignedBundle::sign(&payload, signer).unwrap()
+    };
+
+    // A and B start on serial 1 (completely unaware of C).
+    let b1 = make_bundle(1, &admin, None, None, None, false);
+    let path_a = dir.path().join("a.signed");
+    let path_b = dir.path().join("b.signed");
+    std::fs::write(&path_a, b1.raw_bytes()).unwrap();
+    std::fs::write(&path_b, b1.raw_bytes()).unwrap();
+    let store_a = Arc::new(BundleStore::load(admin.public(), path_a.clone(), None).unwrap());
+    let store_b = Arc::new(BundleStore::load(admin.public(), path_b.clone(), None).unwrap());
+
+    let mk_cfg = |key_file: &str, bundle_path: std::path::PathBuf| NodeConfig {
+        hostname: String::new(),
+        virtual_ipv4: None,
+        key_path: dir.path().join(key_file),
+        extra_key_paths: Vec::new(),
+        admin_pubkey: Some(admin.public()),
+        bundle_path: Some(bundle_path),
+        serial_state_path: None,
+        network_name: DEFAULT_NETWORK_NAME.to_owned(),
+        mtu: DEFAULT_MESH_MTU,
+        no_tun: true,
+        dev_name: None,
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        relay_urls: Vec::new(),
+        relay_only: false,
+        require_relay_v3: false,
+        relay_auth_token: None,
+        mdns: MdnsMode::Off,
+        exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: None,
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
+        status_socket_path: None,
+        tunnel_mode: TunnelPoolMode::Auto,
+        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
+        peers: Vec::new(),
+    };
+
+    let cfg_a = mk_cfg("a.key", path_a);
+    let cfg_b = mk_cfg("b.key", path_b);
+    let res_a = cfg_a.resolve_with_bundle(id_a, &b1).unwrap();
+    let res_b = cfg_b.resolve_with_bundle(id_b, &b1).unwrap();
+
+    let iroh_a =
+        IrohEndpoint::bind(cfg_a.to_bundle_endpoint_config(key_a.secret_key().clone(), &res_a))
+            .await
+            .unwrap();
+    let iroh_b =
+        IrohEndpoint::bind(cfg_b.to_bundle_endpoint_config(key_b.secret_key().clone(), &res_b))
+            .await
+            .unwrap();
+    let addr_a = iroh_a.endpoint().addr().ip_addrs().next().copied().unwrap();
+    let addr_b = iroh_b.endpoint().addr().ip_addrs().next().copied().unwrap();
+    iroh_a.set_peer_addrs(id_b, &[addr_b]);
+    iroh_b.set_peer_addrs(id_a, &[addr_a]);
+
+    let pol1 = Arc::new(CompiledPolicy::compile(b1.payload()).unwrap());
+    let rt_a = BundleRuntime::new(
+        id_a,
+        iroh_a.clone(),
+        store_a.clone(),
+        Arc::new(MeshGuard::new(id_a, pol1.clone())),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_a.allowlist().clone(),
+        )),
+    );
+    let rt_b = BundleRuntime::new(
+        id_b,
+        iroh_b.clone(),
+        store_b.clone(),
+        Arc::new(MeshGuard::new(id_b, pol1)),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_b.allowlist().clone(),
+        )),
+    );
+
+    let inst_a = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(&iroh_a, rt_a.clone()))
+        .create(cfg_a.to_bundle_easytier_config(id_a, &res_a).unwrap(), ())
+        .unwrap();
+    let inst_b = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(&iroh_b, rt_b.clone()))
+        .create(cfg_b.to_bundle_easytier_config(id_b, &res_b).unwrap(), ())
+        .unwrap();
+    attach_instance_dial_sync(&rt_a, &inst_a);
+    attach_instance_dial_sync(&rt_b, &inst_b);
+
+    inst_a.start().await.unwrap();
+    inst_b.start().await.unwrap();
+
+    // Wait for A <-> B to peer on serial 1.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if rt_a
+                .registry()
+                .live_connections()
+                .iter()
+                .any(|(p, _)| *p == id_b)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A and B did not peer on serial 1");
+
+    let target_a = iroh::EndpointAddr::new(id_a).with_ip_addr(addr_a);
+    let mk_outsider = || async {
+        Endpoint::builder(presets::Minimal)
+            .secret_key(SecretKey::generate())
+            .relay_mode(RelayMode::Disabled)
+            .clear_ip_transports()
+            .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    };
+
+    // 1. Forged bundle (wrong admin key) is rejected with CODE_PEER_NOT_ALLOWED & zero leak.
+    let forger = mk_outsider().await;
+    let forged_b2 = make_bundle(2, &rogue_admin, Some(addr_a), Some(addr_b), None, true);
+    let close_forged =
+        push_raw_provisional_bundle(&forger, target_a.clone(), forged_b2.raw_bytes()).await;
+    assert!(matches!(
+        close_forged,
+        iroh::endpoint::ConnectionError::ApplicationClosed(ref f)
+            if f.error_code == CODE_PEER_NOT_ALLOWED
+    ));
+    assert_eq!(store_a.current().serial(), 1);
+    forger.close().await;
+
+    // 2. Valid admin-signed serial 2 bundle presented by an UNLISTED outsider (not C!) is rejected.
+    let b2_for_c = make_bundle(2, &admin, Some(addr_a), Some(addr_b), None, true);
+    let impostor = mk_outsider().await;
+    let close_impostor =
+        push_raw_provisional_bundle(&impostor, target_a.clone(), b2_for_c.raw_bytes()).await;
+    assert!(matches!(
+        close_impostor,
+        iroh::endpoint::ConnectionError::ApplicationClosed(ref f)
+            if f.error_code == CODE_PEER_NOT_ALLOWED
+    ));
+    assert_eq!(store_a.current().serial(), 1);
+    impostor.close().await;
+
+    // 3. Stale serial 1 bundle presented by an unlisted peer is rejected.
+    let stale_peer = mk_outsider().await;
+    let close_stale = push_raw_provisional_bundle(&stale_peer, target_a, b1.raw_bytes()).await;
+    assert!(matches!(
+        close_stale,
+        iroh::endpoint::ConnectionError::ApplicationClosed(ref f)
+            if f.error_code == CODE_PEER_NOT_ALLOWED
+    ));
+    assert_eq!(store_a.current().serial(), 1);
+    stale_peer.close().await;
+
+    // 4. Now newly enrolled C boots ONLY with its own copy of serial 2 (NEVER copied to A or B!).
+    let path_c = dir.path().join("c.signed");
+    std::fs::write(&path_c, b2_for_c.raw_bytes()).unwrap();
+    let store_c = Arc::new(BundleStore::load(admin.public(), path_c.clone(), None).unwrap());
+    let cfg_c = mk_cfg("c.key", path_c);
+    let res_c = cfg_c.resolve_with_bundle(id_c, &b2_for_c).unwrap();
+    let iroh_c =
+        IrohEndpoint::bind(cfg_c.to_bundle_endpoint_config(key_c.secret_key().clone(), &res_c))
+            .await
+            .unwrap();
+    iroh_c.set_peer_addrs(id_a, &[addr_a]);
+    iroh_c.set_peer_addrs(id_b, &[addr_b]);
+
+    let pol2 = Arc::new(CompiledPolicy::compile(b2_for_c.payload()).unwrap());
+    let rt_c = BundleRuntime::new(
+        id_c,
+        iroh_c.clone(),
+        store_c,
+        Arc::new(MeshGuard::new(id_c, pol2)),
+        Arc::new(ConnectionRegistry::with_allowlist(
+            iroh_c.allowlist().clone(),
+        )),
+    );
+    let inst_c = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(&iroh_c, rt_c.clone()))
+        .create(cfg_c.to_bundle_easytier_config(id_c, &res_c).unwrap(), ())
+        .unwrap();
+    attach_instance_dial_sync(&rt_c, &inst_c);
+    inst_c.start().await.unwrap();
+
+    // C self-introduces over irohnet/bundle/1 to A; A verifies, admits C, and gossips serial 2 to B!
+    rt_c.sync_with_peer(id_a).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let a_ok = store_a.current().serial() == 2
+                && rt_a
+                    .registry()
+                    .live_connections()
+                    .iter()
+                    .any(|(p, _)| *p == id_c);
+            let b_ok = store_b.current().serial() == 2
+                && rt_b
+                    .registry()
+                    .live_connections()
+                    .iter()
+                    .any(|(p, _)| *p == id_c);
+            if a_ok && b_ok {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("newly invited peer C did not self-bootstrap into A and B automatically");
+
+    inst_c.stop().await;
+    inst_b.stop().await;
+    inst_a.stop().await;
+    iroh_c.close().await;
+    iroh_b.close().await;
+    iroh_a.close().await;
+}

@@ -158,6 +158,13 @@ impl IrohEndpoint {
                 .map(|peer| peer.id)
                 .filter(|id| *id != local_id),
         );
+        if config
+            .extra_alpns
+            .iter()
+            .any(|a| a.as_slice() == crate::BUNDLE_ALPN)
+        {
+            allowlist.set_allow_provisional_bundle(true);
+        }
 
         let lookup = MemoryLookup::new();
         let mut initial_peers = HashSet::new();

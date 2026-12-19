@@ -11,6 +11,7 @@ mod gossip;
 mod kademlia;
 mod lazy_dial;
 mod packet_queue;
+mod provisional;
 mod watcher;
 mod wire;
 
@@ -29,6 +30,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use self::dial_sync::DialSyncSlot;
+use self::provisional::ProvisionalGate;
 use self::wire::{
     CODE_SYNC_BUSY, CODE_SYNC_DONE, CODE_SYNC_FAILED, SYNC_TOTAL_TIMEOUT, recv_bundle_stream,
     send_bundle_stream,
@@ -67,6 +69,7 @@ pub struct BundleRuntime {
     pub(super) sibling_ids: HashSet<EndpointId>,
     pub(super) cohosted: Mutex<Vec<Weak<BundleRuntime>>>,
     dial_sync: DialSyncSlot,
+    provisional: ProvisionalGate,
     pub(super) cancel: CancellationToken,
 }
 
@@ -126,6 +129,7 @@ impl BundleRuntime {
             sibling_ids,
             cohosted: Mutex::new(Vec::new()),
             dial_sync: DialSyncSlot::default(),
+            provisional: ProvisionalGate::default(),
             cancel: CancellationToken::new(),
         })
     }
@@ -193,6 +197,7 @@ impl BundleRuntime {
         let local_present = payload.device_by_id(&self.local_id).is_some();
 
         if !local_present {
+            self.iroh.allowlist().set_allow_provisional_bundle(false);
             self.iroh.allowlist().replace(std::iter::empty());
             self.iroh.sync_peers(&payload.relay_urls, &[]);
             self.dial_sync.notify(&HashSet::new());
@@ -258,12 +263,13 @@ impl BundleRuntime {
         Ok(())
     }
 
-    /// Handles an incoming `irohnet/bundle/1` connection from an allowed peer.
-    /// Bounded globally and per-peer to prevent concurrent sync DoS.
+    /// Handles an incoming `irohnet/bundle/1` connection from an allowed member
+    /// or (when enabled) a provisional newly enrolled device presenting a newer
+    /// admin-signed bundle.
     pub async fn handle_incoming(self: Arc<Self>, conn: Connection) {
         let remote = conn.remote_id();
         if !self.iroh.allowlist().is_allowed(&remote) {
-            conn.close(CODE_SYNC_BUSY, b"peer not allowed");
+            self.handle_provisional_incoming(conn).await;
             return;
         }
         let Ok(_permit) = self.incoming_sem.clone().try_acquire_owned() else {
