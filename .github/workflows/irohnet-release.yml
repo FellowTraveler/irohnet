@@ -1,0 +1,272 @@
+name: irohnet Release
+
+on:
+  push:
+    tags:
+      - "irohnet-v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (SemVer, e.g. 0.1.0; must match easytier-iroh/Cargo.toml)"
+        type: string
+        required: true
+      publish:
+        description: "Publish GitHub Release (leave false for a build & RPM verification dry run)"
+        type: boolean
+        default: false
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate-version:
+    name: Validate version & run gate
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify release version matches easytier-iroh/Cargo.toml
+        id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${{ github.ref_name }}"
+            VERSION="${TAG#irohnet-v}"
+          else
+            VERSION="${{ inputs.version }}"
+            TAG="irohnet-v${VERSION}"
+          fi
+          CARGO_VER=$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' easytier-iroh/Cargo.toml)
+          if [[ "$VERSION" != "$CARGO_VER" ]]; then
+            echo "error: release version '$VERSION' does not match easytier-iroh/Cargo.toml '$CARGO_VER'" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag $TAG (version $VERSION)"
+      - name: Install Linux build dependencies (mold, protoc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
+      - uses: dtolnay/rust-toolchain@1.95
+      - name: Ensure rustfmt and clippy components
+        run: rustup component add rustfmt clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format, clippy & test (easytier-iroh)
+        run: |
+          cargo fmt -p easytier-iroh -- --check
+          cargo clippy --locked -p easytier-iroh --all-targets --no-deps -- -D warnings
+          cargo test --locked -p easytier-iroh
+
+  build-linux-and-rpm:
+    name: Linux & Fedora RPM (${{ matrix.arch }})
+    needs: validate-version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - arch: aarch64
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux build dependencies (mold, protoc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary (${{ matrix.target }})
+        run: |
+          cargo build --locked --release -p easytier-iroh --bin irohnet
+          strip target/release/irohnet
+          ./target/release/irohnet --version
+      - name: Package Linux tarball
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          STAGE=$(mktemp -d)
+          PKG_DIR="$STAGE/irohnet-${VERSION}-${TARGET}"
+          mkdir -p "$PKG_DIR/deploy/linux"
+          cp target/release/irohnet "$PKG_DIR/"
+          cp LICENSE README.md docs/OPERATIONS.md "$PKG_DIR/"
+          cp deploy/linux/irohnet.service deploy/linux/irohnet@.service \
+             deploy/linux/install-linux.sh deploy/linux/uninstall-linux.sh \
+             "$PKG_DIR/deploy/linux/"
+          tar -C "$STAGE" -czf "dist/irohnet-${VERSION}-${TARGET}.tar.gz" "irohnet-${VERSION}-${TARGET}"
+          rm -rf "$STAGE"
+      - name: Build Fedora RPM (${{ matrix.arch }})
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -e IROHNET_BIN=/work/target/release/irohnet \
+            -e IROHNET_VERSION="$VERSION" \
+            -e OUT_DIR=/work/dist \
+            fedora:44 bash -euo pipefail -c '
+              dnf install -y --setopt=install_weak_deps=False rpm-build systemd-rpm-macros
+              /work/deploy/linux/rpm/build-rpm.sh
+            '
+      - name: Verify RPM installation on Fedora 44 and Fedora 45
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          for fc in 44 45; do
+            echo "=== Testing RPM install on fedora:${fc} (${{ matrix.arch }}) ==="
+            docker run --rm -v "$PWD/dist:/dist:ro" "fedora:${fc}" bash -euo pipefail -c '
+              dnf install -y /dist/irohnet-*.rpm
+              test -x /usr/bin/irohnet
+              test -L /usr/bin/meshctl
+              /usr/bin/irohnet --version | grep -q "'"$VERSION"'"
+              /usr/bin/meshctl --version | grep -q "'"$VERSION"'"
+              id irohnet
+              grep -q "^ExecStart=/usr/bin/irohnet " /usr/lib/systemd/system/irohnet.service
+              grep -q "^ExecStart=/usr/bin/irohnet " /usr/lib/systemd/system/irohnet@.service
+              test -f /usr/lib/sysusers.d/irohnet.conf
+              stat -c "%a %U:%G" /etc/irohnet | grep -q "^750 root:irohnet$"
+              stat -c "%a %U:%G" /var/lib/irohnet | grep -q "^750 irohnet:irohnet$"
+            '
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: dist/*
+
+  build-macos:
+    name: macOS (${{ matrix.target }})
+    needs: validate-version
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install protoc
+        run: brew install protobuf
+      - uses: dtolnay/rust-toolchain@1.95
+      - name: Add Rust target (${{ matrix.target }})
+        run: rustup target add ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary (${{ matrix.target }})
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }} -p easytier-iroh --bin irohnet
+          strip -x "target/${{ matrix.target }}/release/irohnet"
+      - name: Package macOS tarball
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          STAGE=$(mktemp -d)
+          PKG_DIR="$STAGE/irohnet-${VERSION}-${TARGET}"
+          mkdir -p "$PKG_DIR/deploy/macos"
+          cp "target/${TARGET}/release/irohnet" "$PKG_DIR/"
+          cp LICENSE README.md docs/OPERATIONS.md "$PKG_DIR/"
+          cp deploy/macos/* "$PKG_DIR/deploy/macos/"
+          tar -C "$STAGE" -czf "dist/irohnet-${VERSION}-${TARGET}.tar.gz" "irohnet-${VERSION}-${TARGET}"
+          rm -rf "$STAGE"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-${{ matrix.target }}
+          path: dist/*
+
+  build-windows:
+    name: Windows (x86_64-pc-windows-msvc)
+    needs: validate-version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install protoc
+        shell: pwsh
+        run: choco install protoc -y --no-progress
+      - uses: dtolnay/rust-toolchain@1.95
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary (windows-x86_64)
+        shell: pwsh
+        run: cargo build --locked --release -p easytier-iroh --bin irohnet
+      - name: Package Windows zip
+        shell: pwsh
+        env:
+          VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          $target = "x86_64-pc-windows-msvc"
+          $stage = Join-Path $env:RUNNER_TEMP "irohnet-$($env:VERSION)-$target"
+          New-Item -ItemType Directory -Force -Path "$stage\deploy\windows" | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Copy-Item "target\release\irohnet.exe" "$stage\"
+          Copy-Item "LICENSE", "README.md", "docs\WINDOWS.md" "$stage\"
+          Copy-Item "deploy\windows\*" "$stage\deploy\windows\"
+          Compress-Archive -Path $stage -DestinationPath "dist\irohnet-$($env:VERSION)-$target.zip" -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x86_64
+          path: dist/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - validate-version
+      - build-linux-and-rpm
+      - build-macos
+      - build-windows
+    if: github.event_name == 'push' || inputs.publish == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate-version.outputs.tag }}
+          VERSION: ${{ needs.validate-version.outputs.version }}
+        run: |
+          NOTES=$(cat <<EOF
+          ## irohnet ${VERSION}
+
+          ### One-step Fedora 44 / 45 RPM install & upgrade
+          \`\`\`sh
+          sudo dnf install -y "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/irohnet-${VERSION}-1.\$(uname -m).rpm"
+          \`\`\`
+          Installs \`/usr/bin/irohnet\` (\`/usr/bin/meshctl\` symlink), \`/usr/lib/systemd/system/irohnet{,@}.service\`, and the \`irohnet\` system account via \`/usr/lib/sysusers.d/irohnet.conf\`.
+
+          ### Bootstrap a new server in 3 commands
+          \`\`\`sh
+          sudo dnf install -y "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/irohnet-${VERSION}-1.\$(uname -m).rpm"
+          printf '%s\n' "\$INVITE_URI" | sudo irohnet join --system irohnet --psk-file "\$PSK_FILE" -
+          sudo systemctl enable --now irohnet
+          \`\`\`
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            gh release create "$TAG" release-assets/* \
+              --title "irohnet ${VERSION}" \
+              --notes "$NOTES" \
+              --generate-notes
+          fi

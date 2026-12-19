@@ -41,6 +41,7 @@ jobs:
           bash -n deploy/macos/uninstall-macos.sh
           bash -n deploy/linux/install-linux.sh
           bash -n deploy/linux/uninstall-linux.sh
+          bash -n deploy/linux/rpm/build-rpm.sh
           bash -n deploy/relay/install-relay.sh
           bash -n scripts/upstream-sync.sh
           shellcheck \
@@ -48,6 +49,7 @@ jobs:
             deploy/macos/uninstall-macos.sh \
             deploy/linux/install-linux.sh \
             deploy/linux/uninstall-linux.sh \
+            deploy/linux/rpm/build-rpm.sh \
             deploy/relay/install-relay.sh \
             scripts/upstream-sync.sh
           python3 -m py_compile scripts/audit-irohnet.py
