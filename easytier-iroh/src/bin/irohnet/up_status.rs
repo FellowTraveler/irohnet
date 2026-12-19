@@ -80,6 +80,11 @@ pub(crate) fn build_bundle_status_provider(
             Vec::new()
         };
         let exit_node = local_dev.is_some_and(|d| d.exit_node);
+        let policy_peers = primary
+            .runtime
+            .guard()
+            .policy()
+            .policy_peers(primary.local_id);
         let peers = payload
             .devices
             .iter()
@@ -95,7 +100,11 @@ pub(crate) fn build_bundle_status_provider(
                     endpoint_id: d.endpoint_id.to_string(),
                     ipv4: Some(d.ipv4.to_string()),
                     connected: false,
-                    path: "disconnected".to_owned(),
+                    path: if policy_peers.contains(&d.endpoint_id) {
+                        "disconnected".to_owned()
+                    } else {
+                        "policy-isolated".to_owned()
+                    },
                     remote_addr: None,
                     max_datagram: None,
                 },

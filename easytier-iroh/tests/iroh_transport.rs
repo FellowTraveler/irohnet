@@ -856,3 +856,273 @@ async fn cohosted_multi_key_identities_share_factory_and_propagate_bundles() {
     iroh_2.close().await;
     iroh_1.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn policy_scoped_peering_and_dynamic_bundle_reload() {
+    use easytier_iroh::bundle_sync::attach_instance_dial_sync;
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin = SecretKey::generate();
+    let key_a = load_or_create_and_lock(&dir.path().join("a.key")).unwrap();
+    let key_b = load_or_create_and_lock(&dir.path().join("b.key")).unwrap();
+    let key_c = load_or_create_and_lock(&dir.path().join("c.key")).unwrap();
+    let (id_a, id_b, id_c) = (
+        key_a.endpoint_id(),
+        key_b.endpoint_id(),
+        key_c.endpoint_id(),
+    );
+
+    let make_bundle = |serial: u64,
+                       addr_a: Option<std::net::SocketAddr>,
+                       addr_b: Option<std::net::SocketAddr>,
+                       addr_c: Option<std::net::SocketAddr>,
+                       allow_c: bool| {
+        let mut rules = vec![PolicyRuleSpec {
+            src: vec!["device:node-a".to_owned()],
+            dst: vec!["device:node-b".to_owned()],
+            proto: PolicyProto::Icmp,
+            ports: Vec::new(),
+        }];
+        if allow_c {
+            rules.push(PolicyRuleSpec {
+                src: vec!["device:node-a".to_owned()],
+                dst: vec!["device:node-c".to_owned()],
+                proto: PolicyProto::Icmp,
+                ports: Vec::new(),
+            });
+        }
+        let payload = BundlePayload {
+            version: BUNDLE_FORMAT_VERSION,
+            serial,
+            network_name: DEFAULT_NETWORK_NAME.to_owned(),
+            subnet: "10.77.0.0/16".parse().unwrap(),
+            relay_urls: Vec::new(),
+            devices: vec![
+                BundleDevice {
+                    name: "node-a".to_owned(),
+                    endpoint_id: id_a,
+                    ipv4: "10.77.9.1".parse().unwrap(),
+                    tags: Vec::new(),
+                    direct_addrs: addr_a.into_iter().collect(),
+                    advertise_routes: Vec::new(),
+                    exit_node: false,
+                },
+                BundleDevice {
+                    name: "node-b".to_owned(),
+                    endpoint_id: id_b,
+                    ipv4: "10.77.9.2".parse().unwrap(),
+                    tags: Vec::new(),
+                    direct_addrs: addr_b.into_iter().collect(),
+                    advertise_routes: Vec::new(),
+                    exit_node: false,
+                },
+                BundleDevice {
+                    name: "node-c".to_owned(),
+                    endpoint_id: id_c,
+                    ipv4: "10.77.9.3".parse().unwrap(),
+                    tags: Vec::new(),
+                    direct_addrs: addr_c.into_iter().collect(),
+                    advertise_routes: Vec::new(),
+                    exit_node: false,
+                },
+            ],
+            policy: PolicySpec { rules },
+        };
+        SignedBundle::sign(&payload, &admin).unwrap()
+    };
+
+    let b1 = make_bundle(1, None, None, None, false);
+    let path_a = dir.path().join("a.signed");
+    let path_b = dir.path().join("b.signed");
+    let path_c = dir.path().join("c.signed");
+    std::fs::write(&path_a, b1.raw_bytes()).unwrap();
+    std::fs::write(&path_b, b1.raw_bytes()).unwrap();
+    std::fs::write(&path_c, b1.raw_bytes()).unwrap();
+
+    let store_a = Arc::new(BundleStore::load(admin.public(), path_a.clone(), None).unwrap());
+    let store_b = Arc::new(BundleStore::load(admin.public(), path_b.clone(), None).unwrap());
+    let store_c = Arc::new(BundleStore::load(admin.public(), path_c.clone(), None).unwrap());
+
+    let mk_cfg = |key_file: &str, bundle_path: std::path::PathBuf| NodeConfig {
+        hostname: String::new(),
+        virtual_ipv4: None,
+        key_path: dir.path().join(key_file),
+        extra_key_paths: Vec::new(),
+        admin_pubkey: Some(admin.public()),
+        bundle_path: Some(bundle_path),
+        serial_state_path: None,
+        network_name: DEFAULT_NETWORK_NAME.to_owned(),
+        mtu: DEFAULT_MESH_MTU,
+        no_tun: true,
+        dev_name: None,
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        relay_urls: Vec::new(),
+        relay_only: false,
+        require_relay_v3: false,
+        relay_auth_token: None,
+        mdns: MdnsMode::Off,
+        exclude_cidrs: Vec::new(),
+        dns_listen_addr: None,
+        dns_tld: None,
+        accept_routes: true,
+        use_exit_node: None,
+        exit_routes: Vec::new(),
+        status_socket_path: None,
+        peers: Vec::new(),
+    };
+    let cfg_a = mk_cfg("a.key", path_a);
+    let cfg_b = mk_cfg("b.key", path_b);
+    let cfg_c = mk_cfg("c.key", path_c);
+
+    let res_a = cfg_a.resolve_with_bundle(id_a, &b1).unwrap();
+    let res_b = cfg_b.resolve_with_bundle(id_b, &b1).unwrap();
+    let res_c = cfg_c.resolve_with_bundle(id_c, &b1).unwrap();
+    assert_eq!(res_a.dial_peers.len(), 1);
+    assert_eq!(res_b.dial_peers.len(), 1);
+    assert!(res_c.dial_peers.is_empty());
+
+    let iroh_a =
+        IrohEndpoint::bind(cfg_a.to_bundle_endpoint_config(key_a.secret_key().clone(), &res_a))
+            .await
+            .unwrap();
+    let iroh_b =
+        IrohEndpoint::bind(cfg_b.to_bundle_endpoint_config(key_b.secret_key().clone(), &res_b))
+            .await
+            .unwrap();
+    let iroh_c =
+        IrohEndpoint::bind(cfg_c.to_bundle_endpoint_config(key_c.secret_key().clone(), &res_c))
+            .await
+            .unwrap();
+    let addr_a = iroh_a.endpoint().addr().ip_addrs().next().copied().unwrap();
+    let addr_b = iroh_b.endpoint().addr().ip_addrs().next().copied().unwrap();
+    let addr_c = iroh_c.endpoint().addr().ip_addrs().next().copied().unwrap();
+    iroh_a.set_peer_addrs(id_b, &[addr_b]);
+    iroh_a.set_peer_addrs(id_c, &[addr_c]);
+    iroh_b.set_peer_addrs(id_a, &[addr_a]);
+    iroh_c.set_peer_addrs(id_a, &[addr_a]);
+
+    let pol1 = Arc::new(CompiledPolicy::compile(b1.payload()).unwrap());
+    let mk_rt = |id, iroh: &IrohEndpoint, store: &Arc<BundleStore>| {
+        BundleRuntime::new(
+            id,
+            iroh.clone(),
+            store.clone(),
+            Arc::new(MeshGuard::new(id, pol1.clone())),
+            Arc::new(ConnectionRegistry::with_allowlist(iroh.allowlist().clone())),
+        )
+    };
+    let rt_a = mk_rt(id_a, &iroh_a, &store_a);
+    let rt_b = mk_rt(id_b, &iroh_b, &store_b);
+    let rt_c = mk_rt(id_c, &iroh_c, &store_c);
+
+    let inst_a = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(&iroh_a, rt_a.clone()))
+        .create(cfg_a.to_bundle_easytier_config(id_a, &res_a).unwrap(), ())
+        .unwrap();
+    let inst_b = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(&iroh_b, rt_b.clone()))
+        .create(cfg_b.to_bundle_easytier_config(id_b, &res_b).unwrap(), ())
+        .unwrap();
+    let inst_c = NativeInstanceFactory::new(CoreProcessRuntime::new())
+        .with_external_transport(build_guarded_external_transport(&iroh_c, rt_c.clone()))
+        .create(cfg_c.to_bundle_easytier_config(id_c, &res_c).unwrap(), ())
+        .unwrap();
+    attach_instance_dial_sync(&rt_a, &inst_a);
+    attach_instance_dial_sync(&rt_b, &inst_b);
+    attach_instance_dial_sync(&rt_c, &inst_c);
+
+    inst_a.start().await.unwrap();
+    inst_b.start().await.unwrap();
+    inst_c.start().await.unwrap();
+
+    // Serial 1: A <-> B connects; policy-isolated C has zero EasyTier connectors and zero live tunnels.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if rt_a
+                .registry()
+                .live_connections()
+                .iter()
+                .any(|(p, _)| *p == id_b)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A did not connect to permitted peer B");
+    assert_eq!(inst_a.list_connectors().len(), 1);
+    assert!(inst_c.list_connectors().is_empty());
+    assert!(rt_c.registry().live_connections().is_empty());
+
+    // Serial 2: add policy rule A -> C and gossip it from A to isolated C over irohnet/bundle/1.
+    let b2 = make_bundle(2, Some(addr_a), Some(addr_b), Some(addr_c), true);
+    store_a.apply_network_bundle(b2.raw_bytes()).unwrap();
+    rt_a.apply_latest_from_store().unwrap();
+    rt_a.sync_with_peer(id_c).await.unwrap();
+
+    // Wait for C to ingest serial 2 and dynamically peer with A (zero restart!).
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let a_has_c = rt_a
+                .registry()
+                .live_connections()
+                .iter()
+                .any(|(p, _)| *p == id_c);
+            let c_has_a = rt_c
+                .registry()
+                .live_connections()
+                .iter()
+                .any(|(p, _)| *p == id_a);
+            if store_c.current().serial() == 2 && a_has_c && c_has_a {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A and C did not dynamically peer after serial 2 policy addition");
+    assert_eq!(inst_a.list_connectors().len(), 2);
+    assert_eq!(inst_c.list_connectors().len(), 1);
+
+    // Serial 3: remove A -> C rule while keeping C enrolled; data-plane tunnel tears down cleanly,
+    // connectors are removed, A <-> B stays alive, and C stays in A's gossip allowlist.
+    let b3 = make_bundle(3, Some(addr_a), Some(addr_b), Some(addr_c), false);
+    store_a.apply_network_bundle(b3.raw_bytes()).unwrap();
+    rt_a.apply_latest_from_store().unwrap();
+    rt_a.sync_with_peer(id_c).await.unwrap();
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if store_c.current().serial() == 3
+                && inst_a.list_connectors().len() == 1
+                && inst_c.list_connectors().is_empty()
+                && !rt_a
+                    .registry()
+                    .live_connections()
+                    .iter()
+                    .any(|(p, _)| *p == id_c)
+                && rt_c.registry().live_connections().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("A <-> C tunnel/connectors did not tear down cleanly after serial 3");
+    assert!(iroh_a.allowlist().is_allowed(&id_c));
+    assert!(
+        rt_a.registry()
+            .live_connections()
+            .iter()
+            .any(|(p, _)| *p == id_b)
+    );
+
+    inst_c.stop().await;
+    inst_b.stop().await;
+    inst_a.stop().await;
+    iroh_c.close().await;
+    iroh_b.close().await;
+    iroh_a.close().await;
+}

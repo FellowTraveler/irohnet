@@ -503,4 +503,88 @@ dev_name = "utun9"
         .unwrap();
     assert_eq!(resolved.peers.len(), 1);
     assert_eq!(resolved.peers[0].endpoint_id, remote.public());
+    assert!(
+        resolved.dial_peers.is_empty(),
+        "empty policy must not schedule EasyTier outbound dials"
+    );
+}
+
+#[test]
+fn resolve_with_bundle_scopes_easytier_dial_peers_to_policy_while_keeping_full_gossip_allowlist() {
+    use crate::bundle::{PolicyProto, PolicyRuleSpec, PortRange};
+
+    let admin = SecretKey::generate();
+    let k_a = SecretKey::generate();
+    let k_b = SecretKey::generate();
+    let k_c = SecretKey::generate();
+    let raw = format!(
+        "key_path = \"/tmp/a.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/b.signed\"\n",
+        admin.public()
+    );
+    let cfg = NodeConfig::from_toml_str(&raw).unwrap();
+    let payload = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "mesh".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: vec!["https://relay.example.invalid/".parse().unwrap()],
+        devices: vec![
+            BundleDevice {
+                name: "node-a".to_owned(),
+                endpoint_id: k_a.public(),
+                ipv4: "10.77.0.1".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "node-b".to_owned(),
+                endpoint_id: k_b.public(),
+                ipv4: "10.77.0.2".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "node-c".to_owned(),
+                endpoint_id: k_c.public(),
+                ipv4: "10.77.0.3".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+        ],
+        policy: PolicySpec {
+            rules: vec![PolicyRuleSpec {
+                src: vec!["device:node-a".to_owned()],
+                dst: vec!["device:node-b".to_owned()],
+                proto: PolicyProto::Tcp,
+                ports: vec![PortRange::Range { start: 22, end: 22 }],
+            }],
+        },
+    };
+    let signed = SignedBundle::sign(&payload, &admin).unwrap();
+
+    let res_a = cfg.resolve_with_bundle(k_a.public(), &signed).unwrap();
+    assert_eq!(res_a.peers.len(), 2, "all members remain in gossip lookup");
+    assert_eq!(res_a.dial_peers.len(), 1, "only node-b is policy-permitted");
+    assert_eq!(res_a.dial_peers[0].endpoint_id, k_b.public());
+
+    let ep_a = cfg.to_bundle_endpoint_config(k_a.clone(), &res_a);
+    assert_eq!(ep_a.peers.len(), 2);
+    let et_a = cfg.to_bundle_easytier_config(k_a.public(), &res_a).unwrap();
+    assert_eq!(et_a.get_peers().len(), 1);
+    assert_eq!(
+        et_a.get_peers()[0].uri.host_str(),
+        Some(k_b.public().to_string().as_str())
+    );
+
+    let res_c = cfg.resolve_with_bundle(k_c.public(), &signed).unwrap();
+    assert_eq!(res_c.peers.len(), 2);
+    assert!(res_c.dial_peers.is_empty());
+    let et_c = cfg.to_bundle_easytier_config(k_c.public(), &res_c).unwrap();
+    assert!(et_c.get_peers().is_empty());
 }

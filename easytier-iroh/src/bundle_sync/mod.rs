@@ -6,9 +6,12 @@
 //! signed bundle capped at [`MAX_BUNDLE_BYTES`](crate::bundle::MAX_BUNDLE_BYTES)
 //! and read incrementally in bounded chunks.
 
+mod dial_sync;
 mod gossip;
 mod watcher;
 mod wire;
+
+pub use self::dial_sync::{DialPeersSync, attach_instance_dial_sync};
 
 use std::{
     collections::{HashMap, HashSet},
@@ -21,6 +24,7 @@ use iroh::{EndpointId, endpoint::Connection};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
+use self::dial_sync::DialSyncSlot;
 use self::wire::{
     CODE_SYNC_BUSY, CODE_SYNC_DONE, CODE_SYNC_FAILED, SYNC_TOTAL_TIMEOUT, recv_bundle_stream,
     send_bundle_stream,
@@ -59,6 +63,7 @@ pub struct BundleRuntime {
     pub(super) peer_backoff: Mutex<HashMap<EndpointId, (u32, Instant)>>,
     pub(super) sibling_ids: HashSet<EndpointId>,
     pub(super) cohosted: Mutex<Vec<Weak<BundleRuntime>>>,
+    dial_sync: DialSyncSlot,
     pub(super) cancel: CancellationToken,
 }
 
@@ -117,23 +122,15 @@ impl BundleRuntime {
             peer_backoff: Mutex::new(HashMap::new()),
             sibling_ids,
             cohosted: Mutex::new(Vec::new()),
+            dial_sync: DialSyncSlot::default(),
             cancel: CancellationToken::new(),
         })
     }
 
-    /// Links co-hosted runtimes sharing one [`BundleStore`] so any verified
-    /// bundle update received by one identity propagates immediately to all
-    /// siblings in the same process.
-    pub fn link_cohosted(runtimes: &[Arc<Self>]) {
-        for (i, rt) in runtimes.iter().enumerate() {
-            let mut peers = rt.cohosted.lock().unwrap_or_else(|e| e.into_inner());
-            peers.clear();
-            for (j, other) in runtimes.iter().enumerate() {
-                if i != j {
-                    peers.push(Arc::downgrade(other));
-                }
-            }
-        }
+    /// Registers a callback invoked on every verified bundle update with the
+    /// policy-permitted data-plane peer set (excluding self and co-hosted siblings).
+    pub fn set_dial_peers_sync(&self, sync: DialPeersSync) {
+        self.dial_sync.set(sync);
     }
 
     pub fn store(&self) -> &Arc<BundleStore> {
@@ -195,6 +192,7 @@ impl BundleRuntime {
         if !local_present {
             self.iroh.allowlist().replace(std::iter::empty());
             self.iroh.sync_peers(&payload.relay_urls, &[]);
+            self.dial_sync.notify(&HashSet::new());
             self.guard.update_policy(compiled);
             if let Some(ref dns) = self.dns_catalog {
                 dns.update(DnsCatalog::default());
@@ -212,6 +210,11 @@ impl BundleRuntime {
             .devices
             .iter()
             .map(|dev| dev.endpoint_id)
+            .filter(|id| *id != self.local_id && !self.sibling_ids.contains(id))
+            .collect();
+        let dial_peers: HashSet<EndpointId> = compiled
+            .policy_peers(self.local_id)
+            .into_iter()
             .filter(|id| *id != self.local_id && !self.sibling_ids.contains(id))
             .collect();
 
@@ -235,15 +238,17 @@ impl BundleRuntime {
             &peer_hints,
             Some(self.registry.clone()),
         );
+        self.dial_sync.notify(&dial_peers);
         self.guard.update_policy(compiled);
         if let Some(ref dns) = self.dns_catalog {
             dns.update(DnsCatalog::from_bundle(payload));
         }
-        let revoked_conns = self.registry.retain_allowed(&allowed);
+        let revoked_conns = self.registry.retain_allowed(&dial_peers);
 
         tracing::info!(
             serial = bundle.serial(),
             members = payload.devices.len(),
+            dial_peers = dial_peers.len(),
             revoked_conns,
             "applied signed bundle"
         );

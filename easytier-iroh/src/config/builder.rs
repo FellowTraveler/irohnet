@@ -18,6 +18,7 @@ use crate::{
     endpoint::{IrohEndpointConfig, PeerHint},
     endpoint_url,
     mdns::MdnsMode,
+    policy::CompiledPolicy,
 };
 
 impl NodeConfig {
@@ -132,7 +133,7 @@ impl NodeConfig {
             &resolved.hostname,
             resolved.virtual_ipv4,
             &resolved.network_name,
-            &resolved.peers,
+            &resolved.dial_peers,
         )?;
         for &cidr in &resolved.advertise_routes {
             config
@@ -256,7 +257,9 @@ impl NodeConfig {
             );
         }
         let is_remote = |id: EndpointId| id != local_id && !exclude_peers.contains(&id);
-        let peers = payload
+        let compiled = CompiledPolicy::compile(payload)?;
+        let policy_peers = compiled.policy_peers(local_id);
+        let peers: Vec<NodePeerConfig> = payload
             .devices
             .iter()
             .filter(|dev| is_remote(dev.endpoint_id))
@@ -265,6 +268,11 @@ impl NodeConfig {
                 endpoint_id: dev.endpoint_id,
                 direct_addrs: dev.direct_addrs.clone(),
             })
+            .collect();
+        let dial_peers = peers
+            .iter()
+            .filter(|peer| policy_peers.contains(&peer.endpoint_id))
+            .cloned()
             .collect();
 
         let peer_routes = if self.accept_routes {
@@ -289,6 +297,7 @@ impl NodeConfig {
             dns_tld,
             relay_urls: payload.relay_urls.clone(),
             peers,
+            dial_peers,
             advertise_routes: local_dev.advertise_routes.clone(),
             peer_routes,
             enable_exit_node: local_dev.exit_node,

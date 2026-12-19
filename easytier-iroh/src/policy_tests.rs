@@ -131,3 +131,111 @@ fn evaluates_cidr_and_exit_route_selectors_deny_by_default() {
     assert!(!policy.allows_exit(a, IpProto::Tcp, Some(80)));
     assert!(!policy.allows_exit(b, IpProto::Tcp, Some(443)));
 }
+
+#[test]
+fn policy_peers_scopes_direct_subnet_and_exit_neighbors_bidirectionally() {
+    let client = SecretKey::generate().public();
+    let app = SecretKey::generate().public();
+    let router = SecretKey::generate().public();
+    let exit_gw = SecretKey::generate().public();
+    let isolated = SecretKey::generate().public();
+
+    let payload = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "mesh".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![
+            BundleDevice {
+                name: "client".to_owned(),
+                endpoint_id: client,
+                ipv4: "10.77.0.1".parse().unwrap(),
+                tags: vec!["ops".to_owned()],
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "app".to_owned(),
+                endpoint_id: app,
+                ipv4: "10.77.0.2".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "router".to_owned(),
+                endpoint_id: router,
+                ipv4: "10.77.0.3".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: vec!["198.51.100.0/24".parse().unwrap()],
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "exit-gw".to_owned(),
+                endpoint_id: exit_gw,
+                ipv4: "10.77.0.4".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: true,
+            },
+            BundleDevice {
+                name: "isolated".to_owned(),
+                endpoint_id: isolated,
+                ipv4: "10.77.0.5".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: vec!["203.0.113.0/24".parse().unwrap()],
+                exit_node: false,
+            },
+        ],
+        policy: PolicySpec {
+            rules: vec![
+                PolicyRuleSpec {
+                    src: vec!["tag:ops".to_owned()],
+                    dst: vec!["device:app".to_owned()],
+                    proto: PolicyProto::Tcp,
+                    ports: vec![PortRange::Range { start: 22, end: 22 }],
+                },
+                PolicyRuleSpec {
+                    src: vec!["device:client".to_owned()],
+                    dst: vec!["cidr:198.51.100.128/25".to_owned()],
+                    proto: PolicyProto::Tcp,
+                    ports: vec![PortRange::Range {
+                        start: 443,
+                        end: 443,
+                    }],
+                },
+                PolicyRuleSpec {
+                    src: vec!["device:app".to_owned()],
+                    dst: vec!["exit".to_owned()],
+                    proto: PolicyProto::Tcp,
+                    ports: vec![PortRange::Range {
+                        start: 443,
+                        end: 443,
+                    }],
+                },
+            ],
+        },
+    };
+
+    let policy = CompiledPolicy::compile(&payload).unwrap();
+
+    // `client` talks to `app` (direct) and `router` (overlapping CIDR), not `exit_gw` or `isolated`.
+    assert_eq!(policy.policy_peers(client), HashSet::from([app, router]));
+    // `app` receives from `client` (return path) and talks to `exit_gw`.
+    assert_eq!(policy.policy_peers(app), HashSet::from([client, exit_gw]));
+    // `router` serves `client` for the overlapping subnet CIDR.
+    assert_eq!(policy.policy_peers(router), HashSet::from([client]));
+    // `exit_gw` serves `app`.
+    assert_eq!(policy.policy_peers(exit_gw), HashSet::from([app]));
+    // `isolated` has no matching rules with anyone despite advertising a disjoint CIDR.
+    assert!(policy.policy_peers(isolated).is_empty());
+    // Non-member returns empty set.
+    let outsider = SecretKey::generate().public();
+    assert!(policy.policy_peers(outsider).is_empty());
+}

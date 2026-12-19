@@ -14,7 +14,7 @@ use easytier_core::process_runtime::CoreProcessRuntime;
 use easytier_iroh::{
     SCHEME, build_external_transport, build_guarded_external_transport,
     bundle::BundleStore,
-    bundle_sync::BundleRuntime,
+    bundle_sync::{BundleRuntime, attach_instance_dial_sync},
     config::NodeConfig,
     dns::{DnsCatalog, DnsCatalogHandle},
     endpoint::IrohEndpoint,
@@ -255,6 +255,7 @@ async fn start_bundle_mode(
             bundle_serial = initial_bundle.serial(),
             relays = resolved.relay_urls.len(),
             peers = resolved.peers.len(),
+            dial_peers = resolved.dial_peers.len(),
             policy_rules = initial_bundle.payload().policy.rules.len(),
             cohosted = all_ids.len(),
             "starting irohnet identity (signed-bundle + mesh guard)"
@@ -279,6 +280,7 @@ async fn start_bundle_mode(
         let instance = factory
             .create_with_external_transport(et_config, transport)
             .with_context(|| format!("failed to create EasyTier instance for {local_id}"))?;
+        attach_instance_dial_sync(&runtime, &instance);
 
         runtimes.push(runtime.clone());
         hosted.push(HostedBundleIdentity {

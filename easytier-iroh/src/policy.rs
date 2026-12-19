@@ -201,6 +201,52 @@ impl CompiledPolicy {
             rule.src.contains(&src) && rule.dst_exit && proto_and_port_match(rule, proto, dst_port)
         })
     }
+
+    /// Returns the exact set of remote enrolled peers with which `local_id` can
+    /// legally exchange any data-plane traffic under this policy (either
+    /// direction): direct device rules, overlapping `cidr:` subnet routes, or
+    /// `exit` node rules.
+    pub fn policy_peers(&self, local_id: EndpointId) -> HashSet<EndpointId> {
+        let Some(local_dev) = self.by_id.get(&local_id) else {
+            return HashSet::new();
+        };
+        let mut peers = HashSet::new();
+        for rule in &self.rules {
+            if rule.src.contains(&local_id) {
+                peers.extend(rule.dst_devices.iter().copied());
+                self.extend_matching_gateways(&mut peers, rule);
+            }
+            if rule.dst_devices.contains(&local_id) || local_matches_gateway_rule(local_dev, rule) {
+                peers.extend(rule.src.iter().copied());
+            }
+        }
+        peers.remove(&local_id);
+        peers
+    }
+
+    fn extend_matching_gateways(&self, peers: &mut HashSet<EndpointId>, rule: &CompiledRule) {
+        if rule.dst_cidrs.is_empty() && !rule.dst_exit {
+            return;
+        }
+        for (&peer_id, dev) in &self.by_id {
+            if local_matches_gateway_rule(dev, rule) {
+                peers.insert(peer_id);
+            }
+        }
+    }
+}
+
+fn local_matches_gateway_rule(dev: &DeviceIdentity, rule: &CompiledRule) -> bool {
+    (rule.dst_exit && dev.exit_node)
+        || dev.advertise_routes.iter().any(|route| {
+            rule.dst_cidrs
+                .iter()
+                .any(|dst| cidrs_overlap_v4(*route, *dst))
+        })
+}
+
+fn cidrs_overlap_v4(a: Ipv4Cidr, b: Ipv4Cidr) -> bool {
+    a.contains(&b.first_address()) || b.contains(&a.first_address())
 }
 
 fn resolve_device_selectors(

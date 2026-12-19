@@ -146,7 +146,10 @@ pub struct ResolvedBundleConfig {
     pub network_name: String,
     pub dns_tld: String,
     pub relay_urls: Vec<RelayUrl>,
+    /// All remote enrolled peers (fed to iroh allowlist + lookup for bundle gossip).
     pub peers: Vec<NodePeerConfig>,
+    /// Policy-permitted subset of `peers` dialed on the EasyTier data plane.
+    pub dial_peers: Vec<NodePeerConfig>,
     pub advertise_routes: Vec<Ipv4Cidr>,
     pub peer_routes: Vec<Ipv4Cidr>,
     pub enable_exit_node: bool,

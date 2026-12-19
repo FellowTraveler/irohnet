@@ -146,6 +146,21 @@ impl BundleRuntime {
         });
     }
 
+    /// Links co-hosted runtimes sharing one [`BundleStore`] so any verified
+    /// bundle update received by one identity propagates immediately to all
+    /// siblings in the same process.
+    pub fn link_cohosted(runtimes: &[Arc<Self>]) {
+        for (i, rt) in runtimes.iter().enumerate() {
+            let mut peers = rt.cohosted.lock().unwrap_or_else(|e| e.into_inner());
+            peers.clear();
+            for (j, other) in runtimes.iter().enumerate() {
+                if i != j {
+                    peers.push(Arc::downgrade(other));
+                }
+            }
+        }
+    }
+
     pub(super) fn notify_cohosted_runtimes(&self) {
         let siblings: Vec<Arc<BundleRuntime>> = {
             let mut guard = self.cohosted.lock().unwrap_or_else(|e| e.into_inner());
