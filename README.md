@@ -4,32 +4,59 @@
 
 [English](README.md) | [简体中文](README_CN.md)
 
-A private, deny-by-default mesh VPN for macOS and Linux built by pairing
-[EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.1`) for TUN/utun,
-routing, and userspace proxying with [iroh](https://github.com/n0-computer/iroh)
-(`v1.7.0`) as a native QUIC peer transport (with post-quantum hybrid `X25519MLKEM768` key exchange by default) and an admin-signed trust boundary.
+A private, deny-by-default mesh VPN for macOS, Linux, and Windows built by
+pairing [EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.1`) for
+TUN/utun/Wintun, routing, and userspace proxying with
+[iroh](https://github.com/n0-computer/iroh) (`v1.7.0`) as a native QUIC peer
+transport (with post-quantum hybrid `X25519MLKEM768` key exchange by default)
+and an admin-signed trust boundary.
 
 ## Why irohnet
 
 - **Deny-by-default identity & policy:** Every device is identified by an
-  Ed25519 iroh endpoint key (`0600` key file). Membership, static virtual IPv4
-  addresses, port policy, subnet routes, and exit-node grants are carried in a
-  single offline-admin-signed bundle with persisted monotonic serial
-  anti-rollback.
+  Ed25519 iroh endpoint key (`0600` or root-owned group-readonly `0640`/`0440`).
+  Membership, static virtual IPv4 addresses, port policy, subnet routes, and
+  exit-node grants live in a single offline-admin-signed bundle with persisted
+  monotonic serial anti-rollback.
 - **Fail-closed mesh guard:** EasyTier's peer layer is not used as a trust
   boundary. `MeshGuard` inside `easytier-iroh` enforces WireGuard-style
   cryptokey routing (source/destination IP bound to the proven remote Ed25519
   key), packet-type allowlisting, fragment rejection, deny-by-default port
   policy with bounded stateful reply tracking, and immediate live peer
   revocation (`irohnet/bundle/1` gossip + QUIC close `0x1003`).
-- **Private NAT traversal & relay:** Uses `iroh` `presets::Minimal` — zero n0
-  DNS/pkarr discovery and zero default public relays. Direct UDP hole punching
-  works across NAT/CGNAT, with a self-hosted `iroh-relay 1.7.0` fallback
-  enforcing `iroh-relay-v3`, `[access] allowlist`, and rate limits.
-- **Coexists cleanly with Tailscale:** Uses `10.77.0.0/16` (configurable),
-  excludes Tailscale CIDRs (`100.64.0.0/10`) from iroh underlay path selection,
-  and runs an authoritative loopback `.mesh` DNS responder on port `10053`
-  paired with macOS `/etc/resolver/mesh` without touching `100.100.100.100`.
+- **Scales beyond small meshes:**
+  - *Policy-scoped peering:* Nodes only maintain data-plane tunnels to peers
+    permitted by the active policy (hot-reloaded live on bundle updates;
+    unrelated nodes stay `policy-isolated`).
+  - *On-demand lazy dialing + adaptive MGLRU pool:* Above `max_active_tunnels`
+    (or in `tunnel_mode = "lazy"`), tunnels dial on the first packet, replay
+    the initial burst cleanly, retain hot peers using a 4-generation/4-tier
+    Linux-inspired MGLRU pool with ghost-refault adaptive sizing, and reap idle
+    tunnels (`0x1006`).
+  - *Dynamic binary-trie Kademlia gossip:* Bundle updates propagate in
+    $O(\log N)$ connections with bucket width auto-scaled from known network
+    size, backoff-aware failover, and random anti-entropy peers.
+- **Zero-touch enrollment & self-bootstrap:** One-time QR/link invites and
+  unattended PSK batch invites (`irohnet invite` / `irohnet join`) serialize
+  parallel sessions via cross-process file locks. Newly enrolled devices
+  self-introduce over `irohnet/bundle/1` by presenting their admin-signed
+  newer bundle to any existing peer (hardened with an isolated 4-slot pool,
+  3 s timeout, token bucket, 60 s negative cooldown, and zero information leak
+  before signature/serial/membership verification) — no manual copying of
+  `bundle.signed` onto existing nodes.
+- **Private NAT traversal, relay & LAN mDNS:** Uses `iroh` `presets::Minimal` —
+  zero n0 DNS/pkarr discovery and zero default public relays. Direct UDP hole
+  punching works across NAT/CGNAT, with optional LAN mDNS (`off` / `listen` /
+  `advertise`) and a self-hosted `iroh-relay 1.7.0` fallback enforcing
+  `iroh-relay-v3`, `[access] allowlist`, optional bearer auth, and live
+  reconnect when relays are rotated or removed.
+- **Multi-mesh, multi-identity & Tailscale coexistence:** Runs cleanly
+  alongside Tailscale (default `10.77.0.0/16`, excludes `100.64.0.0/10`) and
+  multiple simultaneous meshes (`irohnet@.service` on Linux, separate
+  LaunchDaemons on macOS, or `extra_key_paths` multi-identity co-hosting over a
+  single TUN). Keeps `/etc` read-only at runtime on Linux via `StateDirectory`,
+  and serves authoritative DNS for dotted hierarchical hostnames on loopback or
+  the node's virtual TUN IP (defaulting `dns_tld` to `network_name`).
 
 ## Architecture
 
@@ -76,24 +103,29 @@ ssh mac-intel.mesh
   EasyTier behavior is unchanged when no external transport is registered; all
   2089 upstream tests pass.
 - **`easytier-iroh/` (new workspace crate & `irohnet` binary):**
-  - `key_store` — `0600` device/admin Ed25519 keys with `fstat` checks and
-    exclusive daemon lock.
-  - `endpoint` / `path_selector` / `admission` — `presets::Minimal` iroh
-    endpoint, `MeshPathSelector` (prevents TUN-in-TUN loops and Tailscale
-    piggybacking), and `EndpointHooks` peer allowlist.
+  - `key_store` — `0600` (and Linux root-owned `0640`/`0440`) device/admin
+    Ed25519 keys with `fstat`/ACL checks and exclusive daemon lock.
+  - `endpoint` / `path_selector` / `admission` / `mdns` — `presets::Minimal`
+    iroh endpoint, `MeshPathSelector` (prevents TUN-in-TUN loops and Tailscale
+    piggybacking), optional LAN mDNS, bearer-authenticated relays, and
+    `EndpointHooks` peer allowlist with provisional `irohnet/bundle/1` gate.
   - `framing` / `tunnel` / `listener` / `connector` — EasyTier `Tunnel` over
     iroh QUIC datagrams with lazy unidirectional stream fallback for packets
     above path `max_datagram_size()`.
-  - `bundle` / `bundle_store` / `bundle_sync` / `registry` — strict Ed25519
-    signed bundles, `.serial` anti-rollback persistence, `irohnet/bundle/1`
-    gossip, and live connection revocation.
+  - `bundle` / `bundle_store` / `bundle_sync` / `mglru` / `registry` — strict
+    Ed25519 signed bundles, `.serial` anti-rollback persistence, dynamic
+    binary-trie Kademlia $O(\log N)$ gossip, hardened provisional
+    self-introduction, policy-scoped dial hot-reload, on-demand lazy dialing
+    with adaptive MGLRU peer eviction, and live connection revocation.
   - `policy` / `conntrack` / `packet_parse` / `guard` — deny-by-default
     evaluator, bounded reply tracker, strict IPv4/L4 parser, and per-tunnel
     fail-closed guard.
-  - `dns` — signed-bundle authoritative loopback DNS responder (`<name>.mesh`
-    `A`/`AAAA`/`PTR`).
-  - `invite` — one-time invite link & terminal QR code enrollment over
-    ephemeral `irohnet/enroll/1` QUIC sessions.
+  - `dns` / `status` — signed-bundle authoritative DNS responder supporting
+    dotted hierarchical names (`A`/`AAAA`/`PTR`, loopback or TUN-IP bind) and
+    read-only status IPC (Unix domain socket / Windows Named Pipe).
+  - `invite` — one-time QR/link & PSK batch enrollment over ephemeral
+    `irohnet/enroll/1` QUIC sessions with cross-process file locking and
+    turnkey Linux `--system` / `--multi` installers.
 
 See [docs/ARCHITECTURE-NOTES.md](docs/ARCHITECTURE-NOTES.md) and
 [SECURITY.md](SECURITY.md) for the full design, call graphs, and threat model.
@@ -182,34 +214,47 @@ Inspect and run:
 ```sh
 irohnet info --config /etc/irohnet/node.toml
 sudo irohnet up --config /etc/irohnet/node.toml
+irohnet status --socket /var/run/irohnet.sock
 ```
 
-### 5. Adding new devices with one-time invite links & QR codes
+### 5. Adding new devices with one-time invites, PSK batch invites & self-bootstrap
 
-Once your mesh is bootstrapped, you don't need to copy public keys or files by hand to enroll another laptop or server. Run `irohnet invite` on the admin machine (where `admin.key` and `bundle.toml` live):
+Once your mesh is bootstrapped, you don't need to copy keys or signed bundles by hand. Run `irohnet invite` on the admin machine (pass either an unsigned `bundle.toml` or an existing `bundle.signed` to update it in place; multiple concurrent `irohnet invite` sessions serialize safely via cross-process file locking):
 
 ```sh
+# Interactive single-use invite (10m default timeout, QR + URI):
 irohnet invite \
   --admin-key ~/.config/irohnet-admin/admin.key \
-  --bundle-toml ~/.config/irohnet-admin/bundle.toml \
+  --bundle ~/.config/irohnet-admin/bundle.signed \
   --name macbook-air \
   --tag workstations
+
+# Headless/batch invite with out-of-band PSK (24h default timeout; PSK is never in URI/QR):
+irohnet invite \
+  --admin-key ~/.config/irohnet-admin/admin.key \
+  --bundle ~/.config/irohnet-admin/bundle.signed \
+  --psk "$JOIN_PSK" \
+  --max-uses 10 \
+  --tag servers
 ```
 
-It opens a temporary single-use iroh QUIC endpoint (`irohnet/enroll/1`) with a 128-bit one-time token and 10-minute expiry, renders a terminal QR code (`--invert-qr` for dark backgrounds, `--no-qr` for link-only), and prints a one-line join command for the new device:
+On the new device, join interactively (or with `--system irohnet` on Linux to set up `/etc/irohnet` read-only + `/var/lib/irohnet` + ownership automatically):
 
 ```sh
 sudo irohnet join 'irohnet://invite/...'
+# Linux turnkey system service join (with optional IROHNET_INVITE_PSK):
+sudo irohnet join --system irohnet 'irohnet://invite/...'
 ```
 
-The joining device proves possession of its `device.key` over QUIC TLS 1.3; you confirm `[y/N]` on the admin machine; `admin.key` stays offline and signs the bumped `serial` bundle; and the new device verifies the signature against `admin_pubkey` before writing `device.key`, `bundle.signed`, and `node.toml`.
+The joining device proves possession of its `device.key` over QUIC TLS 1.3, receives the newly signed higher-`serial` bundle, verifies it against `admin_pubkey`, and writes its local config. When the new device starts, it **self-introduces** on `irohnet/bundle/1` by presenting its signed bundle to any existing mesh peer, which verifies the signature, newer serial, and enrollment before admitting it and gossiping the update to the rest of the mesh.
 
 ### 6. Optional guides
 
 - **Self-hosted relay:** [docs/RELAY.md](docs/RELAY.md) and [deploy/relay/](deploy/relay/)
-- **Mesh DNS (`<name>.mesh` via `/etc/resolver/mesh`):** [docs/DNS.md](docs/DNS.md) (`irohnet dns resolver-config --config /etc/irohnet/node.toml`)
+- **Mesh DNS (`<name>.<network>` via `/etc/resolver/`, `systemd-resolved`, or Windows NRPT):** [docs/DNS.md](docs/DNS.md) (`irohnet dns resolver-config --config /etc/irohnet/node.toml`)
 - **Subnet routes & exit nodes:** [docs/ROUTES.md](docs/ROUTES.md)
-- **macOS/Linux install, `meshctl status`, log rotation & upstream sync:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
+- **macOS/Linux install, multi-network, multi-key co-hosting, lazy tunneling & operations:** [docs/OPERATIONS.md](docs/OPERATIONS.md)
+- **Windows support (Wintun, Named Pipe IPC & NRPT split-DNS):** [docs/WINDOWS.md](docs/WINDOWS.md)
 - **Security model & fuzzing:** [SECURITY.md](SECURITY.md) and [fuzz/](fuzz/)
 
 ## Testing

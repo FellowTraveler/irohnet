@@ -5,14 +5,19 @@
 [English](README.md) | [简体中文](README_CN.md)
 
 基于 [EasyTier](https://github.com/EasyTier/EasyTier)（`v2.7.1`）与
-[iroh](https://github.com/n0-computer/iroh)（`v1.7.0`，默认启用后量子混合密钥交换 `X25519MLKEM768`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS 与 Linux：保留 EasyTier 的 TUN/utun、路由与用户态代理能力，同时引入 iroh 作为原生 QUIC 传输层，并以离线管理员签名的配置包作为唯一信任边界。
+[iroh](https://github.com/n0-computer/iroh)（`v1.7.0`，默认启用后量子混合密钥交换 `X25519MLKEM768`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS、Linux 与 Windows：保留 EasyTier 的 TUN/utun/Wintun、路由与用户态代理能力，同时引入 iroh 作为原生 QUIC 传输层，并以离线管理员签名的配置包作为唯一信任边界。
 
 ## 核心特性
 
-- **默认拒绝的身份与策略**：每台设备由独立的 Ed25519 iroh 密钥标识（密钥文件强制 `0600` 权限）。成员列表、静态虚拟 IPv4、端口访问策略、子网路由与出口节点授权统一封装在离线管理员签名的 Bundle 中，并通过持久化单调递增 `serial` 防止回滚重放。
+- **默认拒绝的身份与策略**：每台设备由独立的 Ed25519 iroh 密钥标识（支持 `0600` 及 Linux root 所属 `0640`/`0440` 组只读权限）。成员列表、静态虚拟 IPv4、端口访问策略、子网路由与出口节点授权统一封装在离线管理员签名的 Bundle 中，并通过持久化单调递增 `serial` 防止回滚重放。
 - **Fail-Closed 网格守卫（`MeshGuard`）**：不依赖 EasyTier 节点层作为安全边界。`easytier-iroh` 内的 `MeshGuard` 在每条隧道的入站与出站方向强制执行类 WireGuard 的加密密钥路由（源/目的 IP 严格绑定已验证的远端 Ed25519 公钥）、包类型白名单、分片丢弃、默认拒绝端口策略与有界状态连接跟踪（Conntrack），并在成员吊销时通过 `irohnet/bundle/1` 同步立即断开活跃 QUIC 连接（关闭码 `0x1003`）。
-- **私有 NAT 穿透与自建中继**：采用 iroh `presets::Minimal` 模式——完全禁用 n0 公共 DNS/pkarr 发现与公共默认中继。支持跨 NAT/CGNAT 的 UDP 直连打洞，并提供自托管 `iroh-relay 1.7.0` 模板，强制 `iroh-relay-v3`、设备白名单（`[access] allowlist`）与限速。
-- **与 Tailscale 和平共存**：默认使用 `10.77.0.0/16` 网段，在 iroh 底层路径选择中排除 Tailscale 网段（`100.64.0.0/10`），并在回环端口 `127.0.0.1:10053` 运行由签名 Bundle 驱动的权威 `.mesh` DNS 服务（配合 macOS `/etc/resolver/mesh`），完全不干扰 `100.100.100.100` 与 `*.ts.net`。
+- **面向大中型网格的可扩展架构**：
+  - *按策略范围建链*：仅向签名策略允许互通的邻居拨号，策略变更时实时热更新连接（无策略关系的节点显示为 `policy-isolated`）。
+  - *按需懒拨号与自适应 MGLRU 连接池*：当节点数超过 `max_active_tunnels`（或设为 `tunnel_mode = "lazy"`）时，首包触发建链并重放初始突发数据包；借鉴 Linux MGLRU 4 代 / 4 层淘汰与 ghost-refault 自适应容量调节保留高频热点对端，空闲隧道自动回收（`0x1006`）。
+  - *动态二进制前缀树 Kademlia Gossip*：Bundle 同步按已知成员数 $N$ 自动缩放桶宽，以 $O(\log N)$ 连接完成全网扩散，并结合退避故障转移与随机反熵对端。
+- **零手工拷贝入网与自主引导**：支持一次性二维码/链接及免交互 PSK 批量邀请（`irohnet invite` / `irohnet join`），多并发邀请通过跨进程文件锁防 `serial`/IP 冲突。新入网设备启动后直接通过 `irohnet/bundle/1` 临时准入通道向任意在线节点出示管理员签名的新版 Bundle（独立 4 并发池、3 秒超时、令牌桶限流、60 秒负冷却、验签与成员校验前零信息泄露），校验通过后即刻入网并自动向全网扩散。
+- **私有 NAT 穿透、自建中继与局域网 mDNS**：采用 iroh `presets::Minimal` 模式——完全禁用 n0 公共 DNS/pkarr 发现与公共默认中继；支持跨 NAT/CGNAT 的 UDP 直连打洞、可选局域网 mDNS（`off` / `listen` / `advertise`），以及强制 `iroh-relay-v3`、白名单、可选 Bearer Token 鉴权和中继变更自动重连的自托管 `iroh-relay 1.7.0`。
+- **多网格、多身份与 Tailscale 和平共存**：默认使用 `10.77.0.0/16` 并排除 `100.64.0.0/10`；支持 Linux `irohnet@.service` 多网并发、单进程 `extra_key_paths` 多身份共享 TUN、运行时 `/etc` 只读（`StateDirectory`）以及支持层级点分主机名、回环或虚拟 TUN IP 监听的权威网格 DNS（`dns_tld` 默认继承 `network_name`）。
 
 ## 架构概览
 
@@ -115,14 +120,15 @@ irohnet invite \
 sudo irohnet join 'irohnet://invite/...'
 ```
 
-新设备通过 QUIC TLS 1.3 证明其 `device.key` 所有权；管理员终端确认 `[y/N]` 后，离线 `admin.key` 自动递增 `serial` 并签名回传；新设备验签通过后自动生成 `device.key`、`bundle.signed` 与 `node.toml`。
+新设备通过 QUIC TLS 1.3 证明其 `device.key` 所有权；支持单次交互确认与带外 PSK 批量邀请（`--psk` + `--max-uses`），支持直接就地更新 `bundle.signed` 且并发 `irohnet invite` 通过文件锁自动串行化。Linux 设备可使用 `sudo irohnet join --system irohnet '...'` 一键完成系统用户与只读 `/etc/irohnet` 部署。新设备启动后无需手动拷贝 `bundle.signed` 到旧节点，会自动通过 `irohnet/bundle/1` 向任意在线节点出示签名 Bundle 完成自助入网与全网同步。
 
 ## 运维与进阶文档
 
 - **自建 `iroh-relay` 指南**：[docs/RELAY.md](docs/RELAY.md) 与 [deploy/relay/](deploy/relay/)
-- **网格 DNS（`<name>.mesh` 与 `/etc/resolver/mesh`）**：[docs/DNS.md](docs/DNS.md)
+- **网格 DNS（`<name>.<network>` 与 macOS / `systemd-resolved` / Windows NRPT）**：[docs/DNS.md](docs/DNS.md)
 - **子网路由与出口节点（签名授权）**：[docs/ROUTES.md](docs/ROUTES.md)
-- **macOS/Linux 安装、日志轮转与升级运维**：[docs/OPERATIONS.md](docs/OPERATIONS.md)
+- **macOS/Linux 安装、多网/多身份、按需懒拨号与升级运维**：[docs/OPERATIONS.md](docs/OPERATIONS.md)
+- **Windows 支持（Wintun、命名管道与 NRPT）**：[docs/WINDOWS.md](docs/WINDOWS.md)
 - **安全模型与模糊测试（Fuzzing）**：[SECURITY.md](SECURITY.md) 与 [fuzz/](fuzz/)
 
 ## 测试与检查

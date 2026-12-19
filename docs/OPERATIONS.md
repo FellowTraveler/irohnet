@@ -157,6 +157,20 @@ printf '%s\n' 'irohnet://invite/...' | IROHNET_INVITE_PSK="$JOIN_PSK" sudo -E ir
 
 `irohnet join` generates (or reuses) `/etc/irohnet/device.key` (`0600`), proves key ownership via QUIC TLS 1.3 to the ephemeral inviter endpoint, verifies the newly signed bundle against the pinned `admin_pubkey`, and writes `bundle.signed` and `node.toml` (omitting `dns_tld` when it matches `network_name` in `bundle.signed`, so `node.toml` inherits `network_name` automatically).
 
+- **Parallel-safe invites:** Multiple concurrent `irohnet invite` sessions targeting the same bundle automatically serialize via an OS file lock (`<bundle>.enroll.lock`) across `read → allocate serial/IP → sign → deliver → commit`, preventing duplicate serials or IP collisions.
+- **Zero-touch self-bootstrap:** When the newly enrolled device starts, you do **not** need to copy `bundle.signed` onto an existing mesh node. The new node connects on `irohnet/bundle/1` and presents its admin-signed newer bundle provisionally; the receiving peer verifies the Ed25519 admin signature, strictly newer serial, and caller membership before sending any reply, admitting the peer, and gossiping the bundle across the mesh.
+
+### Scalable peering & lazy tunneling (`node.toml`)
+
+By default, nodes only maintain EasyTier tunnels to peers permitted by the active policy (unrelated peers appear as `policy-isolated` in `irohnet status`), gossip bundles over a dynamic binary-trie Kademlia $O(\log N)$ overlay, and switch automatically to on-demand lazy dialing with an adaptive MGLRU peer pool once policy-permitted peers exceed `max_active_tunnels`:
+
+```toml
+# "auto" (default: eager up to max_active_tunnels, lazy above), "eager", or "lazy"
+tunnel_mode = "auto"
+max_active_tunnels = 32
+idle_tunnel_timeout_secs = 300
+```
+
 ## 4. Rotating membership, policy, or revoking a device
 
 1. On your offline admin machine, edit `bundle.toml` and **increment `serial`**.
