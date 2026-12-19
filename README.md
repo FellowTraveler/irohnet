@@ -46,8 +46,9 @@ and an admin-signed trust boundary.
   `bundle.signed` onto existing nodes.
 - **Private NAT traversal, relay & LAN mDNS:** Uses `iroh` `presets::Minimal` —
   zero n0 DNS/pkarr discovery and zero default public relays. Direct UDP hole
-  punching works across NAT/CGNAT, with optional LAN mDNS (`off` / `listen` /
-  `advertise`) and a self-hosted `iroh-relay 1.7.0` fallback enforcing
+  punching works across NAT/CGNAT, with LAN mDNS (`listen` by default,
+  `advertise` for LAN servers, `off` to disable; forced `off` under
+  `relay_only`) and a self-hosted `iroh-relay 1.7.0` fallback enforcing
   `iroh-relay-v3`, `[access] allowlist`, optional bearer auth, and live
   reconnect when relays are rotated or removed.
 - **Multi-mesh, multi-identity & Tailscale coexistence:** Runs cleanly
@@ -98,10 +99,11 @@ ssh mac-intel.mesh
 ### Components
 
 - **`easytier-core` / `easytier` (minimal upstream seam):** Generic
-  `NativeExternalTransport` listener/connector seam and an
-  `AllowedTunnelTypes` admission gate (`["iroh"]` in mesh mode). Upstream
-  EasyTier behavior is unchanged when no external transport is registered; all
-  2089 upstream tests pass.
+  `NativeExternalTransport` listener/connector seam, `AllowedTunnelTypes`
+  admission gate (`["iroh"]` in mesh mode), shared-subnet TUN support for
+  co-hosted identities, and pending-admission protection against idle peer
+  reaping. Upstream EasyTier behavior is unchanged when no external transport
+  is registered.
 - **`easytier-iroh/` (new workspace crate & `irohnet` binary):**
   - `key_store` — `0600` (and Linux root-owned `0640`/`0440`) device/admin
     Ed25519 keys with `fstat`/ACL checks and exclusive daemon lock.
@@ -154,12 +156,14 @@ sudo irohnet init --key /etc/irohnet/device.key
 
 ### 3. Author and sign the mesh bundle
 
-Create `bundle.toml`:
+Create `bundle.toml` (device names may include hierarchical dots such as
+`app.us-east`; `ports` accepts integers, `"start-end"` ranges, or `"*"`;
+`proto` accepts `"tcp"`, `"udp"`, `"icmp"`, or `"any"`):
 
 ```toml
 version = 1
 serial = 1
-network_name = "irohnet"
+network_name = "mesh"
 subnet = "10.77.0.0/16"
 relay_urls = ["https://relay.example.com/"]
 
@@ -179,7 +183,7 @@ tags = ["workstations"]
 src = ["tag:workstations"]
 dst = ["tag:workstations"]
 proto = "tcp"
-ports = [22, 5900]
+ports = [22, 5900]   # also supports ranges like "8000-8080" or "*"
 
 [[policy.rules]]
 src = ["*"]
@@ -187,68 +191,97 @@ dst = ["*"]
 proto = "icmp"
 ```
 
-Sign and verify offline:
+Sign, verify, and inspect offline:
 
 ```sh
 irohnet bundle sign --admin-key admin.key --in bundle.toml --out bundle.signed
 irohnet bundle verify --admin-pubkey "$(cat admin.pub)" --in bundle.signed
+irohnet bundle show --admin-pubkey "$(cat admin.pub)" --in bundle.signed
 ```
 
 ### 4. Configure and start each node
 
-Create `/etc/irohnet/node.toml`:
+Create `/etc/irohnet/node.toml` (or see [deploy/macos/node.toml.example](deploy/macos/node.toml.example); on Linux systemd, `bundle_path` lives in `/var/lib/irohnet/bundle.signed` so `/etc/irohnet` stays read-only):
 
 ```toml
 key_path = "/etc/irohnet/device.key"
 admin_pubkey = "<ADMIN_PUBKEY>"
-bundle_path = "/etc/irohnet/bundle.signed"
-status_socket_path = "/var/run/irohnet.sock" # Linux systemd: "/run/irohnet/irohnet.sock"
+bundle_path = "/etc/irohnet/bundle.signed"    # Linux systemd: "/var/lib/irohnet/bundle.signed"
+status_socket_path = "/var/run/irohnet.sock"  # Linux: "/run/irohnet/irohnet.sock", Windows: "\\\\.\\pipe\\irohnet-status"
 require_relay_v3 = true
-exclude_cidrs = ["100.64.0.0/10"]
-dns_listen_addr = "127.0.0.1:10053"
-dns_tld = "mesh"
+exclude_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
+dns_listen_addr = "127.0.0.1:10053"           # or "<virtual_ipv4>:53" (required for Windows NRPT)
+# dns_tld defaults to network_name from bundle.signed (e.g. "mesh"); set explicitly to override
 ```
 
-Inspect and run:
+Inspect, start, and check live status (no root required for `status`):
 
 ```sh
 irohnet info --config /etc/irohnet/node.toml
 sudo irohnet up --config /etc/irohnet/node.toml
-irohnet status --socket /var/run/irohnet.sock
+irohnet status            # auto-detects default socket/pipe; supports --config and --json
 ```
 
 ### 5. Adding new devices with one-time invites, PSK batch invites & self-bootstrap
 
-Once your mesh is bootstrapped, you don't need to copy keys or signed bundles by hand. Run `irohnet invite` on the admin machine (pass either an unsigned `bundle.toml` or an existing `bundle.signed` to update it in place; multiple concurrent `irohnet invite` sessions serialize safely via cross-process file locking):
+Once your mesh is bootstrapped, you don't need to copy keys or signed bundles by hand. Run `irohnet invite` on the admin machine — pass either an unsigned `bundle.toml` or an existing `bundle.signed` (updated in place), and feel free to run multiple invites in parallel (serialized safely via cross-process file locking):
 
 ```sh
-# Interactive single-use invite (10m default timeout, QR + URI):
+# Interactive single-use invite (10m default timeout, QR + URI; add --invert-qr on dark terminals):
 irohnet invite \
   --admin-key ~/.config/irohnet-admin/admin.key \
   --bundle ~/.config/irohnet-admin/bundle.signed \
   --name macbook-air \
   --tag workstations
 
-# Headless/batch invite with out-of-band PSK (24h default timeout; PSK is never in URI/QR):
-irohnet invite \
+# Headless/batch invite with out-of-band PSK (24h default timeout; pass PSK via env or --psk-file so it stays out of ps):
+IROHNET_INVITE_PSK="$JOIN_PSK" irohnet invite \
   --admin-key ~/.config/irohnet-admin/admin.key \
   --bundle ~/.config/irohnet-admin/bundle.signed \
-  --psk "$JOIN_PSK" \
   --max-uses 10 \
   --tag servers
 ```
 
-On the new device, join interactively (or with `--system irohnet` on Linux to set up `/etc/irohnet` read-only + `/var/lib/irohnet` + ownership automatically):
+On the new device, join via URI or stdin (`-` keeps the one-time token out of `ps` and shell history). On Linux, `--system <user>` sets up the system account, read-only `/etc/irohnet` (`0440` key), and `/var/lib/<user>` automatically (add `--multi <name>` for `irohnet@<name>.service`):
 
 ```sh
-sudo irohnet join 'irohnet://invite/...'
-# Linux turnkey system service join (with optional IROHNET_INVITE_PSK):
-sudo irohnet join --system irohnet 'irohnet://invite/...'
+# macOS / generic join:
+printf '%s\n' 'irohnet://invite/...' | sudo irohnet join -
+
+# Linux turnkey system service join (with optional IROHNET_INVITE_PSK for headless batch invites):
+printf '%s\n' 'irohnet://invite/...' | IROHNET_INVITE_PSK="$JOIN_PSK" sudo -E irohnet join --system irohnet -
 ```
 
 The joining device proves possession of its `device.key` over QUIC TLS 1.3, receives the newly signed higher-`serial` bundle, verifies it against `admin_pubkey`, and writes its local config. When the new device starts, it **self-introduces** on `irohnet/bundle/1` by presenting its signed bundle to any existing mesh peer, which verifies the signature, newer serial, and enrollment before admitting it and gossiping the update to the rest of the mesh.
 
-### 6. Optional guides
+### 6. CLI & `node.toml` Quick Reference
+
+| Command | Purpose |
+| --- | --- |
+| `irohnet init --key <path>` | Create a `0600` device key (idempotent) and print its `endpoint_id`. |
+| `irohnet info --config <node.toml>` | Show local `endpoint_id`, config, and active bundle summary without binding sockets. |
+| `irohnet up --config <node.toml>` | Run the node daemon (optional `--log-file`, `--log-max-bytes`, `--log-keep`). |
+| `irohnet status [--config \| --socket] [--json]` | Query live peers, paths, MTU, guard counters, and bundle serial (non-root). |
+| `irohnet bundle {keygen,sign,verify,show}` | Offline admin keygen, signing, signature verification, and bundle inspection. |
+| `irohnet dns resolver-config --config <node.toml>` | Print copy-pasteable macOS `/etc/resolver/`, Linux `resolvectl`, and Windows NRPT setup. |
+| `irohnet invite [options]` | Host a temporary `irohnet/enroll/1` QR/link or PSK batch enrollment session. |
+| `irohnet join [--system <user>] [--multi <name>] <uri\|->` | Enroll a device and write its key, verified bundle, and `node.toml`. |
+
+Key optional `node.toml` settings beyond the Quick Start:
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `tunnel_mode` | `"auto"` | `"auto"` (eager up to `max_active_tunnels`, lazy above), `"eager"`, or `"lazy"`. |
+| `max_active_tunnels` | `32` | Target active data-plane tunnel pool size before adaptive MGLRU lazy eviction. |
+| `idle_tunnel_timeout_secs` | `300` | Seconds of inactivity before a lazy tunnel is reaped (`0x1006`). |
+| `mdns` | `"listen"` | LAN discovery: `"listen"`, `"advertise"` (LAN servers), or `"off"` (forced `"off"` if `relay_only`). |
+| `relay_only` / `require_relay_v3` | `false` / `false` | Force relay-only transport (no direct UDP) / require `iroh-relay-v3`. |
+| `relay_auth_token` | unset | Bearer token (`Authorization: Bearer ...`) for private `iroh-relay` servers. |
+| `extra_key_paths` | `[]` | Additional `0600`/`0440` device keys co-hosted over one shared TUN device. |
+| `serial_state_path` | `<bundle>.serial` | Custom writable path for anti-rollback serial state (keeps `/etc` read-only). |
+| `accept_routes` / `use_exit_node` / `exit_routes` | `true` / unset / `[]` | Signed peer subnet routing and exit-node selection (see [docs/ROUTES.md](docs/ROUTES.md)). |
+
+### 7. Optional guides
 
 - **Self-hosted relay:** [docs/RELAY.md](docs/RELAY.md) and [deploy/relay/](deploy/relay/)
 - **Mesh DNS (`<name>.<network>` via `/etc/resolver/`, `systemd-resolved`, or Windows NRPT):** [docs/DNS.md](docs/DNS.md) (`irohnet dns resolver-config --config /etc/irohnet/node.toml`)
@@ -260,7 +293,7 @@ The joining device proves possession of its `device.key` over QUIC TLS 1.3, rece
 ## Testing
 
 ```sh
-# Unit + integration tests (macOS and Linux):
+# Unit + integration tests (macOS, Linux, and Windows):
 cargo test -p easytier-iroh
 
 # Lint & formatting:

@@ -16,7 +16,7 @@
   - *按需懒拨号与自适应 MGLRU 连接池*：当节点数超过 `max_active_tunnels`（或设为 `tunnel_mode = "lazy"`）时，首包触发建链并重放初始突发数据包；借鉴 Linux MGLRU 4 代 / 4 层淘汰与 ghost-refault 自适应容量调节保留高频热点对端，空闲隧道自动回收（`0x1006`）。
   - *动态二进制前缀树 Kademlia Gossip*：Bundle 同步按已知成员数 $N$ 自动缩放桶宽，以 $O(\log N)$ 连接完成全网扩散，并结合退避故障转移与随机反熵对端。
 - **零手工拷贝入网与自主引导**：支持一次性二维码/链接及免交互 PSK 批量邀请（`irohnet invite` / `irohnet join`），多并发邀请通过跨进程文件锁防 `serial`/IP 冲突。新入网设备启动后直接通过 `irohnet/bundle/1` 临时准入通道向任意在线节点出示管理员签名的新版 Bundle（独立 4 并发池、3 秒超时、令牌桶限流、60 秒负冷却、验签与成员校验前零信息泄露），校验通过后即刻入网并自动向全网扩散。
-- **私有 NAT 穿透、自建中继与局域网 mDNS**：采用 iroh `presets::Minimal` 模式——完全禁用 n0 公共 DNS/pkarr 发现与公共默认中继；支持跨 NAT/CGNAT 的 UDP 直连打洞、可选局域网 mDNS（`off` / `listen` / `advertise`），以及强制 `iroh-relay-v3`、白名单、可选 Bearer Token 鉴权和中继变更自动重连的自托管 `iroh-relay 1.7.0`。
+- **私有 NAT 穿透、自建中继与局域网 mDNS**：采用 iroh `presets::Minimal` 模式——完全禁用 n0 公共 DNS/pkarr 发现与公共默认中继；支持跨 NAT/CGNAT 的 UDP 直连打洞、局域网 mDNS（默认 `listen`，局域网服务器可设为 `advertise`，也可设为 `off`，`relay_only` 时强制关闭），以及强制 `iroh-relay-v3`、白名单、可选 Bearer Token 鉴权和中继变更自动重连的自托管 `iroh-relay 1.7.0`。
 - **多网格、多身份与 Tailscale 和平共存**：默认使用 `10.77.0.0/16` 并排除 `100.64.0.0/10`；支持 Linux `irohnet@.service` 多网并发、单进程 `extra_key_paths` 多身份共享 TUN、运行时 `/etc` 只读（`StateDirectory`）以及支持层级点分主机名、回环或虚拟 TUN IP 监听的权威网格 DNS（`dns_tld` 默认继承 `network_name`）。
 
 ## 架构概览
@@ -51,7 +51,7 @@ ssh mac-intel.mesh
 
 ### 模块组成
 
-- **`easytier-core` / `easytier`（极简上游接口层）**：仅添加通用的 `NativeExternalTransport` 外部传输扩展点与 `AllowedTunnelTypes` 隧道准入闸门（网格模式下限定为 `["iroh"]`）。未注册外部传输时与上游 EasyTier 行为完全一致，全部 2089 项上游测试保持通过。
+- **`easytier-core` / `easytier`（极简上游接口层）**：仅添加通用的 `NativeExternalTransport` 外部传输扩展点、`AllowedTunnelTypes` 隧道准入闸门（网格模式下限定为 `["iroh"]`）、多身份共享子网 TUN 支持与待准入连接防误清理保护；未注册外部传输时与上游 EasyTier 行为完全一致。
 - **`easytier-iroh/`（独立 workspace crate 与 `irohnet` 可执行文件）**：
   - `key_store`：`0600` 设备与管理员 Ed25519 密钥存储、`fstat` 权限校验与守护进程互斥锁。
   - `endpoint` / `path_selector` / `admission`：`presets::Minimal` 端点、`MeshPathSelector`（防止 TUN-in-TUN 路由环路与误用 Tailscale 隧道）与 `EndpointHooks` 准入白名单。
@@ -98,26 +98,28 @@ irohnet bundle verify --admin-pubkey "$(cat admin.pub)" --in bundle.signed
 ```sh
 irohnet info --config /etc/irohnet/node.toml
 sudo irohnet up --config /etc/irohnet/node.toml
-# 运行时非 root 查询状态：
-meshctl status
+# 运行时非 root 查询状态（自动检测默认套接字/Windows 命名管道，支持 --json）：
+irohnet status
 ```
 
-### 5. 使用一次性邀请链接 / 二维码快速加入新设备
+### 5. 使用一次性邀请链接 / 二维码或 PSK 批量快速加入新设备
 
-网格初始化完成后，后续新增电脑或服务器无需再手动拷贝公钥或配置文件。在持有离线 `admin.key` 与 `bundle.toml` 的管理员机器上运行：
+网格初始化完成后，后续新增电脑或服务器无需再手动拷贝公钥或签名 Bundle。在持有离线 `admin.key` 与 `bundle.toml` / `bundle.signed` 的管理员机器上运行（多并发邀请自动通过文件锁串行化）：
 
 ```sh
 irohnet invite \
   --admin-key ~/.config/irohnet-admin/admin.key \
-  --bundle-toml ~/.config/irohnet-admin/bundle.toml \
+  --bundle ~/.config/irohnet-admin/bundle.signed \
   --name macbook-air \
   --tag workstations
 ```
 
-该命令会启动一个临时的一次性 iroh QUIC 端点（`irohnet/enroll/1`），生成 128 位随机一次性令牌（默认 10 分钟过期），在终端显示二维码（深色终端可加 `--invert-qr`）和加入命令：
+该命令会启动一个临时的一次性 iroh QUIC 端点（`irohnet/enroll/1`），生成 128 位随机一次性令牌（默认 10 分钟过期，带外 `IROHNET_INVITE_PSK` / `--psk-file` 批量模式默认 24 小时），在终端显示二维码（深色终端可加 `--invert-qr`）和加入命令（通过 `-` 从 stdin 读入链接可避免密钥出现在 `ps` 与历史记录中）：
 
 ```sh
-sudo irohnet join 'irohnet://invite/...'
+printf '%s\n' 'irohnet://invite/...' | sudo irohnet join -
+# Linux 一键系统服务部署（自动配置只读 /etc/irohnet 与 /var/lib/irohnet）：
+printf '%s\n' 'irohnet://invite/...' | IROHNET_INVITE_PSK="$JOIN_PSK" sudo -E irohnet join --system irohnet -
 ```
 
 新设备通过 QUIC TLS 1.3 证明其 `device.key` 所有权；支持单次交互确认与带外 PSK 批量邀请（`--psk` + `--max-uses`），支持直接就地更新 `bundle.signed` 且并发 `irohnet invite` 通过文件锁自动串行化。Linux 设备可使用 `sudo irohnet join --system irohnet '...'` 一键完成系统用户与只读 `/etc/irohnet` 部署。新设备启动后无需手动拷贝 `bundle.signed` 到旧节点，会自动通过 `irohnet/bundle/1` 向任意在线节点出示签名 Bundle 完成自助入网与全网同步。

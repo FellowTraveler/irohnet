@@ -26,3 +26,14 @@ dns_tld = "mesh"
 accept_routes = true
 # Optional: route internet traffic through an authorized exit node device name.
 # use_exit_node = "mac-home"
+
+# Data-plane tunnel pooling ("auto" default: eager up to max_active_tunnels,
+# on-demand lazy dialing with adaptive MGLRU eviction above; or "eager" / "lazy").
+# tunnel_mode = "auto"
+# max_active_tunnels = 32
+# idle_tunnel_timeout_secs = 300
+
+# Optional: host additional mesh identities in this process over one shared TUN.
+# extra_key_paths = ["/etc/irohnet/service-a.key"]
+# Optional: store monotonic anti-rollback serial state outside /etc.
+# serial_state_path = "/var/lib/irohnet/bundle.signed.serial"
