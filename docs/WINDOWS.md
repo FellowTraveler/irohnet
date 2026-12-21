@@ -7,7 +7,53 @@
 - **NTFS ACL hardening + `LockFileEx`** in `key_store_windows.rs` (strips inherited ACEs on newly generated `device.key`, grants access only to `SYSTEM`, `Administrators`, and the creating user, rejects symlinks/reparse points, and falls back to `device.pub` when `irohnet info` runs while the daemon holds the mandatory lock)
 - **Windows NRPT** (Name Resolution Policy Table) for split-DNS (`*.<network_name>`) without touching global DNS
 
-## 1. Building on Windows
+## 1. Quick Install from a Release Zip (PowerShell as Administrator)
+
+Download `irohnet-<version>-x86_64-pc-windows-msvc.zip` from GitHub Releases. The release zip includes `irohnet.exe`, the official WHQL-signed `wintun.dll`, and `deploy\windows\install-windows.ps1`.
+
+```powershell
+# Strip Mark-of-the-Web before extracting so Windows doesn't flag the downloaded files:
+Unblock-File .\irohnet-*-x86_64-pc-windows-msvc.zip
+Expand-Archive .\irohnet-*-x86_64-pc-windows-msvc.zip -DestinationPath .\irohnet-release
+cd .\irohnet-release\irohnet-*-x86_64-pc-windows-msvc
+
+# Install irohnet.exe + wintun.dll into C:\Program Files\irohnet, lock down C:\ProgramData\irohnet,
+# and register a boot-time SYSTEM Scheduled Task (auto-restarts on failure, runs without login/UAC):
+powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1
+
+# Join via invite link (writes device.key, bundle.signed, node.toml to C:\ProgramData\irohnet):
+irohnet.exe join --psk "$env:JOIN_PSK" 'irohnet://invite/...'
+
+# Start the background service immediately (starts automatically on every reboot after this):
+Start-ScheduledTask -TaskName irohnet
+
+# Verify live mesh status (open a new PowerShell or use the full path if PATH hasn't refreshed):
+& "C:\Program Files\irohnet\irohnet.exe" status
+```
+
+To manage the background service later:
+```powershell
+Get-ScheduledTask -TaskName irohnet
+Stop-ScheduledTask -TaskName irohnet
+Start-ScheduledTask -TaskName irohnet
+Get-Content C:\ProgramData\irohnet\irohnet.log -Tail 50
+```
+
+Pass `-SkipTask` to `install-windows.ps1` if you only want foreground CLI usage (`irohnet.exe up --config C:\ProgramData\irohnet\node.toml`).
+
+## 2. Unsigned Binary Warnings (SmartScreen / Defender / Smart App Control)
+
+Release builds are not yet Authenticode-signed. Because of that, Windows may block downloaded binaries/scripts on first run:
+
+- **PowerShell refuses to run `install-windows.ps1`:** run `Unblock-File` on the zip before extracting and invoke with `powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1`.
+- **Windows Defender SmartScreen popup:** click **More info → Run anyway** (or run `Unblock-File "C:\Program Files\irohnet\irohnet.exe"`).
+- **Windows Defender AV quarantine/block:** add an exclusion for the install folder in Administrator PowerShell:
+  ```powershell
+  Add-MpPreference -ExclusionPath "C:\Program Files\irohnet"
+  ```
+- **Windows 11 Smart App Control (hard block with no "Run anyway"):** Smart App Control blocks unsigned executables downloaded from the internet. Until releases are Authenticode-signed, either build locally on the Windows machine (section 3 below) or disable Smart App Control in Windows Security.
+
+## 3. Building from Source on Windows
 
 Prerequisites:
 - Rust toolchain (`rustup`, Rust 1.95+) with MSVC build tools (Visual Studio Build Tools with C++ workload)
@@ -16,29 +62,12 @@ Prerequisites:
 ```powershell
 cargo build --locked --release -p easytier-iroh --bin irohnet
 cargo test --locked -p easytier-iroh
+
+# Install the locally built binary + bundled wintun.dll and register the boot-time task:
+powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1
 ```
 
-The release binary is produced at `target\release\irohnet.exe`.
-
-## 2. Wintun driver DLL
-
-Place the matching `wintun.dll` (from [wintun.net](https://www.wintun.net/), `amd64` for x86_64) in the same directory as `irohnet.exe` (`C:\Program Files\irohnet\wintun.dll`).
-
-## 3. Installing and joining a mesh (PowerShell as Administrator)
-
-```powershell
-# Install binary and create C:\ProgramData\irohnet with restricted ACLs:
-.\deploy\windows\install-windows.ps1 -BinaryPath .\target\release\irohnet.exe -WintunDll .\wintun.dll
-
-# Join via invite link (writes device.key, bundle.signed, node.toml to C:\ProgramData\irohnet):
-irohnet.exe join --psk "$env:JOIN_PSK" 'irohnet://invite/...'
-
-# Test in the foreground first:
-irohnet.exe up --config C:\ProgramData\irohnet\node.toml
-
-# Query live status from another PowerShell window:
-irohnet.exe status
-```
+`install-windows.ps1` automatically picks up `target\release\irohnet.exe` and `easytier\third_party\x86_64\wintun.dll` when run from a repository checkout (or pass `-BinaryPath` and `-WintunDll` explicitly).
 
 ## 4. Split-DNS with Windows NRPT
 
@@ -62,10 +91,13 @@ To remove the NRPT rule later:
 Get-DnsClientNrptRule | Where-Object { $_.Namespace -eq ".corp" } | Remove-DnsClientNrptRule -Force
 ```
 
-## 5. Background execution & future Windows Service SCM notes
+## 5. Uninstalling & Future Native Windows Service Notes
 
-`deploy\windows\install-windows.ps1` registers a `SYSTEM` Scheduled Task (`irohnet`) that starts at boot and restarts on failure — zero external wrapper dependencies.
+To stop and remove the Scheduled Task and `C:\Program Files\irohnet` (preserving `C:\ProgramData\irohnet` unless `-Purge` is passed):
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy\windows\uninstall-windows.ps1
+```
 
-For a native Windows Service Control Manager (SCM) integration (so `sc.exe start irohnet` / Services.msc control it directly without a wrapper):
+For a future native Windows Service Control Manager (SCM) integration (so `sc.exe start irohnet` / Services.msc control it directly without a Scheduled Task):
 - Add a `#[cfg(windows)]` subcommand (`irohnet service run`) using the `windows-service` crate that invokes `cmd_up` inside `service_dispatcher::start` and wires `ServiceControl::Stop` / `Shutdown` into `up_cmd.rs`'s shutdown token.
-- Add a Windows MSI / WiX or Inno Setup bundle packaging `irohnet.exe` + signed `wintun.dll` + automatic NRPT rule registration.
+- Wire Authenticode code signing (Azure Trusted Signing or SignPath Foundation) into `.github/workflows/irohnet-release.yml`, and package an MSI / WiX installer with automatic NRPT rule registration.

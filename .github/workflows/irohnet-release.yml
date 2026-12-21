@@ -199,6 +199,18 @@ jobs:
       - name: Build release binary (windows-x86_64)
         shell: pwsh
         run: cargo build --locked --release -p easytier-iroh --bin irohnet
+      - name: Lint Windows PowerShell scripts
+        shell: pwsh
+        run: |
+          foreach ($script in @("deploy\windows\install-windows.ps1", "deploy\windows\uninstall-windows.ps1")) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error $_.ToString() }
+              exit 1
+            }
+          }
       - name: Package Windows zip
         shell: pwsh
         env:
@@ -209,6 +221,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "$stage\deploy\windows" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Copy-Item "target\release\irohnet.exe" "$stage\"
+          Copy-Item "easytier\third_party\x86_64\wintun.dll" "$stage\"
           Copy-Item "LICENSE", "README.md", "docs\WINDOWS.md" "$stage\"
           Copy-Item "deploy\windows\*" "$stage\deploy\windows\"
           Compress-Archive -Path $stage -DestinationPath "dist\irohnet-$($env:VERSION)-$target.zip" -Force

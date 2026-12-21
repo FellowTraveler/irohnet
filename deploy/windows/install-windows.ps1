@@ -1,34 +1,76 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-  Installs irohnet.exe on Windows, creates C:\ProgramData\irohnet with restricted
-  ACLs, and optionally registers a SYSTEM boot-time Scheduled Task.
+  Installs irohnet.exe + wintun.dll on Windows, creates C:\ProgramData\irohnet with
+  restricted ACLs, and registers a boot-time SYSTEM Scheduled Task by default.
 #>
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$BinaryPath,
-
+    [string]$BinaryPath = "",
     [string]$WintunDll = "",
     [string]$InstallDir = "C:\Program Files\irohnet",
     [string]$DataDir = "C:\ProgramData\irohnet",
-    [switch]$RegisterTask
+    [switch]$RegisterTask,
+    [switch]$SkipTask
 )
 
 $ErrorActionPreference = "Stop"
 
-if (-not (Test-Path $BinaryPath)) {
-    throw "irohnet binary not found at $BinaryPath"
+# Auto-detect irohnet.exe when run from an extracted release zip or repo checkout.
+if ($BinaryPath -eq "") {
+    $candidates = @(
+        (Join-Path $PSScriptRoot "..\..\irohnet.exe"),
+        (Join-Path $PSScriptRoot "..\..\target\release\irohnet.exe")
+    )
+    foreach ($candidate in $candidates) {
+        if (Test-Path $candidate) {
+            $BinaryPath = (Resolve-Path $candidate).Path
+            break
+        }
+    }
 }
+if ($BinaryPath -eq "" -or -not (Test-Path $BinaryPath)) {
+    throw "irohnet.exe not found (pass -BinaryPath <path-to-irohnet.exe>)"
+}
+$BinaryPath = (Resolve-Path $BinaryPath).Path
+
+# Auto-detect wintun.dll next to irohnet.exe or in the repo's third_party directory.
+if ($WintunDll -eq "") {
+    $binDir = Split-Path -Parent $BinaryPath
+    $dllCandidates = @(
+        (Join-Path $binDir "wintun.dll"),
+        (Join-Path $PSScriptRoot "..\..\easytier\third_party\x86_64\wintun.dll")
+    )
+    foreach ($candidate in $dllCandidates) {
+        if (Test-Path $candidate) {
+            $WintunDll = (Resolve-Path $candidate).Path
+            break
+        }
+    }
+} elseif (-not (Test-Path $WintunDll)) {
+    throw "wintun.dll not found at $WintunDll"
+}
+
+$installedExe = Join-Path $InstallDir "irohnet.exe"
+$installedDll = Join-Path $InstallDir "wintun.dll"
+
+# Stop any running irohnet task/process so upgrading in place doesn't hit file locks.
+$existingTask = Get-ScheduledTask -TaskName "irohnet" -ErrorAction SilentlyContinue
+if ($null -ne $existingTask) {
+    Stop-ScheduledTask -TaskName "irohnet" -ErrorAction SilentlyContinue
+}
+Get-Process -Name "irohnet" -ErrorAction SilentlyContinue | Stop-Process -Force
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 
-Copy-Item -Force $BinaryPath (Join-Path $InstallDir "irohnet.exe")
+Copy-Item -Force $BinaryPath $installedExe
+Unblock-File -Path $installedExe -ErrorAction SilentlyContinue
+
 if ($WintunDll -ne "") {
-    if (-not (Test-Path $WintunDll)) {
-        throw "wintun.dll not found at $WintunDll"
-    }
-    Copy-Item -Force $WintunDll (Join-Path $InstallDir "wintun.dll")
+    Copy-Item -Force $WintunDll $installedDll
+    Unblock-File -Path $installedDll -ErrorAction SilentlyContinue
+} elseif (-not (Test-Path $installedDll)) {
+    throw "wintun.dll not found beside irohnet.exe or in $InstallDir (pass -WintunDll <path-to-amd64-wintun.dll>)"
 }
 
 # Restrict C:\ProgramData\irohnet to SYSTEM and Administrators only.
@@ -40,17 +82,47 @@ if ($machinePath -notlike "*$InstallDir*") {
     [Environment]::SetEnvironmentVariable("Path", "$machinePath;$InstallDir", "Machine")
 }
 
-if ($RegisterTask) {
-    $exe = Join-Path $InstallDir "irohnet.exe"
-    $cfg = Join-Path $DataDir "node.toml"
+# Register the boot-time SYSTEM Scheduled Task by default (keep -RegisterTask for compatibility).
+$shouldRegisterTask = (-not $SkipTask) -or $RegisterTask
+$cfg = Join-Path $DataDir "node.toml"
+if ($shouldRegisterTask) {
     $log = Join-Path $DataDir "irohnet.log"
-    $action = New-ScheduledTaskAction -Execute $exe -Argument "up --config `"$cfg`" --log-file `"$log`""
+    $action = New-ScheduledTaskAction `
+        -Execute $installedExe `
+        -Argument "up --config `"$cfg`" --log-file `"$log`"" `
+        -WorkingDirectory $InstallDir
     $trigger = New-ScheduledTaskTrigger -AtStartup
-    $principal = New-ScheduledTaskPrincipal -UserId "NT AUTHORITY\SYSTEM" -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
-    Register-ScheduledTask -TaskName "irohnet" -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
-    Write-Host "Registered boot-time Scheduled Task 'irohnet' (run 'Start-ScheduledTask -TaskName irohnet' after joining)."
+    $principal = New-ScheduledTaskPrincipal `
+        -UserId "NT AUTHORITY\SYSTEM" `
+        -LogonType ServiceAccount `
+        -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet `
+        -AllowStartIfOnBatteries `
+        -DontStopIfGoingOnBatteries `
+        -RestartCount 999 `
+        -RestartInterval (New-TimeSpan -Minutes 1) `
+        -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask `
+        -TaskName "irohnet" `
+        -Action $action `
+        -Trigger $trigger `
+        -Principal $principal `
+        -Settings $settings `
+        -Force | Out-Null
+    Write-Host "Registered boot-time SYSTEM Scheduled Task 'irohnet' (WorkingDirectory: $InstallDir)."
 }
 
-Write-Host "Installed irohnet to $InstallDir (config dir: $DataDir)."
-Write-Host "Next: irohnet.exe join --out-dir `"$DataDir`" 'irohnet://invite/...'"
+Write-Host "Installed irohnet.exe and wintun.dll to $InstallDir (config dir: $DataDir)."
+if ($shouldRegisterTask -and (Test-Path $cfg)) {
+    Start-ScheduledTask -TaskName "irohnet"
+    Write-Host "Started Scheduled Task 'irohnet'. Check status with: & `"$installedExe`" status"
+} else {
+    Write-Host "Next steps (in Administrator PowerShell):"
+    Write-Host "  1. irohnet.exe join --psk-file <psk.txt> `"irohnet://invite/...`""
+    if ($shouldRegisterTask) {
+        Write-Host "  2. Start-ScheduledTask -TaskName irohnet"
+        Write-Host "  3. irohnet.exe status"
+    } else {
+        Write-Host "  2. irohnet.exe up --config `"$cfg`""
+    }
+}
