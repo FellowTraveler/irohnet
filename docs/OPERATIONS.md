@@ -61,19 +61,19 @@ sudo ./deploy/macos/uninstall-macos.sh --purge   # removes everything
 Download and install directly from the [GitHub Releases](https://github.com/FellowTraveler/irohnet/releases) page:
 
 ```sh
-sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.0/irohnet-0.1.0-1.$(uname -m).rpm"
+sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.1/irohnet-0.1.1-1.$(uname -m).rpm"
 ```
 
 The RPM installs `/usr/bin/irohnet` (plus `/usr/bin/meshctl` symlink), `/usr/lib/systemd/system/irohnet.service`, `/usr/lib/systemd/system/irohnet@.service`, `/usr/lib/sysusers.d/irohnet.conf` (creating system user `irohnet` with home `/var/lib/irohnet`), `/etc/irohnet` (`0750 root:irohnet`), and `/var/lib/irohnet` (`0750 irohnet:irohnet`). Subsequent RPM upgrades restart running `irohnet` / `irohnet@*` services automatically.
 
 ### Cutting a new official release
 
-Versions follow SemVer in `easytier-iroh/Cargo.toml` and use `irohnet-v<X.Y.Z>` git tags (keeping upstream EasyTier `v2.x.y` tags separate). Pushing a matching tag runs `.github/workflows/irohnet-release.yml`, builds and verifies RPMs on both `fedora:44` and `fedora:45`, builds macOS/Linux/Windows archives, and publishes the GitHub Release with `SHA256SUMS.txt`:
+Versions follow SemVer in `easytier-iroh/Cargo.toml` and use `irohnet-v<X.Y.Z>` git tags (keeping upstream EasyTier `v2.x.y` tags separate). Pushing a matching tag runs `.github/workflows/irohnet-release.yml`, builds and verifies RPMs on both `fedora:44` and `fedora:45`, builds macOS `.pkg` + `.tar.gz`, Linux `.tar.gz`, and Windows `.zip` (with optional SignPath Foundation Authenticode signing when `SIGNPATH_API_TOKEN` secret and `SIGNPATH_ORGANIZATION_ID` variable are set), and publishes the GitHub Release with `SHA256SUMS.txt`:
 
 ```sh
 # After bumping version in easytier-iroh/Cargo.toml and committing on main:
-git tag -a irohnet-v0.1.0 -m "irohnet 0.1.0"
-git push origin irohnet-v0.1.0
+git tag -a irohnet-v0.1.1 -m "irohnet 0.1.1"
+git push origin irohnet-v0.1.1
 ```
 
 ### Manual Linux systemd install (from source or tarball)

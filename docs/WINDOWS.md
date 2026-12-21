@@ -41,9 +41,11 @@ Get-Content C:\ProgramData\irohnet\irohnet.log -Tail 50
 
 Pass `-SkipTask` to `install-windows.ps1` if you only want foreground CLI usage (`irohnet.exe up --config C:\ProgramData\irohnet\node.toml`).
 
-## 2. Unsigned Binary Warnings (SmartScreen / Defender / Smart App Control)
+## 2. Code Signing & SmartScreen / Defender Notes
 
-Release builds are not yet Authenticode-signed. Because of that, Windows may block downloaded binaries/scripts on first run:
+Official Windows releases support Authenticode signing via SignPath Foundation (free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/); see [Code Signing Policy](../SECURITY.md#7-code-signing-policy)).
+
+For local source builds or pre-signing releases where `irohnet.exe` / `install-windows.ps1` are unsigned, Windows may block downloaded files on first run:
 
 - **PowerShell refuses to run `install-windows.ps1`:** run `Unblock-File` on the zip before extracting and invoke with `powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1`.
 - **Windows Defender SmartScreen popup:** click **More info → Run anyway** (or run `Unblock-File "C:\Program Files\irohnet\irohnet.exe"`).
