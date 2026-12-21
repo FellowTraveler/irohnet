@@ -134,14 +134,15 @@ See [docs/ARCHITECTURE-NOTES.md](docs/ARCHITECTURE-NOTES.md) and
 
 ## Quick Start
 
-### Install from GitHub Releases (Fedora 44/45 RPM, Linux, macOS, Windows)
+### Install from GitHub Releases (Fedora 44/45 RPM, macOS `.pkg`, Linux, Windows)
 
 Prebuilt releases are published under `irohnet-v<X.Y.Z>` tags on the
 [GitHub Releases](https://github.com/FellowTraveler/irohnet/releases) page
-(Fedora 44/45-verified RPMs for `x86_64` and `aarch64`, Linux/macOS tarballs,
-Windows zip, and `SHA256SUMS.txt`).
+(Fedora 44/45-verified RPMs for `x86_64` and `aarch64`, macOS `.pkg` installers
+for Apple Silicon and Intel, Linux/macOS tarballs, self-contained Windows zip
+with `wintun.dll`, and `SHA256SUMS.txt`).
 
-On Fedora 44/45 (or other recent RPM distros), install or upgrade in one step
+**Fedora 44/45 (or other recent RPM distros)** — install or upgrade in one step
 (places `/usr/bin/irohnet`, `/usr/bin/meshctl`, `/usr/lib/systemd/system/irohnet{,@}.service`,
 and the `irohnet` system account via `sysusers.d`):
 
@@ -149,13 +150,26 @@ and the `irohnet` system account via `sysusers.d`):
 sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.0/irohnet-0.1.0-1.$(uname -m).rpm"
 ```
 
-Bootstrap a new server in 3 commands (with a PSK batch invite):
+Bootstrap a new Linux server in 3 commands (with a PSK batch invite):
 
 ```sh
 sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.0/irohnet-0.1.0-1.$(uname -m).rpm"
 printf '%s\n' "$INVITE_URI" | sudo irohnet join --system irohnet --psk-file "$PSK_FILE" -
 sudo systemctl enable --now irohnet
 ```
+
+**macOS (`.pkg` installer)** — installs `/usr/local/bin/irohnet`, `/usr/local/bin/meshctl`,
+`/Library/LaunchDaemons/com.irohnet.daemon.plist`, and restarts the daemon on upgrades:
+
+```sh
+ARCH=$(uname -m | sed 's/arm64/aarch64/')
+curl -fsSLO "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.0/irohnet-0.1.0-${ARCH}-apple-darwin.pkg"
+sudo installer -pkg "irohnet-0.1.0-${ARCH}-apple-darwin.pkg" -target /
+```
+
+**Windows** — download the `x86_64-pc-windows-msvc.zip` (includes `irohnet.exe`,
+`wintun.dll`, and `deploy\windows\install-windows.ps1` with a boot-time `SYSTEM`
+Scheduled Task); see [docs/WINDOWS.md](docs/WINDOWS.md).
 
 ### Or build from source
 

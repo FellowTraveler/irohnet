@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# macOS .pkg postinstall script for irohnet.
+# Runs as root via Apple Installer after payload files are placed in /usr/local and /Library.
+set -euo pipefail
+
+CONFIG_DIR="/etc/irohnet"
+LOG_DIR="/var/log/irohnet"
+PLIST="/Library/LaunchDaemons/com.irohnet.daemon.plist"
+SHARE_DIR="/usr/local/share/irohnet"
+LEGACY_NEWSYSLOG="/etc/newsyslog.d/irohnet.conf"
+
+install -d -m 0755 -o root -g wheel "$CONFIG_DIR"
+install -d -m 0755 -o root -g wheel "$LOG_DIR"
+if [[ -f "$SHARE_DIR/node.toml.example" ]]; then
+  install -m 0644 -o root -g wheel "$SHARE_DIR/node.toml.example" "$CONFIG_DIR/node.toml.example"
+fi
+
+# Remove legacy newsyslog rule (irohnet rotates logs in-process).
+rm -f "$LEGACY_NEWSYSLOG"
+
+# Ensure LaunchDaemon plist ownership/mode match launchd requirements.
+chown root:wheel "$PLIST"
+chmod 0644 "$PLIST"
+
+# On upgrades where node.toml already exists, restart or bootstrap the daemon cleanly.
+# On fresh installs, leave the daemon stopped until `sudo irohnet join` writes node.toml.
+if [[ -f "$CONFIG_DIR/node.toml" ]]; then
+  if launchctl print system/com.irohnet.daemon >/dev/null 2>&1; then
+    launchctl kickstart -k system/com.irohnet.daemon || true
+  else
+    launchctl bootstrap system "$PLIST" || true
+  fi
+fi
+
+exit 0

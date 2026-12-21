@@ -39,6 +39,8 @@ jobs:
         run: |
           bash -n deploy/macos/install-macos.sh
           bash -n deploy/macos/uninstall-macos.sh
+          bash -n deploy/macos/pkg/build-pkg.sh
+          bash -n deploy/macos/pkg/scripts/postinstall
           bash -n deploy/linux/install-linux.sh
           bash -n deploy/linux/uninstall-linux.sh
           bash -n deploy/linux/rpm/build-rpm.sh
@@ -47,6 +49,8 @@ jobs:
           shellcheck \
             deploy/macos/install-macos.sh \
             deploy/macos/uninstall-macos.sh \
+            deploy/macos/pkg/build-pkg.sh \
+            deploy/macos/pkg/scripts/postinstall \
             deploy/linux/install-linux.sh \
             deploy/linux/uninstall-linux.sh \
             deploy/linux/rpm/build-rpm.sh \
@@ -67,6 +71,15 @@ jobs:
         run: cargo test --locked -p easytier-iroh
       - name: Build release binary (arm64)
         run: cargo build --locked --release -p easytier-iroh --bin irohnet
+      - name: Verify macOS .pkg build & payload
+        run: |
+          OUT=$(mktemp -d)
+          IROHNET_BIN="$PWD/target/release/irohnet" TARGET="aarch64-apple-darwin" OUT_DIR="$OUT" \
+            ./deploy/macos/pkg/build-pkg.sh
+          PKG=$(ls "$OUT"/irohnet-*.pkg)
+          pkgutil --payload-files "$PKG" | grep -q "./usr/local/bin/irohnet"
+          pkgutil --payload-files "$PKG" | grep -q "./Library/LaunchDaemons/com.irohnet.daemon.plist"
+          rm -rf "$OUT"
 
   macos-x86_64-cross:
     name: macOS x86_64 cross-compile

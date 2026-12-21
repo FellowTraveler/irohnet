@@ -166,7 +166,7 @@ jobs:
         run: |
           cargo build --locked --release --target ${{ matrix.target }} -p easytier-iroh --bin irohnet
           strip -x "target/${{ matrix.target }}/release/irohnet"
-      - name: Package macOS tarball
+      - name: Package macOS tarball & installer (.pkg)
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
           TARGET: ${{ matrix.target }}
@@ -177,9 +177,20 @@ jobs:
           mkdir -p "$PKG_DIR/deploy/macos"
           cp "target/${TARGET}/release/irohnet" "$PKG_DIR/"
           cp LICENSE README.md docs/OPERATIONS.md "$PKG_DIR/"
-          cp deploy/macos/* "$PKG_DIR/deploy/macos/"
+          cp deploy/macos/com.irohnet.daemon.plist \
+             deploy/macos/install-macos.sh \
+             deploy/macos/uninstall-macos.sh \
+             deploy/macos/node.toml.example \
+             "$PKG_DIR/deploy/macos/"
           tar -C "$STAGE" -czf "dist/irohnet-${VERSION}-${TARGET}.tar.gz" "irohnet-${VERSION}-${TARGET}"
           rm -rf "$STAGE"
+          IROHNET_BIN="$PWD/target/${TARGET}/release/irohnet" \
+            IROHNET_VERSION="$VERSION" \
+            TARGET="$TARGET" \
+            OUT_DIR="$PWD/dist" \
+            ./deploy/macos/pkg/build-pkg.sh
+          pkgutil --payload-files "dist/irohnet-${VERSION}-${TARGET}.pkg" | grep -q "./usr/local/bin/irohnet"
+          pkgutil --payload-files "dist/irohnet-${VERSION}-${TARGET}.pkg" | grep -q "./Library/LaunchDaemons/com.irohnet.daemon.plist"
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-${{ matrix.target }}
@@ -267,12 +278,23 @@ jobs:
           \`\`\`
           Installs \`/usr/bin/irohnet\` (\`/usr/bin/meshctl\` symlink), \`/usr/lib/systemd/system/irohnet{,@}.service\`, and the \`irohnet\` system account via \`/usr/lib/sysusers.d/irohnet.conf\`.
 
-          ### Bootstrap a new server in 3 commands
+          ### Bootstrap a new Linux server in 3 commands
           \`\`\`sh
           sudo dnf install -y "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/irohnet-${VERSION}-1.\$(uname -m).rpm"
           printf '%s\n' "\$INVITE_URI" | sudo irohnet join --system irohnet --psk-file "\$PSK_FILE" -
           sudo systemctl enable --now irohnet
           \`\`\`
+
+          ### One-step macOS \`.pkg\` install & upgrade
+          \`\`\`sh
+          ARCH=\$(uname -m | sed 's/arm64/aarch64/')
+          curl -fsSLO "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/irohnet-${VERSION}-\${ARCH}-apple-darwin.pkg"
+          sudo installer -pkg "irohnet-${VERSION}-\${ARCH}-apple-darwin.pkg" -target /
+          \`\`\`
+          Installs \`/usr/local/bin/irohnet\` (\`/usr/local/bin/meshctl\`), \`/Library/LaunchDaemons/com.irohnet.daemon.plist\`, and \`/etc/irohnet/node.toml.example\` (restarting the daemon automatically on upgrades).
+
+          ### Windows (\`x86_64-pc-windows-msvc\`)
+          Download \`irohnet-${VERSION}-x86_64-pc-windows-msvc.zip\` (includes \`irohnet.exe\`, WHQL-signed \`wintun.dll\`, and \`deploy\\windows\\install-windows.ps1\` which registers a boot-time \`SYSTEM\` Scheduled Task). See \`docs/WINDOWS.md\`.
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then
