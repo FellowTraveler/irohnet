@@ -41,11 +41,9 @@ Get-Content C:\ProgramData\irohnet\irohnet.log -Tail 50
 
 Pass `-SkipTask` to `install-windows.ps1` if you only want foreground CLI usage (`irohnet.exe up --config C:\ProgramData\irohnet\node.toml`).
 
-## 2. Code Signing & SmartScreen / Defender Notes
+## 2. SmartScreen / Defender Notes (Unsigned Windows Releases)
 
-Official Windows releases support Authenticode signing via SignPath Foundation (free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/); see [Code Signing Policy](../SECURITY.md#7-code-signing-policy)).
-
-For local source builds or pre-signing releases where `irohnet.exe` / `install-windows.ps1` are unsigned, Windows may block downloaded files on first run:
+Bundled `wintun.dll` carries its upstream WireGuard/Microsoft WHQL signature, while `irohnet.exe` and the PowerShell helper scripts are currently unsigned. Because of that, Windows may block downloaded files on first run:
 
 - **PowerShell refuses to run `install-windows.ps1`:** run `Unblock-File` on the zip before extracting and invoke with `powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1`.
 - **Windows Defender SmartScreen popup:** click **More info → Run anyway** (or run `Unblock-File "C:\Program Files\irohnet\irohnet.exe"`).
@@ -102,4 +100,4 @@ powershell -ExecutionPolicy Bypass -File .\deploy\windows\uninstall-windows.ps1
 
 For a future native Windows Service Control Manager (SCM) integration (so `sc.exe start irohnet` / Services.msc control it directly without a Scheduled Task):
 - Add a `#[cfg(windows)]` subcommand (`irohnet service run`) using the `windows-service` crate that invokes `cmd_up` inside `service_dispatcher::start` and wires `ServiceControl::Stop` / `Shutdown` into `up_cmd.rs`'s shutdown token.
-- Wire Authenticode code signing (Azure Trusted Signing or SignPath Foundation) into `.github/workflows/irohnet-release.yml`, and package an MSI / WiX installer with automatic NRPT rule registration.
+- Wire Authenticode code signing into `.github/workflows/irohnet-release.yml`, and package an MSI / WiX installer with automatic NRPT rule registration.

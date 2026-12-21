@@ -136,17 +136,7 @@ cargo +nightly fuzz run invite -- -max_total_time=60
   IPv4 mesh devices, signed IPv4 subnet routes, and signed IPv4 exit nodes are
   supported.
 
-## 7. Code Signing Policy
-
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
-
-- **Scope of signed binaries:** Official Windows release artifacts built from tagged releases of `FellowTraveler/irohnet` (`irohnet.exe`, `deploy/windows/install-windows.ps1`, and `deploy/windows/uninstall-windows.ps1`). Bundled `wintun.dll` carries its original WireGuard/Microsoft WHQL signature and is not re-signed.
-- **Trusted build pipeline:** All signed binaries are compiled exclusively on GitHub-hosted runners by `.github/workflows/irohnet-release.yml`, uploaded as immutable GitHub Actions artifacts, and submitted directly to SignPath's HSM via `signpath/github-action-submit-signing-request`. Private signing keys never leave SignPath's HSM.
-- **Team roles:**
-  - Committers, reviewers, and release approvers: repository maintainers (`FellowTraveler`).
-- **Privacy:** `irohnet` collects and transmits zero telemetry, analytics, or crash reports. It disables third-party discovery (`iroh` `presets::Minimal`) and communicates solely with the operator's configured mesh peers and self-hosted relays.
-
-## 8. Reporting Vulnerabilities
+## 7. Reporting Vulnerabilities
 
 Please report security issues privately via GitHub Security Advisories on the
 repository rather than opening a public issue.

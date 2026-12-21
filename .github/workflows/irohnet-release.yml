@@ -15,11 +15,6 @@ on:
         type: boolean
         default: false
         required: true
-      signpath_policy:
-        description: "SignPath signing policy slug (defaults to release-signing; use test-signing for dry runs)"
-        type: string
-        default: "release-signing"
-        required: false
 
 permissions:
   contents: read
@@ -233,81 +228,18 @@ jobs:
       - name: Verify Windows installer, join, SYSTEM task & uninstall E2E
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts\test-windows-installer.ps1
-      - name: Check SignPath configuration
-        id: signpath-check
-        shell: pwsh
-        env:
-          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
-          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-        run: |
-          if ($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORGANIZATION_ID) {
-            "enabled=true" >> $env:GITHUB_OUTPUT
-            Write-Host "SignPath code signing is ENABLED."
-          } else {
-            "enabled=false" >> $env:GITHUB_OUTPUT
-            Write-Host "::warning::SignPath secrets/vars not configured (SIGNPATH_API_TOKEN + SIGNPATH_ORGANIZATION_ID); packaging unsigned Windows files."
-          }
-      - name: Stage unsigned Windows files for SignPath
-        if: steps.signpath-check.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path "signpath-unsigned" | Out-Null
-          Copy-Item "target\release\irohnet.exe" "signpath-unsigned\"
-          Copy-Item "deploy\windows\install-windows.ps1" "signpath-unsigned\"
-          Copy-Item "deploy\windows\uninstall-windows.ps1" "signpath-unsigned\"
-      - name: Upload unsigned Windows artifact for SignPath
-        if: steps.signpath-check.outputs.enabled == 'true'
-        id: signpath-upload
-        uses: actions/upload-artifact@v4
-        with:
-          name: signpath-unsigned-windows-x86_64
-          path: signpath-unsigned/*
-          if-no-files-found: error
-          retention-days: 1
-      - name: Sign Windows files via SignPath Foundation
-        if: steps.signpath-check.outputs.enabled == 'true'
-        uses: signpath/github-action-submit-signing-request@v3
-        with:
-          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
-          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
-          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'irohnet' }}
-          signing-policy-slug: ${{ inputs.signpath_policy || 'release-signing' }}
-          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || 'windows-zip' }}
-          github-artifact-id: ${{ steps.signpath-upload.outputs.artifact-id }}
-          wait-for-completion: true
-          output-artifact-directory: ./signpath-signed
-      - name: Verify SignPath Authenticode signatures
-        if: steps.signpath-check.outputs.enabled == 'true'
-        shell: pwsh
-        run: |
-          foreach ($f in @("irohnet.exe", "install-windows.ps1", "uninstall-windows.ps1")) {
-            $path = Join-Path "signpath-signed" $f
-            if (-not (Test-Path $path)) { throw "Missing signed file from SignPath: $path" }
-            $sig = Get-AuthenticodeSignature -FilePath $path
-            Write-Host "$f signature status: $($sig.Status) ($($sig.SignerCertificate.Subject))"
-            if ($sig.Status -ne "Valid") {
-              throw "Invalid Authenticode signature on ${path}: $($sig.Status) ($($sig.StatusMessage))"
-            }
-          }
       - name: Package Windows zip
         shell: pwsh
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
-          SIGNED: ${{ steps.signpath-check.outputs.enabled }}
         run: |
           $target = "x86_64-pc-windows-msvc"
           $stage = Join-Path $env:RUNNER_TEMP "irohnet-$($env:VERSION)-$target"
           New-Item -ItemType Directory -Force -Path "$stage\deploy\windows" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          if ($env:SIGNED -eq "true") {
-            Copy-Item "signpath-signed\irohnet.exe" "$stage\"
-            Copy-Item "signpath-signed\install-windows.ps1" "$stage\deploy\windows\"
-            Copy-Item "signpath-signed\uninstall-windows.ps1" "$stage\deploy\windows\"
-          } else {
-            Copy-Item "target\release\irohnet.exe" "$stage\"
-            Copy-Item "deploy\windows\install-windows.ps1" "$stage\deploy\windows\"
-            Copy-Item "deploy\windows\uninstall-windows.ps1" "$stage\deploy\windows\"
-          }
+          Copy-Item "target\release\irohnet.exe" "$stage\"
+          Copy-Item "deploy\windows\install-windows.ps1" "$stage\deploy\windows\"
+          Copy-Item "deploy\windows\uninstall-windows.ps1" "$stage\deploy\windows\"
           Copy-Item "easytier\third_party\x86_64\wintun.dll" "$stage\"
           Copy-Item "LICENSE", "README.md", "docs\WINDOWS.md" "$stage\"
           Compress-Archive -Path $stage -DestinationPath "dist\irohnet-$($env:VERSION)-$target.zip" -Force

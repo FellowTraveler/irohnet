@@ -171,9 +171,6 @@ sudo installer -pkg "irohnet-0.1.1-${ARCH}-apple-darwin.pkg" -target /
 `wintun.dll`, and `deploy\windows\install-windows.ps1` with a boot-time `SYSTEM`
 Scheduled Task); see [docs/WINDOWS.md](docs/WINDOWS.md).
 
-Free code signing provided by [SignPath.io](https://signpath.io/), certificate by
-[SignPath Foundation](https://signpath.org/) — see [Code Signing Policy](SECURITY.md#7-code-signing-policy).
-
 ### Or build from source
 
 Requires Rust `1.95` (pinned by [rust-toolchain.toml](rust-toolchain.toml)).

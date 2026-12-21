@@ -68,7 +68,7 @@ The RPM installs `/usr/bin/irohnet` (plus `/usr/bin/meshctl` symlink), `/usr/lib
 
 ### Cutting a new official release
 
-Versions follow SemVer in `easytier-iroh/Cargo.toml` and use `irohnet-v<X.Y.Z>` git tags (keeping upstream EasyTier `v2.x.y` tags separate). Pushing a matching tag runs `.github/workflows/irohnet-release.yml`, builds and verifies RPMs on both `fedora:44` and `fedora:45`, builds macOS `.pkg` + `.tar.gz`, Linux `.tar.gz`, and Windows `.zip` (with optional SignPath Foundation Authenticode signing when `SIGNPATH_API_TOKEN` secret and `SIGNPATH_ORGANIZATION_ID` variable are set), and publishes the GitHub Release with `SHA256SUMS.txt`:
+Versions follow SemVer in `easytier-iroh/Cargo.toml` and use `irohnet-v<X.Y.Z>` git tags (keeping upstream EasyTier `v2.x.y` tags separate). Pushing a matching tag runs `.github/workflows/irohnet-release.yml`, builds and verifies RPMs on both `fedora:44` and `fedora:45`, builds macOS `.pkg` + `.tar.gz`, Linux `.tar.gz`, and Windows `.zip`, and publishes the GitHub Release with `SHA256SUMS.txt`:
 
 ```sh
 # After bumping version in easytier-iroh/Cargo.toml and committing on main:
