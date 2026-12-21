@@ -40,7 +40,7 @@ function Start-LocalInvite {
     for ($i = 0; $i -lt 60; $i++) {
         Start-Sleep -Milliseconds 250
         if (Test-Path $OutLog) {
-            $match = Select-String -Path $OutLog -Pattern 'irohnet://invite/\S+' -AllMatches
+            $match = Select-String -Path $OutLog -Pattern 'irohnet://invite/[A-Za-z0-9_-]+' -AllMatches
             if ($match) {
                 $uri = $match.Matches[0].Value.Trim()
                 break
@@ -117,9 +117,13 @@ ports = ["*"]
     & $exe bundle sign --admin-key $adminKey --in $bundleToml --out $bundleSigned
     if ($LASTEXITCODE -ne 0) { throw "bundle sign failed" }
 
-    $badOut = & $exe invite --admin-key $adminKey --bundle-toml $bundleSigned --name "win_bad.austin" --no-qr 2>&1
-    if ($LASTEXITCODE -eq 0) { throw "invalid --name with underscore should have failed" }
-    if (($badOut | Out-String) -notmatch 'try --name "win-bad\.austin"') {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $badOut = (& $exe invite --admin-key $adminKey --bundle-toml $bundleSigned --name "win_bad.austin" --no-qr 2>&1) | Out-String
+    $badCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($badCode -eq 0) { throw "invalid --name with underscore should have failed" }
+    if ($badOut -notmatch 'try --name "win-bad\.austin"') {
         throw "expected dotted hint for invalid --name, got: $badOut"
     }
 
@@ -140,9 +144,13 @@ ports = ["*"]
     }
 
     Write-Host "=== 4. Verify join without --force refuses to overwrite existing node.toml ==="
-    $dupOut = & $exe join --psk-file $pskFile $inv1.Uri 2>&1
-    if ($LASTEXITCODE -eq 0) { throw "join without --force should have failed" }
-    if (($dupOut | Out-String) -notmatch 'already exists') {
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $dupOut = (& $exe join --psk-file $pskFile $inv1.Uri 2>&1) | Out-String
+    $dupCode = $LASTEXITCODE
+    $ErrorActionPreference = $prevEap
+    if ($dupCode -eq 0) { throw "join without --force should have failed" }
+    if ($dupOut -notmatch 'already exists') {
         throw "unexpected duplicate-join output: $dupOut"
     }
 
@@ -152,6 +160,8 @@ ports = ["*"]
 
     $statusOk = $false
     $statusOut = ""
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
     for ($i = 0; $i -lt 30; $i++) {
         Start-Sleep -Milliseconds 500
         $statusOut = (& $exe status 2>&1) | Out-String
@@ -160,6 +170,7 @@ ports = ["*"]
             break
         }
     }
+    $ErrorActionPreference = $prevEap
     if (-not $statusOk) {
         Write-Host "--- irohnet.log ---"
         if (Test-Path "$dataDir\irohnet.log") { Get-Content "$dataDir\irohnet.log" -Tail 80 }

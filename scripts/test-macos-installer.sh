@@ -41,7 +41,7 @@ start_local_invite() {
   local uri=""
   for _ in $(seq 1 60); do
     sleep 0.25
-    uri=$(grep -Eo 'irohnet://invite/[^[:space:]]+' "$out_log" | head -n 1 || true)
+    uri=$(grep -Eo 'irohnet://invite/[A-Za-z0-9_-]+' "$out_log" | head -n 1 || true)
     if [[ -n "$uri" ]]; then
       INV_URI="$uri"
       return 0
