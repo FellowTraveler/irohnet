@@ -314,18 +314,34 @@ fn print_join_success(
             acct.username
         );
     } else {
-        println!(
-            "  1. Start foreground test: sudo irohnet up --config {}",
-            paths.node_toml_path.display()
-        );
-        #[cfg(target_os = "macos")]
-        println!(
-            "     Or start LaunchDaemon: sudo launchctl kickstart -k system/com.irohnet.daemon"
-        );
-        #[cfg(target_os = "linux")]
-        println!(
-            "     Or for systemd:        rerun with --system irohnet, then sudo systemctl enable --now irohnet"
-        );
+        #[cfg(windows)]
+        {
+            println!("  1. Start background task: Start-ScheduledTask -TaskName irohnet");
+            println!(
+                "     Or foreground test:    irohnet.exe up --config {}",
+                paths.node_toml_path.display()
+            );
+        }
+        #[cfg(not(windows))]
+        {
+            println!(
+                "  1. Start foreground test: sudo irohnet up --config {}",
+                paths.node_toml_path.display()
+            );
+            #[cfg(target_os = "macos")]
+            {
+                println!(
+                    "     Or start LaunchDaemon: sudo launchctl bootstrap system /Library/LaunchDaemons/com.irohnet.daemon.plist"
+                );
+                println!(
+                    "     (If already loaded:    sudo launchctl kickstart -k system/com.irohnet.daemon)"
+                );
+            }
+            #[cfg(target_os = "linux")]
+            println!(
+                "     Or for systemd:        rerun with --system irohnet, then sudo systemctl enable --now irohnet"
+            );
+        }
     }
     println!(
         "  2. Configure .{} DNS:     irohnet dns resolver-config --config {}",
