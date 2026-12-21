@@ -11,12 +11,11 @@ use std::{
 use anyhow::{Context as _, bail, ensure};
 use clap::Args;
 use easytier_iroh::{
-    bundle::validate_device_name,
     dns::{DEFAULT_DNS_TLD, validate_dns_tld},
     endpoint::validate_relay_auth_token,
     invite::{
         DEFAULT_INVITE_TTL_SECS, DEFAULT_PSK_INVITE_TTL_SECS, InviteServer, InviteServerConfig,
-        next_available_ipv4, parse_timeout_secs, sanitize_device_name,
+        next_available_ipv4, parse_timeout_secs, validate_explicit_device_name,
     },
     key_store::read_endpoint_id,
 };
@@ -206,12 +205,7 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
 
     let suggested_name = match &args.name {
         Some(raw) => {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            let clean = if validate_device_name(&trimmed).is_ok() {
-                trimmed
-            } else {
-                sanitize_device_name(raw)?
-            };
+            let clean = validate_explicit_device_name(raw)?;
             ensure!(
                 !initial_payload.devices.iter().any(|d| d.name == clean),
                 "--name {clean:?} is already assigned in {}",

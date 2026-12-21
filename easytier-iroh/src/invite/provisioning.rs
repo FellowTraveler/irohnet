@@ -11,7 +11,10 @@ use anyhow::{Context as _, bail, ensure};
 use iroh::PublicKey;
 use serde::Serialize;
 
-use crate::{bundle::BundlePayload, mdns::MdnsMode};
+use crate::{
+    bundle::{BundlePayload, validate_device_name},
+    mdns::MdnsMode,
+};
 
 const STRIP_HOST_SUFFIXES: &[&str] = &[
     ".local",
@@ -38,11 +41,11 @@ pub fn next_available_ipv4(payload: &BundlePayload) -> anyhow::Result<Ipv4Addr> 
     );
 }
 
-/// Sanitizes an OS hostname or user-supplied name into a valid mesh DNS label.
+/// Sanitizes an OS hostname or messy input into a valid dot-separated mesh DNS name.
 ///
 /// Strips common local domain suffixes (`.local`, `.lan`, `.home`, `.home.arpa`,
-/// `.localdomain`, `.internal`) while converting internal dots/spaces into `-`
-/// so names like `john.doe-mbp.local` become `john-doe-mbp` rather than `john`.
+/// `.localdomain`, `.internal`) and sanitizes each dot-separated label independently
+/// so hierarchical names like `macos_build.austin` become `macos-build.austin`.
 pub fn sanitize_device_name(raw: &str) -> anyhow::Result<String> {
     let mut base = raw.trim().to_ascii_lowercase();
     for suffix in STRIP_HOST_SUFFIXES {
@@ -51,9 +54,32 @@ pub fn sanitize_device_name(raw: &str) -> anyhow::Result<String> {
             break;
         }
     }
-    let mut out = String::with_capacity(base.len().min(63));
+    let mut labels = Vec::new();
+    for part in base.split('.') {
+        let label = sanitize_dns_label(part);
+        if !label.is_empty() {
+            labels.push(label);
+        }
+    }
+    let mut out = labels.join(".");
+    if out.len() > 190 {
+        out.truncate(190);
+        while out.ends_with(['.', '-']) {
+            out.pop();
+        }
+    }
+    ensure!(
+        !out.is_empty(),
+        "could not derive a valid mesh device name from {raw:?}; pass --name explicitly"
+    );
+    validate_device_name(&out)?;
+    Ok(out)
+}
+
+fn sanitize_dns_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(63));
     let mut last_dash = false;
-    for ch in base.chars() {
+    for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() {
             out.push(ch);
             last_dash = false;
@@ -68,11 +94,24 @@ pub fn sanitize_device_name(raw: &str) -> anyhow::Result<String> {
     while out.ends_with('-') {
         out.pop();
     }
-    ensure!(
-        !out.is_empty(),
-        "could not derive a valid mesh device name from {raw:?}; pass --name explicitly"
-    );
-    Ok(out)
+    out
+}
+
+/// Validates an operator-supplied `--name` value without silently rewriting it.
+///
+/// Rejects invalid characters (such as underscores) with a hint showing the
+/// closest valid DNS name when one can be derived.
+pub fn validate_explicit_device_name(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Err(err) = validate_device_name(&trimmed) {
+        if let Ok(suggestion) = sanitize_device_name(raw)
+            && suggestion != trimmed
+        {
+            bail!("invalid --name {raw:?}: {err} (try --name {suggestion:?})");
+        }
+        bail!("invalid --name {raw:?}: {err}");
+    }
+    Ok(trimmed)
 }
 
 #[derive(Serialize)]

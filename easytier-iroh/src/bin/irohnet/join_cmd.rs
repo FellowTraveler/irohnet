@@ -13,6 +13,7 @@ use easytier_iroh::{
     bundle_store::{atomic_write, atomic_write_with_mode},
     invite::{
         InviteToken, generate_node_toml, join_with_invite_psk, now_unix_secs, sanitize_device_name,
+        validate_explicit_device_name,
     },
     key_store::load_or_create_and_lock,
 };
@@ -130,14 +131,7 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
     }
 
     let hostname = match args.name {
-        Some(raw) => {
-            let trimmed = raw.trim().to_ascii_lowercase();
-            if validate_device_name(&trimmed).is_ok() {
-                trimmed
-            } else {
-                sanitize_device_name(&raw)?
-            }
-        }
+        Some(raw) => validate_explicit_device_name(&raw)?,
         None => match &invite.suggested_name {
             Some(suggested) => {
                 let trimmed = suggested.trim().to_ascii_lowercase();

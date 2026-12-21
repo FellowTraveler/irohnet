@@ -115,9 +115,29 @@ fn sanitize_device_name_preserves_internal_dots_and_strips_local_suffixes() {
     assert_eq!(sanitize_device_name("mac-mini.lan").unwrap(), "mac-mini");
     assert_eq!(
         sanitize_device_name("john.doe-mbp.local").unwrap(),
-        "john-doe-mbp"
+        "john.doe-mbp"
+    );
+    assert_eq!(
+        sanitize_device_name("macos_build.austin").unwrap(),
+        "macos-build.austin"
     );
     assert!(sanitize_device_name("...").is_err());
+}
+
+#[test]
+fn validate_explicit_device_name_rejects_underscores_with_dotted_hint() {
+    assert_eq!(
+        validate_explicit_device_name("MacOS-Build.Austin").unwrap(),
+        "macos-build.austin"
+    );
+    let err = validate_explicit_device_name("macos_build.austin").expect_err(
+        "explicit --name with underscore must fail loudly instead of silently mangling",
+    );
+    let msg = format!("{err:#}");
+    assert!(
+        msg.contains("try --name \"macos-build.austin\""),
+        "expected dotted suggestion in error, got: {msg}"
+    );
 }
 
 #[test]
