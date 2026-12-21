@@ -9,17 +9,22 @@
 
 ## 1. Quick Install from a Release Zip (PowerShell as Administrator)
 
-Download `irohnet-<version>-x86_64-pc-windows-msvc.zip` from GitHub Releases. The release zip includes `irohnet.exe`, the official WHQL-signed `wintun.dll`, and `deploy\windows\install-windows.ps1`.
+Download `irohnet-<version>-x86_64-pc-windows-msvc.zip` from GitHub Releases. The release zip includes Authenticode-signed `irohnet.exe` and PowerShell scripts, the official WHQL-signed `wintun.dll`, and the public `irohnet` code-signing certificates (`deploy\windows\irohnet-codesign-root.cer` and `irohnet-codesign.cer`).
 
 ```powershell
-# Strip Mark-of-the-Web before extracting so Windows doesn't flag the downloaded files:
+# Strip Mark-of-the-Web before extracting:
 Unblock-File .\irohnet-*-x86_64-pc-windows-msvc.zip
 Expand-Archive .\irohnet-*-x86_64-pc-windows-msvc.zip -DestinationPath .\irohnet-release
 cd .\irohnet-release\irohnet-*-x86_64-pc-windows-msvc
 
+# Optional (one-time per Windows machine): trust irohnet's self-managed code-signing CA so
+# Get-AuthenticodeSignature reports Valid and PowerShell runs signed scripts under RemoteSigned/AllSigned:
+powershell -ExecutionPolicy Bypass -File .\deploy\windows\trust-signing-cert.ps1
+
 # Install irohnet.exe + wintun.dll into C:\Program Files\irohnet, lock down C:\ProgramData\irohnet,
 # and register a boot-time SYSTEM Scheduled Task (auto-restarts on failure, runs without login/UAC):
-powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1
+.\deploy\windows\install-windows.ps1
+# (Or if you skipped trust-signing-cert.ps1: powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1)
 
 # Join via invite link (writes device.key, bundle.signed, node.toml to C:\ProgramData\irohnet):
 irohnet.exe join --psk "$env:JOIN_PSK" 'irohnet://invite/...'
@@ -41,17 +46,29 @@ Get-Content C:\ProgramData\irohnet\irohnet.log -Tail 50
 
 Pass `-SkipTask` to `install-windows.ps1` if you only want foreground CLI usage (`irohnet.exe up --config C:\ProgramData\irohnet\node.toml`).
 
-## 2. SmartScreen / Defender Notes (Unsigned Windows Releases)
+## 2. Self-Managed Authenticode Signing & SmartScreen / Defender Notes
 
-Bundled `wintun.dll` carries its upstream WireGuard/Microsoft WHQL signature, while `irohnet.exe` and the PowerShell helper scripts are currently unsigned. Because of that, Windows may block downloaded files on first run:
+Official Windows releases are SHA-256 Authenticode-signed (with RFC 3161 timestamps) by `irohnet`'s own 2-tier code-signing CA (`deploy/windows/irohnet-codesign-root.cer` + `irohnet-codesign.cer`), while bundled `wintun.dll` retains its upstream WireGuard/Microsoft WHQL signature:
 
-- **PowerShell refuses to run `install-windows.ps1`:** run `Unblock-File` on the zip before extracting and invoke with `powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1`.
-- **Windows Defender SmartScreen popup:** click **More info → Run anyway** (or run `Unblock-File "C:\Program Files\irohnet\irohnet.exe"`).
+- **Root CA (`CN=irohnet Release Root CA, O=irohnet`, offline key):**
+  - SHA-1 thumbprint: `883B70DED192C2C82ECB3FDEBA74418D92A3C483`
+  - SHA-256 fingerprint: `1B:8E:38:23:D8:F6:56:FE:0E:46:A5:3A:5D:69:AB:3A:5A:3E:6F:17:A1:32:EA:90:83:53:9E:C2:52:D1:19:CC`
+- **Publisher cert (`CN=irohnet Code Signing, O=irohnet`):**
+  - SHA-1 thumbprint: `3A2CBD9A0AE51B6C770D5F653F37492BCAE44F78`
+  - SHA-256 fingerprint: `95:4D:B0:89:97:C3:B7:E2:A4:94:EA:CD:87:E5:F4:D7:45:6A:DA:51:4C:1E:1D:6C:DE:B2:40:EE:2D:2E:A2:CC`
+
+Run `deploy\windows\trust-signing-cert.ps1` once per Windows machine (Administrator PowerShell) to install the Root CA into `LocalMachine\Root` and the Publisher cert into `LocalMachine\TrustedPublisher` (undo anytime with `trust-signing-cert.ps1 -Remove`). Once installed:
+- `Get-AuthenticodeSignature "C:\Program Files\irohnet\irohnet.exe"` reports `Valid`.
+- PowerShell runs `install-windows.ps1` and `uninstall-windows.ps1` cleanly under `RemoteSigned` and `AllSigned` with no bypass flag.
+- Future leaf-cert rotations signed by the same offline Root CA are trusted automatically.
+
+Because this is a self-managed CA rather than a commercial Microsoft-trusted CA:
+- **Windows Defender SmartScreen popup (if not yet trusted / Mark-of-the-Web present):** run `Unblock-File` on the zip before extracting, or click **More info -> Run anyway**.
 - **Windows Defender AV quarantine/block:** add an exclusion for the install folder in Administrator PowerShell:
   ```powershell
   Add-MpPreference -ExclusionPath "C:\Program Files\irohnet"
   ```
-- **Windows 11 Smart App Control (hard block with no "Run anyway"):** Smart App Control blocks unsigned executables downloaded from the internet. Until releases are Authenticode-signed, either build locally on the Windows machine (section 3 below) or disable Smart App Control in Windows Security.
+- **Windows 11 Smart App Control (enforced mode):** Microsoft restricts Smart App Control to Microsoft-rooted / major commercial CA chains and does not honor user-installed root CAs. On machines with Smart App Control enforced, either build locally on the Windows machine (section 3 below) or turn off Smart App Control in Windows Security.
 
 ## 3. Building from Source on Windows
 
@@ -100,4 +117,4 @@ powershell -ExecutionPolicy Bypass -File .\deploy\windows\uninstall-windows.ps1
 
 For a future native Windows Service Control Manager (SCM) integration (so `sc.exe start irohnet` / Services.msc control it directly without a Scheduled Task):
 - Add a `#[cfg(windows)]` subcommand (`irohnet service run`) using the `windows-service` crate that invokes `cmd_up` inside `service_dispatcher::start` and wires `ServiceControl::Stop` / `Shutdown` into `up_cmd.rs`'s shutdown token.
-- Wire Authenticode code signing into `.github/workflows/irohnet-release.yml`, and package an MSI / WiX installer with automatic NRPT rule registration.
+- Package an MSI / WiX installer with automatic NRPT rule registration.

@@ -136,7 +136,15 @@ cargo +nightly fuzz run invite -- -max_total_time=60
   IPv4 mesh devices, signed IPv4 subnet routes, and signed IPv4 exit nodes are
   supported.
 
-## 7. Reporting Vulnerabilities
+## 7. Release Signing
+
+- **Windows Authenticode signing:** Official Windows release artifacts (`irohnet.exe`, `deploy/windows/install-windows.ps1`, `deploy/windows/uninstall-windows.ps1`, and `deploy/windows/trust-signing-cert.ps1`) are signed on GitHub-hosted runners in `.github/workflows/irohnet-release.yml` with SHA-256 Authenticode signatures and RFC 3161 timestamps using `irohnet`'s self-managed 2-tier PKI:
+  - Offline Root CA (`CN=irohnet Release Root CA, O=irohnet`, `deploy/windows/irohnet-codesign-root.cer`, SHA-256 `1B:8E:38:23:D8:F6:56:FE:0E:46:A5:3A:5D:69:AB:3A:5A:3E:6F:17:A1:32:EA:90:83:53:9E:C2:52:D1:19:CC`) — private key kept offline, never stored in CI.
+  - Leaf code-signing certificate (`CN=irohnet Code Signing, O=irohnet`, `deploy/windows/irohnet-codesign.cer`, SHA-256 `95:4D:B0:89:97:C3:B7:E2:A4:94:EA:CD:87:E5:F4:D7:45:6A:DA:51:4C:1E:1D:6C:DE:B2:40:EE:2D:2E:A2:CC`) — stored encrypted in GitHub Actions secrets and deleted from the runner immediately after signing.
+  - Bundled `wintun.dll` retains its upstream WireGuard/Microsoft WHQL signature and is never re-signed.
+- **Checksums:** Every GitHub Release publishes `SHA256SUMS.txt` covering all release archives and installers.
+
+## 8. Reporting Vulnerabilities
 
 Please report security issues privately via GitHub Security Advisories on the
 repository rather than opening a public issue.

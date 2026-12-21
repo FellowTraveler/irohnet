@@ -216,7 +216,12 @@ jobs:
       - name: Lint Windows PowerShell scripts
         shell: pwsh
         run: |
-          foreach ($script in @("deploy\windows\install-windows.ps1", "deploy\windows\uninstall-windows.ps1", "scripts\test-windows-installer.ps1")) {
+          foreach ($script in @(
+            "deploy\windows\install-windows.ps1",
+            "deploy\windows\uninstall-windows.ps1",
+            "deploy\windows\trust-signing-cert.ps1",
+            "scripts\test-windows-installer.ps1"
+          )) {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)
@@ -225,21 +230,88 @@ jobs:
               exit 1
             }
           }
-      - name: Verify Windows installer, join, SYSTEM task & uninstall E2E
+      - name: Sign Windows release files (Authenticode)
+        id: codesign
         shell: pwsh
-        run: powershell -ExecutionPolicy Bypass -File scripts\test-windows-installer.ps1
+        env:
+          WINDOWS_CODESIGN_PFX_B64: ${{ secrets.WINDOWS_CODESIGN_PFX_B64 }}
+          WINDOWS_CODESIGN_PFX_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PFX_PASSWORD }}
+        run: |
+          $signedDir = Join-Path $env:RUNNER_TEMP "win-signed"
+          New-Item -ItemType Directory -Force -Path $signedDir | Out-Null
+          Copy-Item "target\release\irohnet.exe" "$signedDir\irohnet.exe"
+          Copy-Item "deploy\windows\install-windows.ps1" "$signedDir\install-windows.ps1"
+          Copy-Item "deploy\windows\uninstall-windows.ps1" "$signedDir\uninstall-windows.ps1"
+          Copy-Item "deploy\windows\trust-signing-cert.ps1" "$signedDir\trust-signing-cert.ps1"
+
+          if (-not ($env:WINDOWS_CODESIGN_PFX_B64 -and $env:WINDOWS_CODESIGN_PFX_PASSWORD)) {
+            "enabled=false" >> $env:GITHUB_OUTPUT
+            Write-Host "::warning::WINDOWS_CODESIGN_PFX_B64/PASSWORD secrets not set; packaging unsigned Windows files."
+            exit 0
+          }
+
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "signtool.exe not found in Windows Kits" }
+          Write-Host "Using signtool: $($signtool.FullName)"
+
+          $pfxPath = Join-Path $env:RUNNER_TEMP "irohnet-codesign.pfx"
+          try {
+            [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX_B64))
+            $tsas = @("http://timestamp.digicert.com", "http://timestamp.sectigo.com")
+            foreach ($f in @("irohnet.exe", "install-windows.ps1", "uninstall-windows.ps1", "trust-signing-cert.ps1")) {
+              $targetFile = Join-Path $signedDir $f
+              $signedOk = $false
+              foreach ($tsa in $tsas) {
+                & $signtool.FullName sign /fd SHA256 /f $pfxPath /p $env:WINDOWS_CODESIGN_PFX_PASSWORD `
+                  /tr $tsa /td SHA256 /d "irohnet" /du "https://github.com/FellowTraveler/irohnet" $targetFile
+                if ($LASTEXITCODE -eq 0) {
+                  $signedOk = $true
+                  break
+                }
+                Write-Host "::warning::signtool timestamp failed with $tsa for $f; trying fallback..."
+              }
+              if (-not $signedOk) { throw "signtool failed for $targetFile across all timestamp servers" }
+            }
+          } finally {
+            if (Test-Path $pfxPath) { Remove-Item -Force $pfxPath }
+          }
+          "enabled=true" >> $env:GITHUB_OUTPUT
+      - name: Verify Windows installer, Authenticode signature, SYSTEM task & uninstall E2E
+        shell: pwsh
+        env:
+          SIGNED: ${{ steps.codesign.outputs.enabled }}
+        run: |
+          $signedDir = Join-Path $env:RUNNER_TEMP "win-signed"
+          $testArgs = @(
+            "-ExecutionPolicy", "Bypass",
+            "-File", "scripts\test-windows-installer.ps1",
+            "-BinaryPath", (Join-Path $signedDir "irohnet.exe"),
+            "-InstallScript", (Join-Path $signedDir "install-windows.ps1"),
+            "-UninstallScript", (Join-Path $signedDir "uninstall-windows.ps1"),
+            "-TrustScript", (Join-Path $signedDir "trust-signing-cert.ps1")
+          )
+          if ($env:SIGNED -eq "true") {
+            $testArgs += "-RequireSigned"
+          }
+          & powershell @testArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Package Windows zip
         shell: pwsh
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
           $target = "x86_64-pc-windows-msvc"
+          $signedDir = Join-Path $env:RUNNER_TEMP "win-signed"
           $stage = Join-Path $env:RUNNER_TEMP "irohnet-$($env:VERSION)-$target"
           New-Item -ItemType Directory -Force -Path "$stage\deploy\windows" | Out-Null
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          Copy-Item "target\release\irohnet.exe" "$stage\"
-          Copy-Item "deploy\windows\install-windows.ps1" "$stage\deploy\windows\"
-          Copy-Item "deploy\windows\uninstall-windows.ps1" "$stage\deploy\windows\"
+          Copy-Item "$signedDir\irohnet.exe" "$stage\"
+          Copy-Item "$signedDir\install-windows.ps1" "$stage\deploy\windows\"
+          Copy-Item "$signedDir\uninstall-windows.ps1" "$stage\deploy\windows\"
+          Copy-Item "$signedDir\trust-signing-cert.ps1" "$stage\deploy\windows\"
+          Copy-Item "deploy\windows\irohnet-codesign-root.cer" "$stage\deploy\windows\"
+          Copy-Item "deploy\windows\irohnet-codesign.cer" "$stage\deploy\windows\"
           Copy-Item "easytier\third_party\x86_64\wintun.dll" "$stage\"
           Copy-Item "LICENSE", "README.md", "docs\WINDOWS.md" "$stage\"
           Compress-Archive -Path $stage -DestinationPath "dist\irohnet-$($env:VERSION)-$target.zip" -Force
@@ -301,7 +373,7 @@ jobs:
           Installs \`/usr/local/bin/irohnet\` (\`/usr/local/bin/meshctl\`), \`/Library/LaunchDaemons/com.irohnet.daemon.plist\`, and \`/etc/irohnet/node.toml.example\` (restarting the daemon automatically on upgrades).
 
           ### Windows (\`x86_64-pc-windows-msvc\`)
-          Download \`irohnet-${VERSION}-x86_64-pc-windows-msvc.zip\` (includes \`irohnet.exe\`, WHQL-signed \`wintun.dll\`, and \`deploy\\windows\\install-windows.ps1\` which registers a boot-time \`SYSTEM\` Scheduled Task). See \`docs/WINDOWS.md\`.
+          Download \`irohnet-${VERSION}-x86_64-pc-windows-msvc.zip\` (includes Authenticode-signed \`irohnet.exe\` and PowerShell scripts, WHQL-signed \`wintun.dll\`, and \`deploy\\windows\\trust-signing-cert.ps1\` to trust the \`irohnet\` code-signing CA). See \`docs/WINDOWS.md\`.
           EOF
           )
           if gh release view "$TAG" >/dev/null 2>&1; then

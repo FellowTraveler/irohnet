@@ -120,13 +120,26 @@ jobs:
         run: cargo test --locked -p easytier-iroh
       - name: Build release binary (windows-x86_64)
         run: cargo build --locked --release -p easytier-iroh --bin irohnet
-      - name: Lint Windows PowerShell scripts & verify bundled wintun.dll
+      - name: Lint Windows PowerShell scripts & verify bundled wintun.dll + signing certs
         shell: pwsh
         run: |
-          if (-not (Test-Path "easytier\third_party\x86_64\wintun.dll")) {
-            throw "missing easytier\third_party\x86_64\wintun.dll"
+          foreach ($req in @(
+            "easytier\third_party\x86_64\wintun.dll",
+            "deploy\windows\irohnet-codesign-root.cer",
+            "deploy\windows\irohnet-codesign.cer"
+          )) {
+            if (-not (Test-Path $req)) { throw "missing $req" }
           }
-          foreach ($script in @("deploy\windows\install-windows.ps1", "deploy\windows\uninstall-windows.ps1", "scripts\test-windows-installer.ps1")) {
+          foreach ($cer in @("deploy\windows\irohnet-codesign-root.cer", "deploy\windows\irohnet-codesign.cer")) {
+            $c = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new((Resolve-Path $cer).Path)
+            Write-Host "Verified cert: $($c.Subject) ($($c.Thumbprint))"
+          }
+          foreach ($script in @(
+            "deploy\windows\install-windows.ps1",
+            "deploy\windows\uninstall-windows.ps1",
+            "deploy\windows\trust-signing-cert.ps1",
+            "scripts\test-windows-installer.ps1"
+          )) {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)

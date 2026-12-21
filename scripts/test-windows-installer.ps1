@@ -6,7 +6,11 @@
 #>
 param(
     [string]$BinaryPath = "target\release\irohnet.exe",
-    [string]$WintunDll = "easytier\third_party\x86_64\wintun.dll"
+    [string]$WintunDll = "easytier\third_party\x86_64\wintun.dll",
+    [string]$InstallScript = "deploy\windows\install-windows.ps1",
+    [string]$UninstallScript = "deploy\windows\uninstall-windows.ps1",
+    [string]$TrustScript = "deploy\windows\trust-signing-cert.ps1",
+    [switch]$RequireSigned
 )
 
 $ErrorActionPreference = "Stop"
@@ -63,10 +67,36 @@ try {
     Write-Host "=== 1. Stage extracted release layout & run install-windows.ps1 (zero flags) ==="
     Copy-Item $BinaryPath "$stage\irohnet.exe"
     Copy-Item $WintunDll "$stage\wintun.dll"
-    Copy-Item "deploy\windows\install-windows.ps1" "$stage\deploy\windows\"
-    Copy-Item "deploy\windows\uninstall-windows.ps1" "$stage\deploy\windows\"
+    Copy-Item $InstallScript "$stage\deploy\windows\install-windows.ps1"
+    Copy-Item $UninstallScript "$stage\deploy\windows\uninstall-windows.ps1"
+    Copy-Item $TrustScript "$stage\deploy\windows\trust-signing-cert.ps1"
+    Copy-Item "deploy\windows\irohnet-codesign-root.cer" "$stage\deploy\windows\"
+    Copy-Item "deploy\windows\irohnet-codesign.cer" "$stage\deploy\windows\"
 
-    & powershell -ExecutionPolicy Bypass -File "$stage\deploy\windows\install-windows.ps1"
+    $execPolicy = "Bypass"
+    if ($RequireSigned) {
+        Write-Host "=== 1b. Trust irohnet signing CA & verify Authenticode signatures ==="
+        & powershell -ExecutionPolicy Bypass -File "$stage\deploy\windows\trust-signing-cert.ps1"
+        if ($LASTEXITCODE -ne 0) { throw "trust-signing-cert.ps1 failed ($LASTEXITCODE)" }
+        foreach ($signedFile in @(
+            "$stage\irohnet.exe",
+            "$stage\deploy\windows\install-windows.ps1",
+            "$stage\deploy\windows\uninstall-windows.ps1",
+            "$stage\deploy\windows\trust-signing-cert.ps1"
+        )) {
+            $sig = Get-AuthenticodeSignature -FilePath $signedFile
+            Write-Host "$(Split-Path $signedFile -Leaf): $($sig.Status) | $($sig.SignerCertificate.Subject) | TSA=$($null -ne $sig.TimeStamperCertificate)"
+            if ($sig.Status -ne "Valid") {
+                throw "Expected Valid Authenticode signature on ${signedFile}, got $($sig.Status): $($sig.StatusMessage)"
+            }
+            if ($null -eq $sig.TimeStamperCertificate) {
+                throw "Missing RFC 3161 timestamp on $signedFile"
+            }
+        }
+        $execPolicy = "AllSigned"
+    }
+
+    & powershell -ExecutionPolicy $execPolicy -File "$stage\deploy\windows\install-windows.ps1"
     if ($LASTEXITCODE -ne 0) { throw "install-windows.ps1 failed ($LASTEXITCODE)" }
 
     $exe = "C:\Program Files\irohnet\irohnet.exe"
@@ -155,7 +185,7 @@ ports = ["*"]
     }
 
     Write-Host "=== 5. In-place upgrade via install-windows.ps1 & verify live SYSTEM task + Named Pipe status ==="
-    & powershell -ExecutionPolicy Bypass -File "$stage\deploy\windows\install-windows.ps1"
+    & powershell -ExecutionPolicy $execPolicy -File "$stage\deploy\windows\install-windows.ps1"
     if ($LASTEXITCODE -ne 0) { throw "upgrade install-windows.ps1 failed ($LASTEXITCODE)" }
 
     $statusOk = $false
@@ -195,17 +225,20 @@ ports = ["*"]
     }
 
     Write-Host "=== 7. Verify uninstall preserves data by default, and -Purge removes all ==="
-    & powershell -ExecutionPolicy Bypass -File "$stage\deploy\windows\uninstall-windows.ps1"
+    & powershell -ExecutionPolicy $execPolicy -File "$stage\deploy\windows\uninstall-windows.ps1"
     if ($LASTEXITCODE -ne 0) { throw "uninstall failed" }
     if (Test-Path $exe) { throw "uninstall did not remove $exe" }
     if (-not (Test-Path "$dataDir\node.toml")) { throw "uninstall without -Purge removed $dataDir\node.toml" }
 
-    & powershell -ExecutionPolicy Bypass -File "$stage\deploy\windows\uninstall-windows.ps1" -Purge
+    & powershell -ExecutionPolicy $execPolicy -File "$stage\deploy\windows\uninstall-windows.ps1" -Purge
     if ($LASTEXITCODE -ne 0) { throw "uninstall -Purge failed" }
     if (Test-Path $dataDir) { throw "uninstall -Purge did not remove $dataDir" }
 
     Write-Host "Windows E2E installer & join verification PASSED!"
 } finally {
     & powershell -ExecutionPolicy Bypass -File "deploy\windows\uninstall-windows.ps1" -Purge 2>$null
+    if ($RequireSigned) {
+        & powershell -ExecutionPolicy Bypass -File "deploy\windows\trust-signing-cert.ps1" -Remove 2>$null
+    }
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }
