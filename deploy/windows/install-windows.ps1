@@ -58,7 +58,11 @@ $existingTask = Get-ScheduledTask -TaskName "irohnet" -ErrorAction SilentlyConti
 if ($null -ne $existingTask) {
     Stop-ScheduledTask -TaskName "irohnet" -ErrorAction SilentlyContinue
 }
-Get-Process -Name "irohnet" -ErrorAction SilentlyContinue | Stop-Process -Force
+$running = Get-Process -Name "irohnet" -ErrorAction SilentlyContinue
+if ($null -ne $running) {
+    $running | Stop-Process -Force
+    Start-Sleep -Milliseconds 500
+}
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
@@ -75,6 +79,9 @@ if ($WintunDll -ne "") {
 
 # Restrict C:\ProgramData\irohnet to SYSTEM and Administrators only.
 & icacls $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "icacls failed to set ACLs on $DataDir (exit $LASTEXITCODE)"
+}
 
 # Add InstallDir to system PATH if not already present.
 $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")

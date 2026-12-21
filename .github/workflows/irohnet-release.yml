@@ -196,6 +196,9 @@ jobs:
             ./deploy/macos/pkg/build-pkg.sh
           pkgutil --payload-files "dist/irohnet-${VERSION}-${TARGET}.pkg" | grep -q "./usr/local/bin/irohnet"
           pkgutil --payload-files "dist/irohnet-${VERSION}-${TARGET}.pkg" | grep -q "./Library/LaunchDaemons/com.irohnet.daemon.plist"
+          if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+            ./scripts/test-macos-installer.sh "dist/irohnet-${VERSION}-${TARGET}.pkg"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: release-macos-${{ matrix.target }}
@@ -218,7 +221,7 @@ jobs:
       - name: Lint Windows PowerShell scripts
         shell: pwsh
         run: |
-          foreach ($script in @("deploy\windows\install-windows.ps1", "deploy\windows\uninstall-windows.ps1")) {
+          foreach ($script in @("deploy\windows\install-windows.ps1", "deploy\windows\uninstall-windows.ps1", "scripts\test-windows-installer.ps1")) {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)
@@ -227,6 +230,9 @@ jobs:
               exit 1
             }
           }
+      - name: Verify Windows installer, join, SYSTEM task & uninstall E2E
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\test-windows-installer.ps1
       - name: Check SignPath configuration
         id: signpath-check
         shell: pwsh

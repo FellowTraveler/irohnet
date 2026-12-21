@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: irohnet-ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -46,6 +50,7 @@ jobs:
           bash -n deploy/linux/rpm/build-rpm.sh
           bash -n deploy/relay/install-relay.sh
           bash -n scripts/upstream-sync.sh
+          bash -n scripts/test-macos-installer.sh
           shellcheck \
             deploy/macos/install-macos.sh \
             deploy/macos/uninstall-macos.sh \
@@ -55,7 +60,8 @@ jobs:
             deploy/linux/uninstall-linux.sh \
             deploy/linux/rpm/build-rpm.sh \
             deploy/relay/install-relay.sh \
-            scripts/upstream-sync.sh
+            scripts/upstream-sync.sh \
+            scripts/test-macos-installer.sh
           python3 -m py_compile scripts/audit-irohnet.py
 
   macos-arm64:
@@ -71,7 +77,7 @@ jobs:
         run: cargo test --locked -p easytier-iroh
       - name: Build release binary (arm64)
         run: cargo build --locked --release -p easytier-iroh --bin irohnet
-      - name: Verify macOS .pkg build & payload
+      - name: Verify macOS .pkg install, join, LaunchDaemon & uninstall E2E
         run: |
           OUT=$(mktemp -d)
           IROHNET_BIN="$PWD/target/release/irohnet" TARGET="aarch64-apple-darwin" OUT_DIR="$OUT" \
@@ -79,6 +85,7 @@ jobs:
           PKG=$(ls "$OUT"/irohnet-*.pkg)
           pkgutil --payload-files "$PKG" | grep -q "./usr/local/bin/irohnet"
           pkgutil --payload-files "$PKG" | grep -q "./Library/LaunchDaemons/com.irohnet.daemon.plist"
+          ./scripts/test-macos-installer.sh "$PKG"
           rm -rf "$OUT"
 
   macos-x86_64-cross:
@@ -119,7 +126,7 @@ jobs:
           if (-not (Test-Path "easytier\third_party\x86_64\wintun.dll")) {
             throw "missing easytier\third_party\x86_64\wintun.dll"
           }
-          foreach ($script in @("deploy\windows\install-windows.ps1", "deploy\windows\uninstall-windows.ps1")) {
+          foreach ($script in @("deploy\windows\install-windows.ps1", "deploy\windows\uninstall-windows.ps1", "scripts\test-windows-installer.ps1")) {
             $tokens = $null
             $errors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path, [ref]$tokens, [ref]$errors)
@@ -128,6 +135,9 @@ jobs:
               exit 1
             }
           }
+      - name: Verify Windows installer, join, SYSTEM task & uninstall E2E
+        shell: pwsh
+        run: powershell -ExecutionPolicy Bypass -File scripts\test-windows-installer.ps1
 
   security-audit:
     name: Dependency policy & advisory audit

@@ -148,9 +148,15 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
         },
     };
 
+    #[cfg(windows)]
+    let perm_hint =
+        "run PowerShell as Administrator, stop any running irohnet task, or pass --out-dir";
+    #[cfg(not(windows))]
+    let perm_hint = "try running with sudo or pass --out-dir";
+
     fs::create_dir_all(&paths.config_dir).with_context(|| {
         format!(
-            "failed to create {} (try running with sudo or pass --out-dir)",
+            "failed to create {} ({perm_hint})",
             paths.config_dir.display()
         )
     })?;
@@ -165,7 +171,7 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
 
     let device_key = load_or_create_and_lock(&paths.key_path).with_context(|| {
         format!(
-            "failed to load or create {} (try running with sudo or pass --out-dir)",
+            "failed to load or create {} ({perm_hint})",
             paths.key_path.display()
         )
     })?;

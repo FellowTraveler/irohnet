@@ -17,7 +17,11 @@ if ($null -ne $task) {
     Unregister-ScheduledTask -TaskName "irohnet" -Confirm:$false
 }
 
-Get-Process -Name "irohnet" -ErrorAction SilentlyContinue | Stop-Process -Force
+$running = Get-Process -Name "irohnet" -ErrorAction SilentlyContinue
+if ($null -ne $running) {
+    $running | Stop-Process -Force
+    Start-Sleep -Milliseconds 500
+}
 
 if (Test-Path $InstallDir) {
     Remove-Item -Recurse -Force $InstallDir
