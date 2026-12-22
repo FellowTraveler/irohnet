@@ -44,7 +44,7 @@ compromised relay server cannot add a peer, forge a route, or decrypt traffic.
 | **Works across double-NAT / CGNAT** | Yes (DERP) | Yes (DERP) | Manual port-forward | Hole-punch + relay hosts | **Yes (QUIC hole-punch + stateless relay)** |
 | **One-step QR / link device onboarding** | Yes (SSO) | CLI + login | No (manual keys/IPs) | No (manual certs) | **Yes (`irohnet invite` / `join`)** |
 | **Live peer revocation without SSHing everywhere** | Yes | Yes | No | Manual blocklist push | **Yes (P2P gossip + immediate QUIC close)** |
-| **Compromised relay cannot add peers or decrypt** | Yes (with Tailnet Lock) | Relay only (control DB can) | N/A | Yes | **Yes (offline admin Ed25519 key)** |
+| **Compromised server cannot add peers or decrypt** | Yes (with Tailnet Lock) | No (control server can add peers) | N/A | Yes | **Yes (offline admin Ed25519 key)** |
 | **Post-quantum key exchange by default** | Yes (v1.106+ on both peers) | Yes (0.29.8+, v1.106+ clients) | Manual PSK only | No | **Yes (`X25519MLKEM768`)** |
 
 *If you want managed SSO/OAuth and don't mind a cloud or online control server,
