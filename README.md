@@ -4,14 +4,55 @@
 
 [English](README.md) | [简体中文](README_CN.md)
 
-A private, deny-by-default mesh VPN for macOS, Linux, and Windows built by
-pairing [EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.1`) for
-TUN/utun/Wintun, routing, and userspace proxying with
-[iroh](https://github.com/n0-computer/iroh) (`v1.7.0`) as a native QUIC peer
-transport (with post-quantum hybrid `X25519MLKEM768` key exchange by default)
-and an admin-signed trust boundary.
+**Tailscale-style NAT traversal and one-command onboarding — with zero cloud accounts and zero online control server.**
 
-## Why irohnet
+A private, deny-by-default mesh VPN for macOS, Linux, and Windows where your
+entire control plane is an offline-signed file gossiped peer-to-peer over
+post-quantum QUIC. Built by pairing
+[EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.1`) for
+TUN/utun/Wintun, routing, and userspace proxying with
+[iroh](https://github.com/n0-computer/iroh) (`v1.7.0`, hybrid `X25519MLKEM768`
+key exchange by default) and an admin-signed trust boundary.
+
+## What Problem Does irohnet Solve?
+
+Mainstream mesh VPNs force a three-way tradeoff:
+
+- **Tailscale / ZeroTier** give you effortless NAT traversal and onboarding,
+  *but* rely on a third-party cloud control plane and vendor accounts.
+- **Headscale / NetBird** remove the vendor cloud, *but* replace it with a live
+  online control server and database you have to run, patch, and defend — if
+  that server is compromised, an attacker controls your mesh.
+- **Plain WireGuard / Nebula** avoid a live control server, *but* plain
+  WireGuard has no NAT traversal, no dynamic invites, and manual config
+  distribution; Nebula still requires static-IP lighthouses and manual
+  certificate/blocklist distribution.
+
+**`irohnet` eliminates the online control server without giving up modern mesh UX.**
+You keep one Ed25519 admin key completely offline. Membership, static mesh IPs,
+firewall rules, subnet routes, and exit nodes live in a single signed
+`bundle.signed` file. New machines join with a one-time QR code, link, or PSK
+(`irohnet invite` / `irohnet join`), gossip signed updates and revocations
+peer-to-peer, and punch directly through NAT/CGNAT over QUIC (falling back to
+your own tiny stateless relay when direct UDP is blocked). Even a fully
+compromised relay server cannot add a peer, forge a route, or decrypt traffic.
+
+| Capability | Tailscale | Headscale | Plain WireGuard | Nebula | **irohnet** |
+|---|---|---|---|---|---|
+| **No third-party cloud / accounts** | No | Yes | Yes | Yes | **Yes** |
+| **No always-on control server / DB** | No | No | Yes | Lighthouses | **Yes (offline-signed file + P2P gossip)** |
+| **Works across double-NAT / CGNAT** | Yes (DERP) | Yes (DERP) | Manual port-forward | Hole-punch + relay hosts | **Yes (QUIC hole-punch + stateless relay)** |
+| **One-step QR / link device onboarding** | Yes (SSO) | CLI + login | No (manual keys/IPs) | No (manual certs) | **Yes (`irohnet invite` / `join`)** |
+| **Live peer revocation without SSHing everywhere** | Yes | Yes | No | Manual blocklist push | **Yes (P2P gossip + immediate QUIC close)** |
+| **Compromised relay cannot add peers or decrypt** | Yes (with Tailnet Lock) | Relay only (control DB can) | N/A | Yes | **Yes (offline admin Ed25519 key)** |
+| **Post-quantum key exchange by default** | No | No | Manual PSK only | No | **Yes (`X25519MLKEM768`)** |
+
+*If you want managed SSO/OAuth and don't mind a cloud or online control server,
+Tailscale or Headscale is a great fit. Pick `irohnet` when you want zero
+accounts, zero online control plane to defend, offline cryptographic authority,
+and self-hosted NAT traversal.*
+
+## Key Capabilities
 
 - **Deny-by-default identity & policy:** Every device is identified by an
   Ed25519 iroh endpoint key (`0600` or root-owned group-readonly `0640`/`0440`).

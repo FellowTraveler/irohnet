@@ -4,8 +4,32 @@
 
 [English](README.md) | [简体中文](README_CN.md)
 
+**拥有 Tailscale 级别的 NAT 穿透与一条命令入网体验——但零云端账号、零在线控制服务器。**
+
 基于 [EasyTier](https://github.com/EasyTier/EasyTier)（`v2.7.1`）与
-[iroh](https://github.com/n0-computer/iroh)（`v1.7.0`，默认启用后量子混合密钥交换 `X25519MLKEM768`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS、Linux 与 Windows：保留 EasyTier 的 TUN/utun/Wintun、路由与用户态代理能力，同时引入 iroh 作为原生 QUIC 传输层，并以离线管理员签名的配置包作为唯一信任边界。
+[iroh](https://github.com/n0-computer/iroh)（`v1.7.0`，默认启用后量子混合密钥交换 `X25519MLKEM768`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS、Linux 与 Windows：整个控制面仅是一份由离线管理员签名的文件，通过 P2P Gossip 在全网安全同步。
+
+## irohnet 解决什么问题？
+
+主流 Mesh VPN 往往迫使你在三者之间妥协：
+
+- **Tailscale / ZeroTier** 提供出色的 NAT 穿透与设备入网体验，但依赖第三方云端控制面与厂商账号。
+- **Headscale / NetBird** 摆脱了厂商云，但需要你自行托管、升级并防护一台常驻在线的控制服务器与数据库——一旦控制服务器失陷，整个内网随之失控。
+- **原生 WireGuard / Nebula** 不需要在线控制服务器，但原生 WireGuard 缺乏 NAT 穿透、动态邀请与策略下发；Nebula 仍依赖公网固定 IP 的 Lighthouse 以及手工分发证书和吊销列表。
+
+**`irohnet` 在保留现代 Mesh 易用性的同时彻底消除了在线控制服务器。** 你只需离线保存一把 Ed25519 管理员密钥；成员名单、静态虚拟 IP、防火墙规则、子网路由与出口授权全部写入一份签名的 `bundle.signed` 文件。新设备通过一次性二维码、链接或 PSK 一键入网（`irohnet invite` / `irohnet join`），经由 P2P Gossip 自动同步配置与即时吊销，并基于 QUIC 穿透 NAT/CGNAT（直连受阻时自动回退到自建无状态中继）。即使中继服务器被完全攻破，攻击者也无法添加设备、伪造路由或解密流量。
+
+| 能力对比 | Tailscale | Headscale | 原生 WireGuard | Nebula | **irohnet** |
+|---|---|---|---|---|---|
+| **无第三方云 / 账号依赖** | 否 | 是 | 是 | 是 | **是** |
+| **无需常驻在线控制服务器 / 数据库** | 否 | 否 | 是 | 需 Lighthouse | **是（离线签名文件 + P2P Gossip）** |
+| **支持多层 NAT / CGNAT 穿透** | 是（DERP） | 是（DERP） | 需手动端口映射 | 打洞 + 中继节点 | **是（QUIC 打洞 + 无状态中继）** |
+| **一次性二维码 / 链接一键入网** | 是（SSO） | CLI + 登录 | 否（手工配密钥/IP） | 否（手工签发证书） | **是（`irohnet invite` / `join`）** |
+| **无需逐台 SSH 即可实时吊销节点** | 是 | 是 | 否 | 需手动推送黑名单 | **是（P2P Gossip + 立即断开 QUIC）** |
+| **中继失陷无法加节点或解密** | 是（需 Tailnet Lock） | 仅中继（控制库可加） | 不适用 | 是 | **是（仅离线管理员 Ed25519 密钥有效）** |
+| **默认后量子混合密钥交换** | 否 | 否 | 仅手工配置 PSK | 否 | **是（`X25519MLKEM768`）** |
+
+*如果你需要托管 SSO/OAuth 且不介意使用云端或在线控制服务器，Tailscale 或 Headscale 非常合适。如果你追求零账号、零在线控制面攻击面、离线密钥主权以及全自托管 NAT 穿透，`irohnet` 正是为此而生。*
 
 ## 核心特性
 
