@@ -6,7 +6,7 @@
 
 **拥有 Tailscale 级别的 NAT 穿透与一条命令入网体验——但零云端账号、零在线控制服务器。**
 
-基于 [EasyTier](https://github.com/EasyTier/EasyTier)（`v2.7.1`）与
+基于 [EasyTier](https://github.com/EasyTier/EasyTier)（`v2.7.2`）与
 [iroh](https://github.com/n0-computer/iroh)（`v1.7.0`，默认启用后量子混合密钥交换 `X25519MLKEM768`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS、Linux 与 Windows：整个控制面仅是一份由离线管理员签名的文件，通过 P2P Gossip 在全网安全同步。
 
 ## irohnet 解决什么问题？
@@ -167,4 +167,4 @@ cargo clippy -p easytier-iroh --all-targets --no-deps -- -D warnings
 
 ## 致谢上游与开源协议
 
-`irohnet` 分叉自优秀的开源项目 [EasyTier](https://github.com/EasyTier/EasyTier) `v2.7.1`，并沿用相同的开源协议（[LICENSE](LICENSE)）。向 EasyTier 社区以及 iroh 团队致敬！我们在 `easytier-core` / `easytier` 中引入的通用外部传输扩展点保持零新增依赖，便于后续向上游 EasyTier 提交 PR。
+`irohnet` 分叉自优秀的开源项目 [EasyTier](https://github.com/EasyTier/EasyTier) `v2.7.2`，并沿用相同的开源协议（[LICENSE](LICENSE)）。向 EasyTier 社区以及 iroh 团队致敬！我们在 `easytier-core` / `easytier` 中引入的通用外部传输扩展点保持零新增依赖，便于后续向上游 EasyTier 提交 PR。

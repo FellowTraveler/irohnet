@@ -43,7 +43,7 @@ function fixture() {
         online_member_count: 1, member_count: 2, network_secret: 'test-secret', peer_urls: i === 0 ? [] : ['tcp://192.0.2.1:11010'],
     }));
     const members = [{ member_id: id(101), device_id: id(1), hostname: 'Amsterdam gateway', hostname_override: null, virtual_ipv4: '10.126.126.1', online: true, running: true, version: '2.4.5', error_msg: null, runtime_virtual_ipv4: '10.126.126.1' }];
-    return { machines, networks, members, memberConfig: {}, aclPolicy: { default_action: 'allow', rules: [] }, credentials: [], temporaryPeers: [], nodeRoutes: [], nodePeers: [], nodeAclStats: [], loggerConfig: { level: 'INFO' }, writes: [], requests: [], failures: new Set(), gatewayDelay: 0, gatewayEnabled: true };
+    return { machines, networks, members, memberConfig: {}, aclPolicy: { default_action: 'allow', rules: [] }, credentials: [], temporaryPeers: [], nodeRoutes: [], nodePeers: [], nodeAclStats: [], loggerConfig: { level: 'INFO' }, writes: [], requests: [], failures: new Set(), gatewayDelay: 0, gatewayEnabled: true, configServerHost: null };
 }
 
 async function open(t, route = '/h', options = {}, configure = () => {}) {
@@ -83,19 +83,24 @@ async function open(t, route = '/h', options = {}, configure = () => {}) {
         if (state.failures.has(path)) return route.fulfill({ status: 503, json: { message: 'Test unavailable' } });
         let result = {};
         if (path === '/summary') result = { device_count: state.machines.length };
-        else if (path === '/console-info') result = { username: 'test-user', config_server_protocol: 'udp', config_server_port: 22020, webhook_auth: state.externalConsole ?? false };
+        else if (path === '/console-info') result = { username: 'test-user', config_server_protocol: 'udp', config_server_port: 22020, config_server_host: state.configServerHost, webhook_auth: state.externalConsole ?? false };
+        else if (path === '/derp-map') result = ['derp://relay.example:443', 'derp://relay.example:443'];
         else if (path === '/machines') result = { machines: state.machines };
         else if (path === '/networks/gateway-info') {
             await delay(state.gatewayDelay);
             result = { enabled: state.gatewayEnabled, peer_url: 'tcp://192.0.2.1:11010', relay_data: true };
         } else if (path === '/networks') {
             if (method === 'POST') {
-                result = { ...payload.settings, network_id: `created-${state.networks.length}`, network_secret: 'new-secret', member_count: 0, online_member_count: 0 };
+                result = { ...payload.settings, network_id: `created-${state.networks.length}`, network_secret: payload.network_secret ?? 'new-secret', member_count: 0, online_member_count: 0 };
+                result.network_name ??= `team-${state.networks.length}`;
                 state.networks.push(result);
             } else result = { networks: state.networks };
         } else if (/^\/networks\/[^/]+$/.test(path)) {
             const network = state.networks.find(n => n.network_id === path.split('/')[2]);
-            if (method === 'PATCH') Object.assign(network, payload.settings, payload.network_secret ? { network_secret: payload.network_secret } : {});
+            if (method === 'PATCH') {
+                const network_name = payload.settings.network_name ?? network.network_name;
+                Object.assign(network, payload.settings, { network_name }, payload.network_secret ? { network_secret: payload.network_secret } : {});
+            }
             if (method === 'DELETE') state.networks = state.networks.filter(n => n !== network);
             result = network ?? {};
         } else if (path.endsWith('/acl-policy')) {
@@ -178,6 +183,19 @@ for (const [apiHost, hostname] of [
     });
 }
 
+for (const [configured, expected] of [
+    ['et.example.com', 'udp://et.example.com:22020'],
+    ['et.example.com:8443', 'udp://et.example.com:8443'],
+    ['udp://et.example.com', 'udp://et.example.com:22020'],
+    ['tcp://et.example.com:11010', 'tcp://et.example.com:11010'],
+]) {
+    test(`enrollment command advertises the configured config server address ${configured}`, async t => {
+        const { page } = await open(t, '/h', {}, state => { state.configServerHost = configured; });
+        await page.getByRole('button', { name: 'Device Enrollment', exact: true }).click();
+        await page.getByText(`easytier-core --config-server ${expected}/test-user`).waitFor();
+    });
+}
+
 test('device search, sort, expansion and routed drawer survive reload and history', async t => {
     const { page } = await open(t, '/h/deviceList');
     const table = page.locator('.desktop-list');
@@ -233,6 +251,7 @@ test('network creation retains gateway and advanced standalone modes', async t =
     await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
     await page.waitForURL('**/networks/created-*');
     assert.equal(state.writes.find(w => w.path === '/networks')?.payload.settings.networking_method, 'Gateway');
+    assert.equal(Object.hasOwn(state.writes.find(w => w.path === '/networks').payload, 'network_secret'), false, 'an empty secret is generated by the server');
     await page.getByRole('button', { name: 'Back to networks' }).click();
     await page.getByRole('button', { name: 'Create Network', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: /Advanced/ }).click();
@@ -241,6 +260,71 @@ test('network creation retains gateway and advanced standalone modes', async t =
     await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
     await page.waitForURL('**/networks/created-*');
     assert.equal(state.writes.filter(w => w.path === '/networks').at(-1).payload.settings.networking_method, 'Standalone');
+});
+
+test('network secrets can be entered on creation and edited in settings', async t => {
+    const { page, state } = await open(t, '/h/networks');
+    await page.getByRole('button', { name: 'Create Network', exact: true }).click();
+    await page.locator('#network-display-name').fill('Custom secret');
+    await page.locator('#create-network-secret').fill('  my-secret  ');
+    await page.getByRole('dialog').getByRole('button', { name: 'Confirm', exact: true }).click();
+    await page.waitForURL('**/networks/created-*');
+    assert.equal(state.writes.find(w => w.path === '/networks').payload.network_secret, 'my-secret');
+
+    const networkId = state.networks.at(-1).network_id;
+    const save = async () => {
+        const saved = page.waitForResponse(r => r.url().endsWith(`/networks/${networkId}`) && r.request().method() === 'PATCH');
+        await page.getByRole('button', { name: 'Save', exact: true }).click();
+        await (await saved).finished();
+        return state.writes.filter(w => w.method === 'PATCH').at(-1).payload;
+    };
+    await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+    const secret = page.locator('#settings-network-secret');
+    assert.equal(await secret.inputValue(), 'my-secret');
+    await page.locator('#settings-display-name').fill('Renamed');
+    assert.equal(Object.hasOwn(await save(), 'network_secret'), false, 'an unchanged secret is not resent');
+    await secret.fill(' changed-secret ');
+    assert.equal((await save()).network_secret, 'changed-secret');
+    assert.equal(state.networks.at(-1).network_secret, 'changed-secret');
+    await page.waitForFunction(() => document.querySelector('#settings-network-secret')?.value === 'changed-secret');
+    assert.equal(Object.hasOwn(await save(), 'network_secret'), false, 'the saved secret becomes the new baseline');
+});
+
+test('network settings append DERP map nodes only after explicit input', async t => {
+    const { page, state } = await open(t, '/h/networks/network-1', {}, state => {
+        state.networks[1].secure_mode = true;
+    });
+    // Initial peers come from the network, never from a member override.
+    await page.getByRole('button', { name: 'Edit Member' }).click();
+    const member = page.getByRole('dialog');
+    await member.getByRole('tab', { name: 'Advanced Config' }).click();
+    await member.locator('#initial_nodes').waitFor();
+    assert.equal(await member.getByRole('button', { name: 'Add DERP map' }).count(), 0);
+    await member.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await member.waitFor({ state: 'detached' });
+
+    await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+    await page.getByRole('button', { name: 'Add DERP map' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Add DERP map' });
+    const source = dialog.getByRole('textbox');
+    const add = dialog.getByRole('button', { name: 'Add nodes' });
+    assert.equal(await source.inputValue(), '');
+    assert.equal(await add.isDisabled(), true);
+    assert.equal(await dialog.getByRole('button', { name: 'Copy URL' }).count(), 0);
+    await dialog.getByText(/Tailscale DERP protocol/).waitFor();
+    assert.equal(state.requests.some(request => request.path === '/derp-map'), false);
+
+    await source.fill('https://example.org/map');
+    await add.click();
+    await dialog.getByText('DERP nodes added: 1. Duplicates skipped: 1.').waitFor();
+    assert.deepEqual(state.writes.at(-1), {
+        path: '/derp-map', method: 'POST', payload: { source: 'https://example.org/map' },
+    });
+    await dialog.getByText('Close', { exact: true }).click();
+    const saved = page.waitForResponse(response => response.request().method() === 'PATCH');
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await saved;
+    assert.deepEqual(state.writes.at(-1).payload.settings.peer_urls, ['tcp://192.0.2.1:11010', 'derp://relay.example:443']);
 });
 
 for (const action of ['creation', 'settings']) {
@@ -265,6 +349,7 @@ for (const action of ['creation', 'settings']) {
             'wss://peers.example:11012/peers',
             'quic://peers.example:11012',
             'faketcp://peers.example:11013',
+            'derp://peers.example:443',
             'http://peers.example:80/peers',
             'https://peers.example:443/peers',
             'txt://peers.example',
@@ -358,30 +443,54 @@ test('network settings normalize virtual subnets and preserve explicit masks and
     }
 });
 
-test('PublicServer settings retain discovery mode when renamed or edited to the gateway URL', async t => {
+test('PublicServer settings save as Manual initial peers and still follow the gateway URL', async t => {
     const { page, state } = await open(t, '/h/networks/network-0', {}, state => {
         Object.assign(state.networks[0], {
             networking_method: 'PublicServer',
             public_server_url: 'tcp://public.example:11010',
+            peer_urls: [],
         });
     });
     await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+    assert.equal(await page.locator('#settings-initial-nodes .url-input-full input.grow').inputValue(), 'public.example');
     await page.locator('#settings-display-name').fill('Public network');
+    const firstSave = page.waitForResponse(response => response.request().method() === 'PATCH' && response.url().endsWith('/networks/network-0'));
     await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await firstSave;
     await page.getByRole('heading', { name: 'Public network', exact: true }).waitFor();
     let settings = state.writes.filter(w => w.method === 'PATCH').at(-1).payload.settings;
-    assert.equal(settings.networking_method, 'PublicServer');
-    assert.equal(settings.public_server_url, 'tcp://public.example:11010');
-    assert.deepEqual(settings.peer_urls, []);
+    assert.equal(settings.networking_method, 'Manual');
+    assert.deepEqual(settings.peer_urls, ['tcp://public.example:11010']);
+    assert.equal(Object.hasOwn(settings, 'public_server_url'), false);
 
     await page.locator('#settings-initial-nodes .url-input-full input.grow').fill('192.0.2.1');
+    const secondSave = page.waitForResponse(response => response.request().method() === 'PATCH' && response.url().endsWith('/networks/network-0'));
     await page.getByRole('button', { name: 'Save', exact: true }).click();
-    await page.waitForResponse(response => response.request().method() === 'GET' && response.url().endsWith('/networks/network-0'));
+    await secondSave;
     settings = state.writes.filter(w => w.method === 'PATCH').at(-1).payload.settings;
-    assert.equal(settings.networking_method, 'PublicServer');
-    assert.equal(settings.public_server_url, 'tcp://192.0.2.1:11010');
+    assert.equal(settings.networking_method, 'Gateway');
     assert.deepEqual(settings.peer_urls, []);
 });
+
+for (const [secureMode, hint] of [
+    [false, 'Enable secure mode in the network settings before adding temporary nodes'],
+    [true, 'Networks with a DERP initial node do not support temporary credentials, so temporary nodes cannot be added'],
+]) {
+    test(`temporary members stay disabled for DERP peers (secure mode ${secureMode})`, async t => {
+        const { page } = await open(t, '/h/networks/network-1', {}, state => {
+            Object.assign(state.networks[1], {
+                networking_method: 'Manual',
+                peer_urls: ['derp://relay.example.com:443'],
+                secure_mode: secureMode,
+            });
+        });
+        await page.getByRole('button', { name: 'Add Devices', exact: true }).click();
+        const dialog = page.getByRole('dialog');
+        assert.ok(await dialog.locator('#add-temporary').isDisabled());
+        await dialog.locator('label[for="add-temporary"] + .pi-question-circle').hover();
+        await page.getByText(hint, { exact: true }).waitFor();
+    });
+}
 
 test('network tabs preserve gateway settings and unsaved input across polling', async t => {
     const { page, state } = await open(t, '/h/networks/network-0');
@@ -577,6 +686,7 @@ test('credentials tab and temporary devices render', async t => {
         state.temporaryPeers = peers;
     });
     await page.getByRole('tab', { name: 'Credentials', exact: true }).click();
+    await page.getByRole('button', { name: 'Generate Credential', exact: true }).waitFor();
     await page.getByRole('cell', { name: /cred-1234/ }).waitFor();
     await page.getByText('Visitor laptop').waitFor();
     await page.getByText('Visitor phone').waitFor();
@@ -584,6 +694,25 @@ test('credentials tab and temporary devices render', async t => {
     await page.getByText('Temporary Devices').waitFor();
     await page.getByRole('cell', { name: /Visitor laptop/ }).waitFor();
     await page.getByRole('cell', { name: /Visitor phone/ }).waitFor();
+});
+
+test('DERP networks explain that credentials are unsupported', async t => {
+    const { page } = await open(t, '/h/networks/network-0', {}, state => {
+        Object.assign(state.networks[0], {
+            secure_mode: true, networking_method: 'Manual',
+            peer_urls: ['derp://relay.example.com:443'],
+        });
+        state.credentials = [{
+            credential_id: 'cred-existing', credential_secret: 'test-credential-secret',
+            expiry_unix: 1893456000, reusable: true, online_peers: [],
+        }];
+    });
+    await page.getByRole('tab', { name: 'Credentials', exact: true }).click();
+    await page.getByText('Networks with a DERP initial node do not support credentials; revoke existing credentials before using DERP', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Generate Credential', exact: true }).count(), 0);
+    await page.getByRole('cell', { name: 'cred-existing', exact: true }).waitFor();
+    assert.equal(await page.getByRole('button', { name: 'Show join command', exact: true }).count(), 0);
+    await page.getByRole('button', { name: 'Revoke', exact: true }).waitFor();
 });
 
 test('PublicServer credential exports use the configured public server', async t => {

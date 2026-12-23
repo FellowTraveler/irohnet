@@ -9,7 +9,7 @@
 A private, deny-by-default mesh VPN for macOS, Linux, and Windows where your
 entire control plane is an offline-signed file gossiped peer-to-peer over
 post-quantum QUIC. Built by pairing
-[EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.1`) for
+[EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.2`) for
 TUN/utun/Wintun, routing, and userspace proxying with
 [iroh](https://github.com/n0-computer/iroh) (`v1.7.0`, hybrid `X25519MLKEM768`
 key exchange by default) and an admin-signed trust boundary.
@@ -392,7 +392,7 @@ cargo +nightly fuzz run invite -- -max_total_time=60
 ## Upstream Relationship & License
 
 `irohnet` is forked from [EasyTier](https://github.com/EasyTier/EasyTier)
-`v2.7.1` and licensed under the same terms ([LICENSE](LICENSE)). The generic
+`v2.7.2` and licensed under the same terms ([LICENSE](LICENSE)). The generic
 external-transport seam and `AllowedTunnelTypes` gate in `easytier-core` /
 `easytier` are kept dependency-free so they can be proposed upstream cleanly,
 while `easytier-iroh` and mesh policy/relay/DNS tooling live downstream here.

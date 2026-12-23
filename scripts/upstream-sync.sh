@@ -31,15 +31,16 @@ elif [[ $# -gt 2 ]]; then
 fi
 
 UPSTREAM_URL="${UPSTREAM_URL:-https://github.com/EasyTier/EasyTier.git}"
-BASE_TAG="${BASE_TAG:-v2.7.1}"
+BASE_TAG="${BASE_TAG:-v2.7.2}"
 
 if ! git remote get-url upstream >/dev/null 2>&1; then
   echo "Adding git remote 'upstream' -> $UPSTREAM_URL"
   git remote add upstream "$UPSTREAM_URL"
 fi
 
-echo "Fetching upstream tags and refs..."
-git fetch upstream --tags
+echo "Fetching upstream refs and tag $TARGET_REF..."
+git fetch upstream --no-tags
+git fetch upstream "refs/tags/${TARGET_REF}:refs/tags/${TARGET_REF}" 2>/dev/null || true
 
 BASE_COMMIT=$(git rev-parse --verify "${BASE_TAG}^{commit}" 2>/dev/null) || {
   echo "error: BASE_TAG '$BASE_TAG' does not resolve to a commit" >&2

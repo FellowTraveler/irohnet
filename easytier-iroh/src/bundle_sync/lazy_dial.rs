@@ -294,19 +294,19 @@ impl LazyTunnelController {
 
 #[async_trait::async_trait]
 impl NicPacketFilter for LazyTunnelController {
-    async fn try_process_packet_from_nic(&self, data: &mut ZCPacket) -> bool {
+    async fn try_process_packet_from_nic(&self, data: ZCPacket) -> Option<ZCPacket> {
         if !self.is_lazy_active() {
-            return true;
+            return Some(data);
         }
         let Ok(parsed) = parse_ipv4_packet(data.payload()) else {
-            return true;
+            return Some(data);
         };
         let (Some(rt), Some(inst)) = (self.runtime.upgrade(), self.instance.upgrade()) else {
-            return true;
+            return Some(data);
         };
         let policy = rt.guard().policy();
         let Some(target) = self.resolve_target_peer(parsed.dst_ip, &policy) else {
-            return true;
+            return Some(data);
         };
 
         let now = Instant::now();
@@ -342,6 +342,6 @@ impl NicPacketFilter for LazyTunnelController {
                 self.cancel.clone(),
             );
         }
-        true
+        Some(data)
     }
 }

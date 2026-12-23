@@ -20,7 +20,7 @@ import sys
 # Remove entries as upstream EasyTier upgrades `hickory-*` (0.26.2+) and
 # `x25519-dalek` / `curve25519-dalek` (5.1.0+).
 UPSTREAM_BLOCKED_ADVISORIES: dict[tuple[str, str], str] = {
-    # Pulled in by upstream `easytier 2.7.1`'s Magic DNS (`hickory-server 0.25.2`).
+    # Pulled in by upstream `easytier 2.7.2`'s Magic DNS (`hickory-server 0.25.2`).
     # `irohnet` disables EasyTier Magic DNS (`accept_dns = false`) and uses our
     # zero-dependency loopback `dns.rs` responder instead.
     ("RUSTSEC-2026-0118", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",

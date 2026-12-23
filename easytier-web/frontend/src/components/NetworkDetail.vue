@@ -24,6 +24,22 @@ const api = props.api;
 const networkId = computed(() => route.params.networkId as string);
 
 const network = ref<CentralNetworkDetail | undefined>(undefined);
+const hasDerpPeer = computed(() => {
+    const peerUrls = network.value?.networking_method === 'PublicServer'
+        ? [network.value.public_server_url ?? '']
+        : (network.value?.peer_urls ?? []);
+    return peerUrls.some((peerUrl) => peerUrl.trim().toLowerCase().startsWith('derp://'));
+});
+const temporaryMembersEnabled = computed(() => !!network.value?.secure_mode && !hasDerpPeer.value);
+const temporaryMembersHint = computed(() => {
+    if (!network.value?.secure_mode) {
+        return t('web.network_detail.add_temporary_needs_secure');
+    }
+    if (hasDerpPeer.value) {
+        return t('web.network_detail.add_temporary_derp_unsupported');
+    }
+    return t('web.network_detail.add_temporary_hint');
+});
 const members = ref<CentralNetworkMember[] | undefined>(undefined);
 const temporaryPeers = ref<TemporaryPeer[]>([]);
 const loadError = ref<string | undefined>(undefined);
@@ -290,10 +306,13 @@ const saveMember = async () => {
 const settingsForm = ref({
     display_name: '',
     network_name: '',
+    network_secret: '',
     virtual_cidr: '',
     secure_mode: false,
     regenerate_secret: false,
 });
+// The secret is only sent when it differs from the one the form loaded.
+const settingsSecretBaseline = ref('');
 // Initial nodes in the same model as the GUI config form; an empty list
 // means Standalone.
 const initialNodes = ref<string[]>([]);
@@ -316,10 +335,12 @@ const loadSettingsForm = () => {
     settingsForm.value = {
         display_name: network.value.display_name,
         network_name: network.value.network_name,
+        network_secret: network.value.network_secret,
         virtual_cidr: network.value.virtual_cidr ?? '',
         secure_mode: network.value.secure_mode ?? false,
         regenerate_secret: false,
     };
+    settingsSecretBaseline.value = network.value.network_secret;
     // Present every networking method as an initial-node list: the gateway
     // URL for gateway networks, the stored peers otherwise.
     switch (network.value.networking_method) {
@@ -347,24 +368,28 @@ const loadSettingsForm = () => {
 const saveSettings = async () => {
     savingSettings.value = true;
     try {
-        // PublicServer retains its discovery mode while it has a single URL.
         // Keeping exactly the gateway URL as the only initial node preserves
         // the Gateway mode (the compiled peer list follows the gateway URL);
         // anything else compiles to Manual peers, or Standalone when empty.
-        const method = network.value?.networking_method === 'PublicServer' && initialNodes.value.length === 1 ? 'PublicServer'
-            : gatewayFollowed() ? 'Gateway'
+        const method = gatewayFollowed() ? 'Gateway'
             : initialNodes.value.length > 0 ? 'Manual' : 'Standalone';
         const settings = {
             display_name: settingsForm.value.display_name,
             network_name: null,
             networking_method: method,
-            public_server_url: method === 'PublicServer' ? initialNodes.value[0] : null,
             peer_urls: method === 'Manual' ? initialNodes.value : [],
             virtual_cidr: normalizeVirtualSubnet(settingsForm.value.virtual_cidr) || null,
             secure_mode: settingsForm.value.secure_mode,
         };
-        await api?.update_network(networkId.value, settings, settingsForm.value.regenerate_secret ? uuidv4() : undefined);
+        const secret = settingsForm.value.regenerate_secret ? uuidv4()
+            : settingsForm.value.network_secret !== settingsSecretBaseline.value ? settingsForm.value.network_secret.trim()
+            : undefined;
+        const updated = await api?.update_network(networkId.value, settings, secret);
         settingsForm.value.regenerate_secret = false;
+        if (updated) {
+            settingsForm.value.network_secret = updated.network_secret;
+            settingsSecretBaseline.value = updated.network_secret;
+        }
         await loadAll();
         toast.add({ severity: 'success', summary: t('web.network_detail.settings'), detail: t('web.device_management.config_saved'), life: 2000 });
     } catch (e: any) {
@@ -1073,7 +1098,10 @@ const switchTab = async (tab: string) => {
                 <AclPolicyTab v-if="api" :api="api" :network-id="networkId" :members="members" />
             </TabPanel>
             <TabPanel value="credentials" class="flex flex-col gap-3">
-                <div class="flex flex-wrap justify-between items-center gap-3">
+                <Message v-if="hasDerpPeer" severity="warn" :closable="false">
+                    {{ t('web.network_detail.credentials_derp_unsupported') }}
+                </Message>
+                <div v-else class="flex flex-wrap justify-between items-center gap-3">
                     <div class="text-sm muted flex-1 min-w-48">{{ t('web.network_detail.credentials_hint') }}</div>
                     <Button :label="t('web.network_detail.generate_credential')" icon="pi pi-key" size="small" class="shrink-0"
                         @click="openGenerateCredential" />
@@ -1116,7 +1144,7 @@ const switchTab = async (tab: string) => {
                     </template></Column>
                     <Column :header="t('web.console.manage')"><template #body="{ data }">
                         <div class="flex items-center gap-1">
-                            <Button :label="t('web.network_detail.credential_show_command')" text size="small" severity="secondary"
+                            <Button v-if="!hasDerpPeer" :label="t('web.network_detail.credential_show_command')" text size="small" severity="secondary"
                                 @click="showJoinCommand(data)" />
                             <Button :label="t('web.network_detail.revoke_credential')" text size="small" severity="danger"
                                 @click="revokeCredential(data)" />
@@ -1154,9 +1182,10 @@ const switchTab = async (tab: string) => {
                     <InputSwitch inputId="settings-secure-mode" v-model="settingsForm.secure_mode" />
                 </div>
                 <div class="flex flex-col gap-1">
-                    <label>{{ t('network_secret') }}</label>
+                    <label for="settings-network-secret">{{ t('network_secret') }}</label>
                     <div class="flex items-center gap-2">
-                        <InputText :model-value="network.network_secret" :aria-label="t('network_secret')" readonly class="flex-1 min-w-0" />
+                        <InputText id="settings-network-secret" v-model="settingsForm.network_secret"
+                            :disabled="settingsForm.regenerate_secret" class="flex-1 min-w-0" />
                     </div>
                     <div class="flex items-center gap-2 mt-1">
                         <InputSwitch inputId="regenerate-secret" v-model="settingsForm.regenerate_secret" />
@@ -1172,7 +1201,7 @@ const switchTab = async (tab: string) => {
                     <span class="pi pi-question-circle ml-2 self-center" v-tooltip="t('initial_nodes_help')"></span>
                 </div>
                 <div class="items-center flex flex-col p-fluid gap-y-2">
-                    <UrlListInput id="settings-initial-nodes" v-model="initialNodes" :protos="protos"
+                    <UrlListInput id="settings-initial-nodes" v-model="initialNodes" :protos="protos" :derp-map-api="api"
                         defaultUrl="tcp://:11010" :add-label="t('add_initial_node')"
                         :placeholder="t('initial_node_placeholder')" />
                 </div>
@@ -1209,12 +1238,10 @@ const switchTab = async (tab: string) => {
             </DataTable>
             <div class="flex flex-col gap-2 mt-2">
                 <div class="flex items-center gap-2">
-                    <InputSwitch inputId="add-temporary" v-model="addTemporary" :disabled="!network?.secure_mode" />
+                    <InputSwitch inputId="add-temporary" v-model="addTemporary" :disabled="!temporaryMembersEnabled" />
                     <label for="add-temporary" class="text-sm"
-                        :class="{ 'text-500': !network?.secure_mode }">{{ t('web.network_detail.add_temporary_member') }}</label>
-                    <span class="pi pi-question-circle text-sm" v-tooltip.top="network?.secure_mode
-                        ? t('web.network_detail.add_temporary_hint')
-                        : t('web.network_detail.add_temporary_needs_secure')"></span>
+                        :class="{ 'text-500': !temporaryMembersEnabled }">{{ t('web.network_detail.add_temporary_member') }}</label>
+                    <span class="pi pi-question-circle text-sm" v-tooltip.top="temporaryMembersHint"></span>
                 </div>
                 <div v-if="addTemporary" class="flex items-center gap-2">
                     <label for="add-ttl" class="text-sm">{{ t('web.network_detail.credential_ttl') }}</label>

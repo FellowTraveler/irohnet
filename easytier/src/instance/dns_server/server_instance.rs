@@ -9,7 +9,7 @@
 use super::{
     MAGIC_DNS_INSTANCE_SOCKET_ADDR,
     config::{GeneralConfigBuilder, RunConfigBuilder},
-    records::build_authorities,
+    records::{build_authorities, default_soa},
     server::Server,
     system_config::{OSConfig, SystemConfig},
     zone,
@@ -39,14 +39,18 @@ use anyhow::Context;
 use cidr::Ipv4Inet;
 use easytier_core::config::toml::ConfigLoader as _;
 use easytier_core::gateway::magic_dns::{
-    MagicDnsQuery, MagicDnsQueryResolver, MagicDnsRecordSnapshot, MagicDnsRecordStore,
-    MagicDnsResolverRegistration, MagicDnsRoute,
+    MagicDnsQuery, MagicDnsQueryResolver, MagicDnsQueryResult, MagicDnsRecordSnapshot,
+    MagicDnsRecordStore, MagicDnsResolverRegistration, MagicDnsRoute,
 };
 use easytier_core::instance::CorePacketPlane;
+use hickory_proto::op::{Edns, Header, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::LowerName;
 use hickory_proto::serialize::binary::{BinDecodable, BinEncoder};
-use hickory_server::authority::{MessageRequest, MessageResponse};
-use hickory_server::server::{Request, ResponseHandler, ResponseInfo};
+use hickory_server::authority::{
+    MessageRequest, MessageResponse, MessageResponseBuilder, ZoneType,
+};
+use hickory_server::server::{Request, RequestHandler, ResponseHandler, ResponseInfo};
+use hickory_server::store::in_memory::InMemoryAuthority;
 use std::sync::Mutex;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -60,6 +64,7 @@ pub(super) struct MagicDnsServerInstanceData {
     tun_dev: Option<String>,
     net_ns: NetNS,
     fake_ip: Ipv4Addr,
+    local_ipv4_addresses: Arc<arc_swap::ArcSwap<BTreeSet<Ipv4Inet>>>,
     manage_fake_ip_route: bool,
     route_store: MagicDnsRecordStore,
     record_apply: Arc<tokio::sync::Mutex<()>>,
@@ -67,24 +72,78 @@ pub(super) struct MagicDnsServerInstanceData {
     default_zone: LowerName,
     system_dns_domains: Arc<Mutex<Vec<String>>>,
     system_dns_guards: Mutex<BTreeSet<LowerName>>,
-    system_dns_ready: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    forwarder_resolv_conf: Mutex<Option<String>>,
+    system_dns_state: Mutex<SystemDnsState>,
     closing: std::sync::atomic::AtomicBool,
     system_config: Option<Arc<dyn SystemConfig>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SystemDnsState {
+    Pending,
+    Ready,
+    #[cfg(target_os = "linux")]
+    Relinquished {
+        may_use_local_dns: bool,
+    },
+}
+
 impl MagicDnsServerInstanceData {
+    fn resolver_replaced(&self, error: &io::Error) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(replacement) = error.get_ref().and_then(|cause| {
+            cause.downcast_ref::<super::system_config::resolv_conf::ResolverReplaced>()
+        }) {
+            *self.system_dns_state.lock().unwrap() = SystemDnsState::Relinquished {
+                may_use_local_dns: replacement.may_use_local_dns,
+            };
+            self.system_dns_domains.lock().unwrap().clear();
+            log::warn!(
+                category: "DNS",
+                "resolv.conf was replaced outside EasyTier; automatic system DNS is disabled until restart"
+            );
+            return true;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = error;
+        false
+    }
+
     async fn prepare_system_dns(&self) -> anyhow::Result<()> {
         let Some(configer) = &self.system_config else {
             return Ok(());
         };
         let apply = self.record_apply.clone().lock_owned().await;
         let configer = configer.clone();
-        let (_apply, result) = tokio::task::spawn_blocking(move || {
-            let result = configer.prepare();
-            (apply, result)
+        let (_apply, original) = tokio::task::spawn_blocking(move || {
+            let original = configer
+                .prepare()
+                .and_then(|()| configer.original_resolv_conf());
+            (apply, original)
         })
         .await?;
-        result?;
+        match original {
+            Ok(original) => self.refresh_forwarder(original).await,
+            Err(error) => {
+                self.resolver_replaced(&error);
+                Err(error.into())
+            }
+        }
+    }
+
+    async fn refresh_forwarder(&self, original: Option<String>) -> anyhow::Result<()> {
+        #[cfg(target_os = "linux")]
+        if let Some(text) = original
+            && self.forwarder_resolv_conf.lock().unwrap().as_ref() != Some(&text)
+        {
+            self.dns_server
+                .set_forwarder_from_resolv_conf(&text)
+                .await?;
+            *self.forwarder_resolv_conf.lock().unwrap() = Some(text);
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = original;
         Ok(())
     }
 
@@ -140,13 +199,30 @@ impl MagicDnsServerInstanceData {
         let domains = self.system_domains(&snapshot);
         let domains_changed = domains != *self.system_dns_domains.lock().unwrap();
         let mut system_result = Ok(());
+        let ready = *self.system_dns_state.lock().unwrap() == SystemDnsState::Ready;
+        let (apply, original_result) = if let Some(configer) = &self.system_config
+            && domains_changed
+            && ready
+            && configer.needs_resolv_conf_recovery()
+        {
+            let reader = configer.clone();
+            let (guard, original) =
+                tokio::task::spawn_blocking(move || (apply, reader.original_resolv_conf())).await?;
+            let result = match original {
+                Ok(original) => self.refresh_forwarder(original).await,
+                Err(error) if self.resolver_replaced(&error) => Ok(()),
+                Err(error) => Err(error.into()),
+            };
+            (guard, result)
+        } else {
+            (apply, Ok(()))
+        };
+        let ready = *self.system_dns_state.lock().unwrap() == SystemDnsState::Ready;
         // Transfer the application guard into blocking work. Cancellation of
         // the RPC cannot release it while a system write is still running.
         let _apply = if let Some(configer) = &self.system_config
             && domains_changed
-            && self
-                .system_dns_ready
-                .load(std::sync::atomic::Ordering::Acquire)
+            && ready
         {
             // Protect queries before a partial OS write can route new domains
             // here. An existing parent authority already protects its children;
@@ -175,14 +251,17 @@ impl MagicDnsServerInstanceData {
                 // A failed platform write can be partial. Only skip a later
                 // write when these domains were successfully configured.
                 system_dns_domains.lock().unwrap().clear();
-                let result = configer.set_dns(&cfg);
-                if result.is_ok() {
+                let result = original_result.map(|()| configer.set_dns(&cfg));
+                if matches!(result, Ok(Ok(()))) {
                     *system_dns_domains.lock().unwrap() = domains;
                 }
                 (apply, result)
             })
             .await?;
-            system_result = result.map_err(anyhow::Error::from);
+            system_result = result.and_then(|result| match result {
+                Err(error) if self.resolver_replaced(&error) => Ok(()),
+                result => result.map_err(Into::into),
+            });
             if let Err(error) = &system_result
                 && !withdrawing
             {
@@ -194,7 +273,16 @@ impl MagicDnsServerInstanceData {
         } else {
             apply
         };
-        if system_result.is_err() {
+        let keep_guards = system_result.is_err();
+        #[cfg(target_os = "linux")]
+        let keep_guards = keep_guards
+            || matches!(
+                *self.system_dns_state.lock().unwrap(),
+                SystemDnsState::Relinquished {
+                    may_use_local_dns: true
+                }
+            );
+        if keep_guards {
             // Disconnected publishers must still lose their records. If the OS
             // may retain a withdrawn domain, leave an empty authority unless a
             // remaining zone (or guard) already covers it.
@@ -205,7 +293,7 @@ impl MagicDnsServerInstanceData {
                 .filter(|origin| {
                     !zones
                         .iter()
-                        .chain(guards.iter())
+                        .chain(guards.difference(&removals))
                         .any(|zone| zone.zone_of(origin))
                 })
                 .cloned()
@@ -221,7 +309,7 @@ impl MagicDnsServerInstanceData {
             removals.extend(self.system_dns_guards.lock().unwrap().iter().cloned());
         }
         self.dns_server.replace_zones(authorities, removals).await;
-        if system_result.is_ok() {
+        if !keep_guards {
             self.system_dns_guards.lock().unwrap().clear();
         }
         self.route_store.commit(snapshot);
@@ -377,33 +465,106 @@ impl ResponseHandler for ResponseWrapper {
     }
 }
 
-impl MagicDnsServerInstanceData {
-    async fn resolve_query_inner(&self, query: MagicDnsQuery) -> Option<Vec<u8>> {
-        let request = Request::new(
-            MessageRequest::from_bytes(&query.payload).ok()?,
-            query.source,
-            hickory_proto::xfer::Protocol::Udp,
-        );
-        let response = Arc::new(Mutex::new(Vec::with_capacity(512)));
+#[async_trait::async_trait]
+impl MagicDnsQueryResolver for MagicDnsServerInstanceData {
+    async fn resolve(&self, query: MagicDnsQuery) -> MagicDnsQueryResult {
+        let Ok(message) = MessageRequest::from_bytes(&query.payload) else {
+            return MagicDnsQueryResult::Response(None);
+        };
+        let request = Request::new(message, query.source, hickory_proto::xfer::Protocol::Udp);
+        let mut selected = self.dns_server.select_authority(&request).await;
+        if selected.forwarding
+            && let Some(name) = self.local_reverse_query(&request)
+        {
+            // Keep configured authorities ahead of this fallback. The SOA at
+            // the queried name makes the negative answer specific to PTR.
+            let soa = default_soa(&name).expect("IPv4 reverse name fits the SOA names");
+            let mut authority = InMemoryAuthority::empty((&name).into(), ZoneType::Primary, false);
+            authority.upsert_mut(soa, 0);
+            selected.catalog.upsert(name, vec![Arc::new(authority)]);
+            selected.forwarding = false;
+        }
 
-        self.dns_server
-            .handle_request(
-                &request,
-                ResponseWrapper {
-                    response: response.clone(),
-                },
-            )
-            .await;
+        let forwarding = selected.forwarding;
+        let overload_response = if forwarding {
+            servfail_response(&request)
+        } else {
+            None
+        };
+        let response = async move {
+            let response = Arc::new(Mutex::new(Vec::with_capacity(512)));
+            selected
+                .catalog
+                .handle_request(
+                    &request,
+                    ResponseWrapper {
+                        response: response.clone(),
+                    },
+                )
+                .await;
+            Arc::into_inner(response)?.into_inner().ok()
+        };
 
-        Arc::into_inner(response)?.into_inner().ok()
+        if forwarding {
+            let Some(overload_response) = overload_response else {
+                return MagicDnsQueryResult::Response(None);
+            };
+            MagicDnsQueryResult::Forward {
+                response: Box::pin(response),
+                overload_response,
+            }
+        } else {
+            MagicDnsQueryResult::Response(response.await)
+        }
+    }
+
+    fn overload_response(&self, query: &MagicDnsQuery) -> Option<Vec<u8>> {
+        let message = MessageRequest::from_bytes(&query.payload).ok()?;
+        servfail_response(&message)
     }
 }
 
-#[async_trait::async_trait]
-impl MagicDnsQueryResolver for MagicDnsServerInstanceData {
-    async fn resolve(&self, query: MagicDnsQuery) -> Option<Vec<u8>> {
-        self.resolve_query_inner(query).await
+impl MagicDnsServerInstanceData {
+    fn local_reverse_query(&self, request: &Request) -> Option<LowerName> {
+        if request.message_type() != MessageType::Query || request.op_code() != OpCode::Query {
+            return None;
+        }
+        let info = request.request_info().ok()?;
+        if info.query.query_type() != hickory_proto::rr::RecordType::PTR {
+            return None;
+        }
+        let name = info.query.name().to_string();
+        let labels = name.strip_suffix(".in-addr.arpa.")?;
+        let [fourth, third, second, first] = labels.parse::<Ipv4Addr>().ok()?.octets();
+        let address = Ipv4Addr::new(first, second, third, fourth);
+        self.local_ipv4_addresses
+            .load()
+            .iter()
+            .any(|prefix| prefix.contains(&address))
+            .then(|| info.query.name().clone())
     }
+}
+
+fn servfail_response(request: &MessageRequest) -> Option<Vec<u8>> {
+    let mut header = Header::response_from_request(request.header());
+    header.set_response_code(ResponseCode::ServFail);
+    let mut response = MessageResponseBuilder::from_message_request(request);
+    if let Some(request_edns) = request.edns() {
+        let mut edns = Edns::new();
+        edns.set_dnssec_ok(true);
+        edns.set_max_payload(request_edns.max_payload().max(512));
+        if request_edns.version() > 0 {
+            header.set_response_code(ResponseCode::BADVERS);
+            edns.set_rcode_high(ResponseCode::BADVERS.high());
+        }
+        response.edns(edns);
+    }
+    let mut bytes = Vec::with_capacity(512);
+    response
+        .build_no_records(header)
+        .destructive_emit(&mut BinEncoder::new(&mut bytes))
+        .ok()?;
+    Some(bytes)
 }
 
 #[async_trait::async_trait]
@@ -517,8 +678,18 @@ impl MagicDnsServerInstance {
         tun_dev: Option<String>,
         tun_inet: Ipv4Inet,
         fake_ip: Ipv4Addr,
+        local_ipv4_addresses: Option<Arc<arc_swap::ArcSwap<BTreeSet<Ipv4Inet>>>>,
     ) -> Result<Self, anyhow::Error> {
-        Self::new_inner(packet_plane, global_ctx, tun_dev, tun_inet, fake_ip, true).await
+        Self::new_inner(
+            packet_plane,
+            global_ctx,
+            tun_dev,
+            tun_inet,
+            fake_ip,
+            local_ipv4_addresses,
+            true,
+        )
+        .await
     }
 
     pub(crate) async fn new_with_external_fake_ip_route(
@@ -527,8 +698,18 @@ impl MagicDnsServerInstance {
         tun_dev: Option<String>,
         tun_inet: Ipv4Inet,
         fake_ip: Ipv4Addr,
+        local_ipv4_addresses: Option<Arc<arc_swap::ArcSwap<BTreeSet<Ipv4Inet>>>>,
     ) -> Result<Self, anyhow::Error> {
-        Self::new_inner(packet_plane, global_ctx, tun_dev, tun_inet, fake_ip, false).await
+        Self::new_inner(
+            packet_plane,
+            global_ctx,
+            tun_dev,
+            tun_inet,
+            fake_ip,
+            local_ipv4_addresses,
+            false,
+        )
+        .await
     }
 
     async fn new_inner(
@@ -537,6 +718,7 @@ impl MagicDnsServerInstance {
         tun_dev: Option<String>,
         tun_inet: Ipv4Inet,
         fake_ip: Ipv4Addr,
+        local_ipv4_addresses: Option<Arc<arc_swap::ArcSwap<BTreeSet<Ipv4Inet>>>>,
         manage_fake_ip_route: bool,
     ) -> Result<Self, anyhow::Error> {
         // Validate the local DNS configuration before attempting the election:
@@ -571,6 +753,11 @@ impl MagicDnsServerInstance {
         };
         let dns_config = RunConfigBuilder::default()
             .general(GeneralConfigBuilder::default().build()?)
+            .defer_system_forwarder(
+                system_config
+                    .as_ref()
+                    .is_some_and(|configer| configer.needs_resolv_conf_recovery()),
+            )
             .excluded_forward_nameservers(vec![fake_ip.into()])
             .build()?;
         let mut dns_server = Server::new(dns_config);
@@ -581,6 +768,9 @@ impl MagicDnsServerInstance {
             tun_dev: tun_dev.clone(),
             net_ns: global_ctx.net_ns.clone(),
             fake_ip,
+            local_ipv4_addresses: local_ipv4_addresses.unwrap_or_else(|| {
+                Arc::new(arc_swap::ArcSwap::from_pointee(BTreeSet::from([tun_inet])))
+            }),
             manage_fake_ip_route,
             route_store,
             record_apply: Arc::new(tokio::sync::Mutex::new(())),
@@ -588,7 +778,9 @@ impl MagicDnsServerInstance {
             default_zone: default_zone.clone(),
             system_dns_domains: Arc::new(Mutex::new(Vec::new())),
             system_dns_guards: Mutex::new(BTreeSet::new()),
-            system_dns_ready: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(target_os = "linux")]
+            forwarder_resolv_conf: Mutex::new(None),
+            system_dns_state: Mutex::new(SystemDnsState::Pending),
             closing: std::sync::atomic::AtomicBool::new(false),
             system_config,
         });
@@ -677,9 +869,7 @@ impl MagicDnsServerInstance {
         };
         let configured = async {
             self.data.prepare_system_dns().await?;
-            self.data
-                .system_dns_ready
-                .store(true, std::sync::atomic::Ordering::Release);
+            *self.data.system_dns_state.lock().unwrap() = SystemDnsState::Ready;
             self.data.init_zones().await
         }
         .await;
@@ -693,13 +883,18 @@ impl MagicDnsServerInstance {
             // strict OS application mode after confirming that partial settings
             // have been removed; otherwise its domain guards must stay active.
             let apply = self.data.record_apply.clone().lock_owned().await;
+            #[cfg(target_os = "linux")]
+            if matches!(
+                *self.data.system_dns_state.lock().unwrap(),
+                SystemDnsState::Relinquished { .. }
+            ) {
+                return;
+            }
             let configer = configer.clone();
             let cleanup = tokio::task::spawn_blocking(move || (apply, configer.close())).await;
             match cleanup {
                 Ok((apply, Ok(()))) => {
-                    self.data
-                        .system_dns_ready
-                        .store(false, std::sync::atomic::Ordering::Release);
+                    *self.data.system_dns_state.lock().unwrap() = SystemDnsState::Pending;
                     self.data.system_dns_domains.lock().unwrap().clear();
                     if let Err(error) = self
                         .data
@@ -729,23 +924,37 @@ impl MagicDnsServerInstance {
         let Some(configer) = &self.data.system_config else {
             return;
         };
-        if !self
-            .data
-            .system_dns_ready
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            self.enable_system_dns().await;
-            return;
+        let state = *self.data.system_dns_state.lock().unwrap();
+        match state {
+            SystemDnsState::Ready => {}
+            SystemDnsState::Pending => {
+                self.enable_system_dns().await;
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            SystemDnsState::Relinquished { .. } => return,
         }
         let apply = self.data.record_apply.clone().lock_owned().await;
         let configer = configer.clone();
         let refreshed = tokio::task::spawn_blocking(move || {
-            let result = configer.refresh();
+            let result = configer
+                .refresh()
+                .and_then(|()| configer.original_resolv_conf());
             (apply, result)
         })
         .await;
-        let apply = match refreshed {
-            Ok((apply, Ok(()))) => apply,
+        let (apply, original) = match refreshed {
+            Ok((apply, Ok(original))) => (apply, original),
+            Ok((apply, Err(error))) if self.data.resolver_replaced(&error) => {
+                if let Err(error) = self
+                    .data
+                    .apply_snapshot(self.data.route_store.snapshot(), apply, false)
+                    .await
+                {
+                    log::error!(category: "DNS", ?error, "Failed to restore accepted DNS records");
+                }
+                return;
+            }
             Ok((_, Err(error))) => {
                 self.data.system_dns_domains.lock().unwrap().clear();
                 log::warn!(
@@ -760,6 +969,11 @@ impl MagicDnsServerInstance {
                 return;
             }
         };
+        if let Err(error) = self.data.refresh_forwarder(original).await {
+            self.data.system_dns_domains.lock().unwrap().clear();
+            log::warn!(category: "DNS", ?error, "Keeping the previous Magic DNS upstream");
+            return;
+        }
         let needs_retry = self.data.system_dns_domains.lock().unwrap().is_empty();
         if needs_retry {
             match self
@@ -781,7 +995,7 @@ impl MagicDnsServerInstance {
         }
     }
 
-    pub async fn clean_env(&self) {
+    pub async fn clean_env(self) {
         let _apply = self.data.record_apply.lock().await;
         self.data
             .closing
@@ -807,12 +1021,6 @@ impl MagicDnsServerInstance {
     }
 }
 
-impl Drop for MagicDnsServerInstance {
-    fn drop(&mut self) {
-        println!("MagicDnsServerInstance dropped");
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -820,7 +1028,7 @@ mod tests {
     use easytier_core::config::toml::{DnsConfig, DnsZoneConfig};
     use easytier_proto::core_config::{DnsRecordRaw, DnsRecordType};
     use hickory_proto::{
-        op::{Message, Query},
+        op::{Message, MessageType, Query},
         rr::{RData, RecordType},
     };
     use std::str::FromStr;
@@ -899,6 +1107,7 @@ mod tests {
             tun_dev: None,
             net_ns: NetNS::new(None),
             fake_ip: "100.100.100.101".parse().unwrap(),
+            local_ipv4_addresses: Arc::new(arc_swap::ArcSwap::from_pointee(BTreeSet::new())),
             manage_fake_ip_route: false,
             route_store,
             record_apply: Arc::new(tokio::sync::Mutex::new(())),
@@ -906,7 +1115,9 @@ mod tests {
             default_zone: zone::parse_origin(default_zone).unwrap(),
             system_dns_domains: Arc::new(Mutex::new(Vec::new())),
             system_dns_guards: Mutex::new(BTreeSet::new()),
-            system_dns_ready: std::sync::atomic::AtomicBool::new(true),
+            system_dns_state: Mutex::new(SystemDnsState::Ready),
+            #[cfg(target_os = "linux")]
+            forwarder_resolv_conf: Mutex::new(None),
             closing: std::sync::atomic::AtomicBool::new(false),
             system_config: None,
         };
@@ -949,17 +1160,203 @@ mod tests {
         name: &str,
         record_type: RecordType,
     ) -> Message {
+        let response = prepare_query(data, name, record_type).await;
+        let response = match response {
+            MagicDnsQueryResult::Response(response) => response,
+            MagicDnsQueryResult::Forward { response, .. } => response.await,
+        }
+        .unwrap();
+        Message::from_vec(&response).unwrap()
+    }
+
+    async fn prepare_query(
+        data: &MagicDnsServerInstanceData,
+        name: &str,
+        record_type: RecordType,
+    ) -> MagicDnsQueryResult {
+        data.resolve(MagicDnsQuery {
+            source: "127.0.0.1:5353".parse().unwrap(),
+            payload: query_message(name, record_type).to_vec().unwrap(),
+        })
+        .await
+    }
+
+    fn query_message(name: &str, record_type: RecordType) -> Message {
         let mut request = Message::new();
         request.set_recursion_desired(true);
-        request.add_query(Query::query(name.parse().unwrap(), record_type));
-        let response = data
-            .resolve_query_inner(MagicDnsQuery {
-                source: "127.0.0.1:5353".parse().unwrap(),
-                payload: request.to_vec().unwrap(),
-            })
-            .await
-            .unwrap();
-        Message::from_vec(&response).unwrap()
+        request.add_query(Query::query(
+            hickory_proto::rr::Name::from_labels(
+                name.trim_end_matches('.').split('.').map(str::as_bytes),
+            )
+            .unwrap(),
+            record_type,
+        ));
+        request
+    }
+
+    #[tokio::test]
+    async fn local_reverse_and_overload_responses_handle_edns() {
+        let data = data_with(None).await;
+        data.local_ipv4_addresses
+            .store(Arc::new(BTreeSet::from(["10.126.126.101/25"
+                .parse()
+                .unwrap()])));
+        for local in [true, false] {
+            let (name, kind, code) = if local {
+                (
+                    "100.126.126.10.in-addr.arpa.",
+                    RecordType::PTR,
+                    ResponseCode::NoError,
+                )
+            } else {
+                ("example.org.", RecordType::A, ResponseCode::ServFail)
+            };
+            for edns in [None, Some((0, 128)), Some((0, 1232)), Some((1, 1232))] {
+                let mut request = query_message(name, kind);
+                request.set_id(42);
+                if let Some((version, payload)) = edns {
+                    request
+                        .extensions_mut()
+                        .get_or_insert_with(Edns::new)
+                        .set_version(version)
+                        .set_max_payload(payload);
+                }
+                let code = if edns.is_some_and(|(version, _)| version > 0) {
+                    ResponseCode::BADVERS
+                } else {
+                    code
+                };
+                let query = MagicDnsQuery {
+                    source: "127.0.0.1:5353".parse().unwrap(),
+                    payload: request.to_vec().unwrap(),
+                };
+                let result = data.resolve(query.clone()).await;
+                let bytes = match result {
+                    MagicDnsQueryResult::Response(response) if local => response.unwrap(),
+                    MagicDnsQueryResult::Forward {
+                        response,
+                        overload_response,
+                    } if !local => {
+                        assert_eq!(data.overload_response(&query).unwrap(), overload_response);
+                        if code == ResponseCode::BADVERS {
+                            let answer = Message::from_vec(&response.await.unwrap()).unwrap();
+                            assert_eq!(u16::from(answer.response_code()), u16::from(code));
+                        }
+                        overload_response
+                    }
+                    _ => panic!("incorrect authority selection for {name}"),
+                };
+                let answer = Message::from_vec(&bytes).unwrap();
+                assert_eq!(answer.id(), request.id());
+                assert_eq!(answer.queries(), request.queries());
+                assert_eq!(u16::from(answer.response_code()), u16::from(code));
+                assert_eq!(
+                    answer.authoritative(),
+                    local && code != ResponseCode::BADVERS
+                );
+                assert!(answer.answers().is_empty());
+                if local && code == ResponseCode::NoError {
+                    let [record] = answer.name_servers() else {
+                        panic!("expected one SOA in the authority section");
+                    };
+                    assert_eq!(record.name(), request.queries()[0].name());
+                    assert!(record.ttl().min(record.data().as_soa().unwrap().minimum()) > 0);
+                }
+                assert_eq!(
+                    answer.extensions().as_ref().map(|edns| (
+                        edns.version(),
+                        edns.max_payload(),
+                        edns.rcode_high(),
+                    )),
+                    edns.map(|(_, payload)| (0, payload.max(512), code.high()))
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn local_reverse_queries_follow_committed_prefixes_and_preserve_authorities() {
+        let dns = config(&[(
+            "126.126.10.in-addr.arpa.",
+            &[record("100", DnsRecordType::Ptr, "node.et.net.", None)],
+        )]);
+        let data = data_with(Some(&dns)).await;
+        data.local_ipv4_addresses
+            .store(Arc::new(BTreeSet::from(["10.126.126.101/25"
+                .parse()
+                .unwrap()])));
+
+        let configured = query(&data, "100.126.126.10.in-addr.arpa.", RecordType::PTR).await;
+        assert_eq!(configured.response_code(), ResponseCode::NoError);
+        assert_eq!(configured.answers()[0].data().to_string(), "node.et.net.");
+        // A configured reverse zone also owns its missing records.
+        assert!(matches!(
+            prepare_query(&data, "101.126.126.10.in-addr.arpa.", RecordType::PTR).await,
+            MagicDnsQueryResult::Response(Some(_))
+        ));
+
+        let data = data_with(None).await;
+        data.local_ipv4_addresses
+            .store(Arc::new(BTreeSet::from(["10.126.126.101/25"
+                .parse()
+                .unwrap()])));
+        for host in [0, 100, 127] {
+            let answer = query(
+                &data,
+                &format!("{host}.126.126.10.in-addr.arpa."),
+                RecordType::PTR,
+            )
+            .await;
+            assert_eq!(answer.response_code(), ResponseCode::NoError);
+            assert!(answer.answers().is_empty());
+            assert!(answer.authoritative());
+        }
+        for name in [
+            "128.126.126.10.in-addr.arpa.",
+            "8.8.8.8.in-addr.arpa.",
+            "126.126.10.in-addr.arpa.",
+            "invalid.126.126.10.in-addr.arpa.",
+            "+100.126.126.10.in-addr.arpa.",
+            "001.126.126.10.in-addr.arpa.",
+            "1.0.0.0.ip6.arpa.",
+        ] {
+            assert!(
+                matches!(
+                    prepare_query(&data, name, RecordType::PTR).await,
+                    MagicDnsQueryResult::Forward { .. }
+                ),
+                "{name}"
+            );
+        }
+        // Other record types and ordinary external DNS retain forwarding.
+        assert!(matches!(
+            prepare_query(&data, "100.126.126.10.in-addr.arpa.", RecordType::TXT).await,
+            MagicDnsQueryResult::Forward { .. }
+        ));
+        assert!(matches!(
+            prepare_query(&data, "example.com.", RecordType::A).await,
+            MagicDnsQueryResult::Forward { .. }
+        ));
+
+        data.local_ipv4_addresses
+            .store(Arc::new(BTreeSet::from(["10.126.126.200/25"
+                .parse()
+                .unwrap()])));
+        assert!(matches!(
+            prepare_query(&data, "100.126.126.10.in-addr.arpa.", RecordType::PTR).await,
+            MagicDnsQueryResult::Forward { .. }
+        ));
+        assert_eq!(
+            query(&data, "200.126.126.10.in-addr.arpa.", RecordType::PTR)
+                .await
+                .response_code(),
+            ResponseCode::NoError
+        );
+        data.local_ipv4_addresses.store(Arc::default());
+        assert!(matches!(
+            prepare_query(&data, "200.126.126.10.in-addr.arpa.", RecordType::PTR).await,
+            MagicDnsQueryResult::Forward { .. }
+        ));
     }
 
     async fn a(data: &MagicDnsServerInstanceData, name: &str) -> Vec<Ipv4Addr> {
@@ -987,6 +1384,293 @@ mod tests {
             },
         };
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        #[tokio::test]
+        async fn saturated_forwarding_keeps_tun_dns_available_and_shutdown_cancels_replies() {
+            use crate::instance::dns_server::tests::prepare_env;
+            use tokio::net::UdpSocket;
+
+            async fn send_query(name: &str, kind: RecordType) -> UdpSocket {
+                let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+                socket.connect("100.100.100.101:53").await.unwrap();
+                socket
+                    .send(&query_message(name, kind).to_vec().unwrap())
+                    .await
+                    .unwrap();
+                socket
+            }
+
+            async fn receive(socket: &UdpSocket) -> Message {
+                let mut buffer = [0; 4096];
+                let length = tokio::time::timeout(Duration::from_secs(1), socket.recv(&mut buffer))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                Message::from_vec(&buffer[..length]).unwrap()
+            }
+
+            let tun_ip = "100.100.100.1/24".parse().unwrap();
+            let (_ctx, core, _nic) = prepare_env("slow-forwarding", tun_ip).await;
+            let upstream = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut data = data_with(None).await;
+            data.dns_server = super::super::super::server::tests::forwarding_server(
+                upstream.local_addr().unwrap(),
+            )
+            .await
+            .unwrap();
+            data.local_ipv4_addresses
+                .store(Arc::new(BTreeSet::from([tun_ip])));
+            let data = Arc::new(data);
+            let server = MagicDnsServerInstance::start(
+                StandAloneServer::new(runtime_rpc_listener(rpc_address())),
+                data.clone(),
+                core.packet_plane(),
+                tun_ip,
+                async { Ok(()) },
+            )
+            .await
+            .unwrap();
+
+            let mut buffer = [0; 4096];
+            let mut pending = Vec::new();
+            for index in 0..128 {
+                let socket = send_query(&format!("slow{index}.example.org."), RecordType::A).await;
+                let mut reply = [0; 4096];
+                let forwarded = tokio::time::timeout(Duration::from_secs(1), async {
+                    tokio::select! {
+                        result = upstream.recv_from(&mut buffer) => {
+                            let (length, source) = result.unwrap();
+                            Some((Message::from_vec(&buffer[..length]).unwrap(), source))
+                        }
+                        result = socket.recv(&mut reply) => {
+                            let length = result.unwrap();
+                            assert_eq!(
+                                Message::from_vec(&reply[..length]).unwrap().response_code(),
+                                ResponseCode::ServFail
+                            );
+                            None
+                        }
+                    }
+                })
+                .await
+                .unwrap();
+                if let Some((message, source)) = forwarded {
+                    pending.push((socket, message, source));
+                } else {
+                    break;
+                }
+            }
+            assert!(pending.len() > 1 && pending.len() < 128);
+            println!(
+                "forwarding overloaded after {} pending queries",
+                pending.len()
+            );
+            let (slow, mut forwarded, source) = pending.remove(0);
+
+            // Publication and local TUN queries finish with forwarding saturated.
+            tokio::time::timeout(Duration::from_secs(1), async {
+                data.update_dns_record(controller(4001), request("10.0.0.8/24"))
+                    .await
+                    .unwrap();
+                let local = send_query("node.et.net.", RecordType::A).await;
+                let response = receive(&local).await;
+                assert_eq!(response.answers().len(), 1);
+                assert_eq!(
+                    response.answers()[0].data().as_a().unwrap().0,
+                    Ipv4Addr::new(10, 0, 0, 8)
+                );
+                let reverse = send_query("42.100.100.100.in-addr.arpa.", RecordType::PTR).await;
+                let response = receive(&reverse).await;
+                assert_eq!(response.response_code(), ResponseCode::NoError);
+                assert!(response.answers().is_empty());
+                assert_eq!(response.name_servers()[0].record_type(), RecordType::SOA);
+                assert!(response.authoritative());
+            })
+            .await
+            .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), upstream.recv_from(&mut buffer),)
+                    .await
+                    .is_err()
+            );
+
+            forwarded
+                .set_message_type(MessageType::Response)
+                .set_response_code(ResponseCode::NXDomain);
+            upstream
+                .send_to(&forwarded.to_vec().unwrap(), source)
+                .await
+                .unwrap();
+            assert_eq!(receive(&slow).await.response_code(), ResponseCode::NXDomain);
+
+            // A pending reply from the old resolver cannot cross replacement.
+            let (cancelled, mut forwarded, source) = pending.remove(0);
+            tokio::time::timeout(Duration::from_secs(1), server.clean_env())
+                .await
+                .unwrap();
+            let replacement = Arc::new(data_with(None).await);
+            let server = MagicDnsServerInstance::start(
+                StandAloneServer::new(runtime_rpc_listener(rpc_address())),
+                replacement.clone(),
+                core.packet_plane(),
+                tun_ip,
+                async { Ok(()) },
+            )
+            .await
+            .unwrap();
+            forwarded
+                .set_message_type(MessageType::Response)
+                .set_response_code(ResponseCode::NXDomain);
+            upstream
+                .send_to(&forwarded.to_vec().unwrap(), source)
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), cancelled.recv(&mut buffer))
+                    .await
+                    .is_err()
+            );
+            replacement
+                .update_dns_record(controller(4002), request("10.0.0.9/24"))
+                .await
+                .unwrap();
+            let local = send_query("node.et.net.", RecordType::A).await;
+            assert_eq!(
+                receive(&local).await.answers()[0].data().as_a().unwrap().0,
+                Ipv4Addr::new(10, 0, 0, 9)
+            );
+            server.clean_env().await;
+            core.stop().await;
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn external_resolver_replacement_keeps_live_publication_available() {
+            use super::super::super::system_config::resolv_conf::ResolvConfConfigurator;
+
+            for (poll_first, symlink, marked) in [
+                (true, false, false),
+                (false, false, false),
+                (true, true, false),
+                (false, true, false),
+                (true, false, true),
+                (false, false, true),
+            ] {
+                let directory = tempfile::tempdir().unwrap();
+                let path = directory.path().join("resolv.conf");
+                std::fs::write(&path, "nameserver 192.0.2.53\n").unwrap();
+                let (core, _packets) = build_test_core(get_mock_global_ctx()).await;
+                let mut data = data_with(None).await;
+                data.system_config = Some(Arc::new(ResolvConfConfigurator::new(path.clone())));
+                *data.system_dns_state.lock().unwrap() = SystemDnsState::Pending;
+                let data = Arc::new(data);
+                let server = MagicDnsServerInstance::start(
+                    StandAloneServer::new(runtime_rpc_listener("127.0.0.1:0".parse().unwrap())),
+                    data.clone(),
+                    core.packet_plane(),
+                    "100.100.100.0/24".parse().unwrap(),
+                    async { Ok(()) },
+                )
+                .await
+                .unwrap();
+                server.enable_system_dns().await;
+                assert_eq!(
+                    *data.system_dns_state.lock().unwrap(),
+                    SystemDnsState::Ready
+                );
+
+                let saved = std::fs::read_to_string(&path).unwrap();
+                let journal_path = directory.path().join(".easytier-dns/recovery.json");
+                let journal = std::fs::read(&journal_path).unwrap();
+                let local = format!("nameserver {}\n", data.fake_ip);
+                assert!(saved.contains(&local));
+                for uncertain in [
+                    vec![0xff],
+                    saved
+                        .replace(
+                            &local,
+                            &format!(
+                                "nameserver ::ffff:{}\nnameserver 192.0.2.54\n",
+                                data.fake_ip
+                            ),
+                        )
+                        .into_bytes(),
+                    saved.replace(&local, "").into_bytes(),
+                ] {
+                    std::fs::write(&path, &uncertain).unwrap();
+                    server.refresh_system_dns().await;
+                    assert_eq!(
+                        *data.system_dns_state.lock().unwrap(),
+                        SystemDnsState::Ready
+                    );
+                    assert_eq!(std::fs::read(&path).unwrap(), uncertain);
+                    assert_eq!(std::fs::read(&journal_path).unwrap(), journal);
+                }
+                std::fs::write(&path, &saved).unwrap();
+
+                let external = if symlink {
+                    "nameserver 127.0.0.53\nsearch external.test\n".to_owned()
+                } else if marked {
+                    saved.replace(&local, "nameserver 192.0.2.54\n")
+                } else {
+                    "nameserver 192.0.2.54\nsearch external.test\n".to_owned()
+                };
+                let replacement = directory.path().join("replacement");
+                let target = directory.path().join("stub-resolv.conf");
+                if symlink {
+                    std::fs::write(&target, &external).unwrap();
+                    std::os::unix::fs::symlink(&target, &replacement).unwrap();
+                } else {
+                    std::fs::write(&replacement, &external).unwrap();
+                }
+                std::fs::rename(replacement, &path).unwrap();
+                if poll_first {
+                    server.refresh_system_dns().await;
+                }
+                let mut client =
+                    runtime_rpc_client(server._rpc_server.bound_url().unwrap().clone());
+                let rpc = client
+                    .scoped_client::<MagicDnsServerRpcClientFactory<BaseController>>(String::new())
+                    .await
+                    .unwrap();
+                rpc.handshake(BaseController::default(), HandshakeRequest::default())
+                    .await
+                    .unwrap();
+                let dns = config(&[(
+                    "new.test",
+                    &[record("svc", DnsRecordType::A, "10.0.0.8", None)],
+                )]);
+                rpc.update_dns_record(BaseController::default(), contribution(2, dns))
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    *data.system_dns_state.lock().unwrap(),
+                    SystemDnsState::Relinquished {
+                        may_use_local_dns: symlink
+                    }
+                );
+                assert_eq!(
+                    a(&data, "svc.new.test.").await,
+                    vec![Ipv4Addr::new(10, 0, 0, 8)]
+                );
+                server.refresh_system_dns().await;
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+                server.clean_env().await;
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+                if symlink {
+                    assert_eq!(std::fs::read_link(&path).unwrap(), target);
+                    assert_eq!(std::fs::read(&journal_path).unwrap(), journal);
+                } else {
+                    assert!(!journal_path.exists());
+                }
+                if marked {
+                    ResolvConfConfigurator::recover_at_startup(path.clone()).unwrap();
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), external);
+                    assert!(ResolvConfConfigurator::new(path).check_support().is_err());
+                }
+                core.stop().await;
+            }
+        }
 
         #[derive(Default)]
         struct StartupSystemConfig {
@@ -1046,7 +1730,7 @@ mod tests {
                 system.fail_write.store(true, Ordering::SeqCst);
                 system.fail_close.store(fail_close, Ordering::SeqCst);
                 data.system_config = Some(system.clone());
-                data.system_dns_ready.store(false, Ordering::SeqCst);
+                *data.system_dns_state.lock().unwrap() = SystemDnsState::Pending;
                 let data = Arc::new(data);
                 let address = rpc_address();
                 let server = MagicDnsServerInstance::start(
@@ -1061,7 +1745,10 @@ mod tests {
                 server.enable_system_dns().await;
                 assert_eq!(system.closes.load(Ordering::SeqCst), 1);
                 let partial_write = !fail_prepare && fail_close;
-                assert_eq!(data.system_dns_ready.load(Ordering::SeqCst), partial_write);
+                assert_eq!(
+                    *data.system_dns_state.lock().unwrap() == SystemDnsState::Ready,
+                    partial_write
+                );
                 assert_eq!(
                     system.writes.load(Ordering::SeqCst),
                     usize::from(!fail_prepare)
@@ -1127,7 +1814,10 @@ mod tests {
                 system.fail_write.store(false, Ordering::SeqCst);
                 system.fail_close.store(false, Ordering::SeqCst);
                 server.refresh_system_dns().await;
-                assert!(data.system_dns_ready.load(Ordering::SeqCst));
+                assert_eq!(
+                    *data.system_dns_state.lock().unwrap(),
+                    SystemDnsState::Ready
+                );
                 assert!(!data.system_dns_domains.lock().unwrap().is_empty());
                 assert!(data.system_dns_guards.lock().unwrap().is_empty());
                 rpc.update_dns_record(BaseController::default(), contribution(2, dns))
@@ -1140,6 +1830,48 @@ mod tests {
                 server.clean_env().await;
                 core.stop().await;
             }
+        }
+
+        #[cfg(target_os = "linux")]
+        #[tokio::test]
+        async fn startup_loads_plain_forwarder_without_recovery_storage() {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("resolv.conf");
+            let original = "nameserver 192.0.2.53\nsearch lan.test\n";
+            std::fs::write(&path, original).unwrap();
+            std::fs::write(directory.path().join(".easytier-dns"), "not a directory").unwrap();
+            let (core, _packets) = build_test_core(get_mock_global_ctx()).await;
+            let mut data = data_with(None).await;
+            data.dns_server = Server::new(
+                RunConfigBuilder::default()
+                    .general(GeneralConfigBuilder::default().build().unwrap())
+                    .defer_system_forwarder(true)
+                    .build()
+                    .unwrap(),
+            );
+            data.system_config = Some(Arc::new(
+                super::super::super::system_config::resolv_conf::ResolvConfConfigurator::new(
+                    path.clone(),
+                ),
+            ));
+            *data.system_dns_state.lock().unwrap() = SystemDnsState::Pending;
+            let data = Arc::new(data);
+            let server = MagicDnsServerInstance::start(
+                StandAloneServer::new(runtime_rpc_listener(rpc_address())),
+                data.clone(),
+                core.packet_plane(),
+                "100.100.100.0/24".parse().unwrap(),
+                async { Ok(()) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                data.forwarder_resolv_conf.lock().unwrap().as_deref(),
+                Some(original)
+            );
+            assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+            server.clean_env().await;
+            core.stop().await;
         }
 
         fn rpc_address() -> std::net::SocketAddr {
@@ -1156,7 +1888,7 @@ mod tests {
                 let system = Arc::new(StartupSystemConfig::default());
                 let mut data = data_with(None).await;
                 data.system_config = Some(system.clone());
-                data.system_dns_ready.store(false, Ordering::SeqCst);
+                *data.system_dns_state.lock().unwrap() = SystemDnsState::Pending;
                 let data = Arc::new(data);
                 let address = rpc_address();
                 let (entered, started) = tokio::sync::oneshot::channel();
@@ -1274,7 +2006,7 @@ mod tests {
                     assert!(system.domains.lock().unwrap().is_empty());
                     let writes = system.writes.load(Ordering::SeqCst);
                     assert!(
-                        rpc.update_dns_record(BaseController::default(), request("10.0.0.9/24"))
+                        data.update_dns_record(controller(4002), request("10.0.0.9/24"))
                             .await
                             .is_err()
                     );
@@ -2277,6 +3009,60 @@ mod tests {
         }
         fn close(&self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn resolver_replaced_during_write_accepts_records_and_guards_withdrawals() {
+        use super::super::system_config::resolv_conf::ResolverReplaced;
+
+        struct ReplacedSystemConfig(bool);
+
+        impl SystemConfig for ReplacedSystemConfig {
+            fn set_dns(&self, _: &OSConfig) -> io::Result<()> {
+                Err(io::Error::other(ResolverReplaced {
+                    may_use_local_dns: self.0,
+                }))
+            }
+
+            fn close(&self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        for may_use_local_dns in [false, true] {
+            let mut data = data_with(None).await;
+            data.init_zones().await.unwrap();
+            data.system_config = Some(Arc::new(ReplacedSystemConfig(may_use_local_dns)));
+            let dns = config(&[(
+                "new.test",
+                &[record("svc", DnsRecordType::A, "10.0.0.8", None)],
+            )]);
+            data.update_dns_record(controller(54001), contribution(2, dns))
+                .await
+                .unwrap();
+            assert_eq!(
+                *data.system_dns_state.lock().unwrap(),
+                SystemDnsState::Relinquished { may_use_local_dns }
+            );
+            assert_eq!(
+                a(&data, "svc.new.test.").await,
+                [Ipv4Addr::new(10, 0, 0, 8)]
+            );
+
+            data.on_client_disconnected(controller(54001).get_tunnel_info().cloned())
+                .await;
+            assert_eq!(
+                data.dns_server
+                    .read_catalog()
+                    .await
+                    .contains(&"new.test.".parse().unwrap()),
+                may_use_local_dns
+            );
+            if may_use_local_dns {
+                assert!(a(&data, "svc.new.test.").await.is_empty());
+            }
         }
     }
 

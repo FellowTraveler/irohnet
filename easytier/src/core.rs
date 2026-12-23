@@ -3,7 +3,7 @@ use crate::{
     common::{
         config::{
             ConfigFileControl, ConfigLoader, ConsoleLoggerConfig, FileLoggerConfig,
-            LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardConfig, TomlConfigLoader,
+            LoggingConfigLoader, NetworkIdentity, PeerConfig, PortForwardRule, TomlConfigLoader,
             VpnPortalClientConfig, VpnPortalConfig, add_proxy_network_to_config,
             load_config_from_file, load_toml_config_from_path,
             load_toml_config_from_str_with_source, parse_mapped_listener_urls,
@@ -11,7 +11,7 @@ use crate::{
         constants::EASYTIER_VERSION,
         log,
     },
-    instance::factory::native_cli_instance_manager,
+    instance::factory::{NativeInstanceManager, native_cli_instance_manager},
     proto::common::{CompressionAlgoPb, Flags, FlagsPatch, SecureModeConfig},
     rpc_service::ApiRpcServer,
     utils::panic::setup_panic_handler,
@@ -22,7 +22,9 @@ use cidr::IpCidr;
 use clap::{
     Arg, ArgMatches, CommandFactory, FromArgMatches, Parser, builder::TypedValueParser as _,
 };
-use easytier_core::config::{DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config};
+use easytier_core::config::{
+    DhcpConfig, EncryptionAlgorithm, normalize_secure_mode_config, validate_derp_config,
+};
 use guarden::defer;
 use prost_types::field_descriptor_proto::Type;
 use rust_i18n::t;
@@ -190,6 +192,13 @@ struct NetworkOptions {
     ipv4: Option<String>,
 
     #[arg(
+        long = "derp-map",
+        env = "ET_DERP_MAP",
+        help = t!("core_clap.derp_map").to_string()
+    )]
+    derp_map: Option<String>,
+
+    #[arg(
         long,
         env = "ET_IPV6",
         help = t!("core_clap.ipv6").to_string()
@@ -350,6 +359,7 @@ struct NetworkOptions {
 
     #[arg(
         long,
+        visible_alias = "routes",
         env = "ET_MANUAL_ROUTES",
         value_delimiter = ',',
         help = t!("core_clap.manual_routes").to_string(),
@@ -536,15 +546,21 @@ impl Cli {
         count
     }
 
-    fn gen_listeners(addr: SocketAddr) -> impl Iterator<Item = String> {
-        let dynamic = addr.port() == 0;
-        IpScheme::VARIANTS.iter().map(move |proto| {
-            let mut addr = addr;
-            if !dynamic {
-                addr.set_port(addr.port() + proto.port_offset());
-            }
-            format!("{}://{}", proto, addr)
-        })
+    fn gen_listeners(addr: SocketAddr) -> anyhow::Result<Vec<String>> {
+        IpScheme::VARIANTS
+            .iter()
+            .map(|proto| {
+                let mut addr = addr;
+                if addr.port() != 0 {
+                    let offset = proto.port_offset();
+                    let port = addr.port().checked_add(offset).with_context(|| {
+                        format!("listener port overflow for {proto} at {addr} (offset {offset})")
+                    })?;
+                    addr.set_port(port);
+                }
+                Ok(format!("{}://{}", proto, addr))
+            })
+            .collect()
     }
 
     fn parse_listeners(no_listener: bool, listeners: Vec<String>) -> anyhow::Result<Vec<String>> {
@@ -559,17 +575,17 @@ impl Cli {
                 parsed.extend(Self::gen_listeners(SocketAddr::new(
                     "0.0.0.0".parse()?,
                     port,
-                )));
+                ))?);
                 continue;
             }
 
             if let Ok(ip) = l.trim_matches(|c| c == '[' || c == ']').parse::<IpAddr>() {
-                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010)));
+                parsed.extend(Self::gen_listeners(SocketAddr::new(ip, 11010))?);
                 continue;
             }
 
             if let Ok(addr) = l.parse::<SocketAddr>() {
-                parsed.extend(Self::gen_listeners(addr));
+                parsed.extend(Self::gen_listeners(addr)?);
                 continue;
             }
 
@@ -603,6 +619,19 @@ impl Cli {
 }
 
 impl NetworkOptions {
+    async fn expand_derp_map(&mut self) -> anyhow::Result<()> {
+        let Some(source) = self.derp_map.take() else {
+            return Ok(());
+        };
+        self.peers.extend(
+            crate::derp_map::load(&source)
+                .await?
+                .into_iter()
+                .map(|peer| peer.to_string()),
+        );
+        Ok(())
+    }
+
     fn parse_vpn_portal_listener(value: &str) -> anyhow::Result<SocketAddr> {
         let url: url::Url = value
             .parse()
@@ -903,11 +932,12 @@ impl NetworkOptions {
                     panic!("failed to parse remote destination addr {}", example_str)
                 });
 
-            let port_forward_item = PortForwardConfig {
+            let port_forward_item = PortForwardRule {
                 bind_addr,
                 dst_addr,
                 proto: port_forward.scheme().to_string(),
-            };
+            }
+            .into();
 
             let mut old = cfg.get_port_forwards();
             old.push(port_forward_item);
@@ -918,6 +948,27 @@ impl NetworkOptions {
             cfg.set_credential_file(Some(credential_file.clone()));
         }
 
+        let mut flags = self.flags.clone();
+        #[allow(deprecated)]
+        if flags.tld_dns_zone.is_none() {
+            flags.tld_dns_zone = self.tld_dns_zone.clone();
+        }
+        cfg.patch_flags(flags);
+        let has_derp_peer = cfg
+            .get_peers()
+            .iter()
+            .any(|peer| peer.uri.scheme() == "derp");
+        if has_derp_peer {
+            anyhow::ensure!(
+                self.credential.is_none(),
+                "DERP does not support --credential"
+            );
+            anyhow::ensure!(
+                self.secure_mode != Some(false),
+                "DERP cannot be used with --secure-mode=false"
+            );
+        }
+
         if let Some(ref credential_secret) = self.credential {
             // --credential implies --secure-mode and sets the credential private key
             let c = SecureModeConfig {
@@ -926,8 +977,10 @@ impl NetworkOptions {
                 local_public_key: None,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
-        } else if let Some(secure_mode) = self.secure_mode
-            && secure_mode
+        } else if self.secure_mode == Some(true)
+            || (has_derp_peer
+                && (self.local_private_key.is_some() || self.local_public_key.is_some())
+                && cfg.get_secure_mode().is_none_or(|mode| mode.enabled))
         {
             // CLI key options replace the file's [secure_mode] keypair as a unit;
             // without them the keys already loaded from the config file win.
@@ -941,19 +994,14 @@ impl NetworkOptions {
                         .map_or((None, None), |c| (c.local_private_key, c.local_public_key))
                 };
             let c = SecureModeConfig {
-                enabled: secure_mode,
+                enabled: true,
                 local_private_key,
                 local_public_key,
             };
             cfg.set_secure_mode(Some(normalize_secure_mode_config(c)?));
         }
 
-        let mut flags = self.flags.clone();
-        #[allow(deprecated)]
-        if flags.tld_dns_zone.is_none() {
-            flags.tld_dns_zone = self.tld_dns_zone.clone();
-        }
-        cfg.patch_flags(flags);
+        validate_derp_config(cfg)?;
         #[cfg(not(feature = "tun"))]
         cfg.patch_flags(FlagsPatch {
             no_tun: Some(true),
@@ -1076,27 +1124,19 @@ fn win_service_event_loop(
     std::thread::spawn(move || {
         let rt = Runtime::new().unwrap();
         rt.block_on(async move {
-            tokio::select! {
-                res = run_main(cli) => {
-                    match res {
-                        Ok(_) => {
-                            status_handle.set_service_status(normal_status).unwrap();
-                            std::process::exit(0);
-                        }
-                        Err(error) => {
-                            status_handle.set_service_status(error_status).unwrap();
-                            log::error!(?error);
-                            // exit with non-zero code so the SCM treats this as
-                            // a non-crash failure and applies the configured
-                            // failure actions; staying alive would leave a
-                            // zombie process until the SCM force-kills it.
-                            std::process::exit(1);
-                        }
-                    }
-                },
-                _ = stop_notify.notified() => {
-                    _ = status_handle.set_service_status(normal_status);
+            match run_main(cli, Some(stop_notify)).await {
+                Ok(_) => {
+                    status_handle.set_service_status(normal_status).unwrap();
                     std::process::exit(0);
+                }
+                Err(error) => {
+                    status_handle.set_service_status(error_status).unwrap();
+                    log::error!(?error);
+                    // exit with non-zero code so the SCM treats this as
+                    // a non-crash failure and applies the configured
+                    // failure actions; staying alive would leave a
+                    // zombie process until the SCM force-kills it.
+                    std::process::exit(1);
                 }
             }
         });
@@ -1104,7 +1144,7 @@ fn win_service_event_loop(
 }
 
 fn flags_from(matches: &ArgMatches) -> Result<FlagsPatch, clap::Error> {
-    let given = Flags::flags()
+    let mut given = Flags::flags()
         .iter()
         .filter_map(|field| {
             let name = field.name();
@@ -1118,6 +1158,9 @@ fn flags_from(matches: &ArgMatches) -> Result<FlagsPatch, clap::Error> {
             Some((name.to_owned(), value))
         })
         .collect::<serde_json::Map<_, _>>();
+    if let Some(value) = matches.get_one::<Value>("disable_encryption") {
+        given.insert("enable_encryption".to_owned(), value.clone());
+    }
     serde_json::from_value(Value::Object(given)).map_err(|error| {
         clap::Error::raw(
             clap::error::ErrorKind::ValueValidation,
@@ -1144,16 +1187,17 @@ fn cli_command() -> clap::Command {
     let boolish = parser.map(|v| json!(v));
     let negated = parser.map(|v| json!(!v));
 
-    Cli::command().args(Flags::flags().iter().map(|field| {
+    let command = Cli::command().arg(
+        arg("disable_encryption", "disable_encryption")
+            .short('u')
+            .conflicts_with("enable_encryption")
+            .num_args(0..=1)
+            .default_missing_value("true")
+            .value_parser(negated.clone()),
+    );
+    command.args(Flags::flags().iter().map(|field| {
         let name = field.name();
         match name {
-            // The two the command line states in the negative, which can be given
-            // bare like any other boolean flag.
-            "enable_encryption" => arg(name, "disable_encryption")
-                .short('u')
-                .num_args(0..=1)
-                .default_missing_value("true")
-                .value_parser(negated.clone()),
             "enable_ipv6" => arg(name, "disable_ipv6")
                 .num_args(0..=1)
                 .default_missing_value("true")
@@ -1208,7 +1252,10 @@ fn parse_cli() -> Cli {
 
 #[cfg(target_os = "windows")]
 fn win_service_main(arg: Vec<std::ffi::OsString>) {
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{Arc, OnceLock},
+        time::Duration,
+    };
     use tokio::sync::Notify;
     use windows_service::{service::*, service_control_handler::*};
 
@@ -1218,17 +1265,35 @@ fn win_service_main(arg: Vec<std::ffi::OsString>) {
 
     let stop_notify_send = Arc::new(Notify::new());
     let stop_notify_recv = Arc::clone(&stop_notify_send);
+    let status_handle = Arc::new(OnceLock::<ServiceStatusHandle>::new());
+    let stop_status_handle = Arc::clone(&status_handle);
     let event_handler = move |control_event| -> ServiceControlHandlerResult {
         match control_event {
             ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
             ServiceControl::Stop => {
+                // Stop accepting controls before returning: windows-service
+                // releases this handler after STOP, while cleanup continues.
+                stop_status_handle
+                    .get()
+                    .expect("service status handle not initialized")
+                    .set_service_status(ServiceStatus {
+                        service_type: ServiceType::OWN_PROCESS,
+                        current_state: ServiceState::StopPending,
+                        controls_accepted: ServiceControlAccept::empty(),
+                        exit_code: ServiceExitCode::Win32(0),
+                        checkpoint: 1,
+                        wait_hint: Duration::from_secs(30),
+                        process_id: None,
+                    })
+                    .expect("set service stop pending fail");
                 stop_notify_send.notify_one();
                 ServiceControlHandlerResult::NoError
             }
             _ => ServiceControlHandlerResult::NotImplemented,
         }
     };
-    let status_handle = register(String::new(), event_handler).expect("register service fail");
+    let registered = register(String::new(), event_handler).expect("register service fail");
+    status_handle.set(registered).unwrap();
     let next_status = ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: ServiceState::Running,
@@ -1238,14 +1303,17 @@ fn win_service_main(arg: Vec<std::ffi::OsString>) {
         wait_hint: Duration::default(),
         process_id: None,
     };
-    status_handle
+    registered
         .set_service_status(next_status)
         .expect("set service status fail");
 
-    win_service_event_loop(stop_notify_recv, cli, status_handle);
+    win_service_event_loop(stop_notify_recv, cli, registered);
 }
 
-async fn run_main(mut cli: Cli) -> anyhow::Result<()> {
+async fn run_main(
+    mut cli: Cli,
+    stop_notify: Option<Arc<tokio::sync::Notify>>,
+) -> anyhow::Result<()> {
     defer!(dump_profile(0););
     log::init_with_default_console_targets(
         &cli.logging_options,
@@ -1253,10 +1321,34 @@ async fn run_main(mut cli: Cli) -> anyhow::Result<()> {
         &["CORE", "easytier_core::instance::manager"],
     )?;
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = crate::instance::dns_server::recover_system_dns_at_startup() {
+        log::warn!(category: "DNS", ?error, "Could not restore system DNS before startup");
+    }
+
     let manager = Arc::new(
         native_cli_instance_manager(cli.shared_runtime, cli.take_runtime_thread_count())?
             .with_config_path(cli.config_dir.clone()),
     );
+    let result = run_with_manager(cli, manager.clone(), stop_notify).await;
+    // DNS restoration needs the instance runtime and its interface to remain
+    // alive until the existing asynchronous stop path has finished.
+    #[cfg(target_os = "linux")]
+    let _mutation = manager.mutation_lock().lock_owned().await;
+    let stopped = manager.retain_network_instances(&[]).await;
+    #[cfg(target_os = "linux")]
+    manager.wait().await;
+    result?;
+    stopped?;
+    Ok(())
+}
+
+async fn run_with_manager(
+    mut cli: Cli,
+    manager: Arc<NativeInstanceManager>,
+    stop_notify: Option<Arc<tokio::sync::Notify>>,
+) -> anyhow::Result<()> {
+    cli.network_options.expand_derp_map().await?;
 
     let _rpc_server = ApiRpcServer::new(
         cli.rpc_portal_options.rpc_portal,
@@ -1399,6 +1491,13 @@ async fn run_main(mut cli: Cli) -> anyhow::Result<()> {
     let sigterm = sigterm.recv();
     #[cfg(not(unix))]
     let sigterm = std::future::pending::<()>();
+    let service_stop = async {
+        if let Some(notify) = stop_notify {
+            notify.notified().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
 
     tokio::select! {
         _ = manager.wait() => {
@@ -1422,6 +1521,10 @@ async fn run_main(mut cli: Cli) -> anyhow::Result<()> {
 
         _ = sigterm, if cfg!(unix) => {
             log::warn!("terminate signal received, exiting...");
+        }
+
+        _ = service_stop => {
+            log::info!("service stop received, exiting...");
         }
     }
     Ok(())
@@ -1538,7 +1641,7 @@ pub async fn main() -> ExitCode {
 
     let mut ret_code = 0;
 
-    if let Err(error) = run_main(cli).await {
+    if let Err(error) = run_main(cli, None).await {
         log::error!(error = %format_args!("{error:#}"));
         ret_code = 1;
     }
@@ -1580,6 +1683,44 @@ mod tests {
     /// Parses the flags the way the binary does.
     fn parse_flags(argv: &[&str]) -> Result<FlagsPatch, clap::Error> {
         flags_from(&cli_command().try_get_matches_from(argv)?)
+    }
+
+    #[test]
+    fn cli_encryption_spellings_preserve_polarity_and_conflict() {
+        for (arg, expected) in [
+            ("--enable-encryption", true),
+            ("--enable-encryption=false", false),
+            ("--disable-encryption", false),
+            ("-u", false),
+        ] {
+            assert_eq!(
+                parse_flags(&["easytier", arg]).unwrap().enable_encryption,
+                Some(expected)
+            );
+        }
+        for args in [
+            ["--enable-encryption=false", "--disable-encryption"],
+            ["-u", "--enable-encryption"],
+        ] {
+            let err = parse_flags(&["easytier", args[0], args[1]]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+    }
+
+    #[test]
+    fn cli_routes_spellings_set_the_same_manual_routes() {
+        for arg in ["--routes", "--manual-routes"] {
+            let cli = Cli::try_parse_from(["easytier", arg, "10.1.0.0/16,10.2.0.0/16"]).unwrap();
+            let config = TomlConfigLoader::default();
+            cli.network_options.merge_into(&config).unwrap();
+            assert_eq!(
+                config.get_routes().unwrap(),
+                vec![
+                    "10.1.0.0/16".parse().unwrap(),
+                    "10.2.0.0/16".parse().unwrap()
+                ]
+            );
+        }
     }
 
     #[test]
@@ -1719,6 +1860,17 @@ mod tests {
                 Cli::parse_listeners(false, vec![input.to_string()]).is_err(),
                 "input: {}",
                 input
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "websocket")]
+    fn listener_shorthand_rejects_port_offset_overflow() {
+        for input in ["65535", "127.0.0.1:65535", "[::1]:65535"] {
+            assert!(
+                Cli::parse_listeners(false, vec![input.to_string()]).is_err(),
+                "input: {input}"
             );
         }
     }
@@ -2069,6 +2221,35 @@ socket_mark = 42
         assert_eq!(flags.socket_mark, Some(0));
         #[cfg(not(feature = "tun"))]
         assert!(flags.no_tun);
+    }
+
+    #[test]
+    fn derp_cli_accepts_peer_and_rejects_old_flags() {
+        let matches = cli_command()
+            .try_get_matches_from([
+                "easytier",
+                "--peers=derp://example.org",
+                "--network-name=private-mesh",
+                "--network-secret=MeshSecret123456",
+            ])
+            .unwrap();
+        let mut options = Cli::from_arg_matches(&matches).unwrap().network_options;
+        options.flags = flags_from(&matches).unwrap();
+        let config = TomlConfigLoader::default();
+        options.merge_into(&config).unwrap();
+        assert_eq!(config.get_peers().len(), 1);
+        assert_eq!(
+            config.get_peers()[0].uri,
+            "derp://example.org".parse().unwrap()
+        );
+        let keys = config.get_secure_mode().unwrap();
+        assert!(keys.enabled);
+
+        assert!(
+            cli_command()
+                .try_get_matches_from(["easytier", "--enable-derp"])
+                .is_err()
+        );
     }
 
     #[test]

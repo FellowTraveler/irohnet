@@ -1,7 +1,7 @@
 pub mod discovery;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, Mutex, Weak},
@@ -12,7 +12,7 @@ use async_trait::async_trait;
 use dashmap::DashSet;
 use percent_encoding::percent_decode_str;
 use quanta::Instant;
-use rand::seq::SliceRandom;
+use rand::{Rng, seq::SliceRandom};
 use serde::{Deserialize, Serialize};
 use tokio::task::JoinSet;
 use tokio_util::{sync::CancellationToken, task::AbortOnDropHandle};
@@ -21,10 +21,12 @@ use url::Url;
 use crate::tunnel::ring::RingTunnelRegistry;
 use crate::{
     connectivity::{
+        dial::{ClientDial, IpTransport},
         protocol::{ClientProtocolUpgrader, ProtocolTransport, protocol_transport},
-        transport::{self, ConnectedByteStream, ConnectedTransport, UdpSessionMode},
+        transport::{ConnectedByteStream, ConnectedTransport, UdpSessionMode},
     },
     events::{CoreEvent, CoreEventSink},
+    foundation::time,
     host::dns::{DnsQuery, DnsResolver},
     peers::{PeerConnectionOrigin, peer_manager::PeerManagerCore},
     proto::common::TunnelInfo,
@@ -38,6 +40,7 @@ use crate::{
 
 const MANUAL_PREFLIGHT_DEFAULT_PORT: u16 = 1000;
 const MAX_MANUAL_ENDPOINT_HOPS: usize = 16;
+const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(60);
 
 fn manual_default_port(url: &Url) -> u16 {
     crate::connectivity::protocol::protocol_default_port(url.scheme()).unwrap_or(11010)
@@ -246,8 +249,11 @@ where
         }
 
         let transport = ManualTransport::from_url(&endpoint.url)?;
-        let connected = if transport == ManualTransport::ByteStream {
-            ConnectedTransport::ByteStream(self.host.connect_byte_stream(&endpoint.url).await?)
+        let tunnel = if transport == ManualTransport::ByteStream {
+            let stream = self.host.connect_byte_stream(&endpoint.url).await?;
+            self.protocol
+                .upgrade_client(ConnectedTransport::ByteStream(stream), endpoint.url)
+                .await?
         } else {
             let remote_addr = resolve_url_addrs(
                 &endpoint.url,
@@ -259,21 +265,16 @@ where
             .choose(&mut rand::thread_rng())
             .copied()
             .ok_or(TunnelError::NoDnsRecordFound(ip_version))?;
-            connect_resolved(
-                self.host.clone(),
-                transport,
-                remote_addr,
-                Vec::new(),
-                self.options.tcp_bind.clone(),
-                self.options.udp_bind.clone(),
-            )
-            .await?
+            ClientDial::new(self.host.clone(), self.protocol.as_ref())
+                .connect(
+                    self.options.ip_transport(transport)?,
+                    remote_addr,
+                    Vec::new(),
+                    endpoint.url,
+                )
+                .await?
         };
 
-        let tunnel = self
-            .protocol
-            .upgrade_client(connected, endpoint.url)
-            .await?;
         Ok(apply_resolved_endpoint_info(
             tunnel,
             requested_url,
@@ -356,6 +357,16 @@ impl ManualConnectorOptions {
         }
     }
 
+    fn ip_transport(&self, transport: ManualTransport) -> anyhow::Result<IpTransport<'_>> {
+        match transport {
+            ManualTransport::Tcp(purpose) => Ok(IpTransport::Tcp(purpose, &self.tcp_bind)),
+            ManualTransport::Udp(mode) => Ok(IpTransport::Udp(mode, &self.udp_bind)),
+            ManualTransport::ByteStream => {
+                anyhow::bail!("external byte streams do not use an IP transport address")
+            }
+        }
+    }
+
     pub(crate) fn socket_context(
         &self,
         transport: ManualTransport,
@@ -370,12 +381,37 @@ impl ManualConnectorOptions {
     }
 }
 
+struct RetryBackoff {
+    retry_at: time::Instant,
+    base_delay: Duration,
+}
+
+impl RetryBackoff {
+    fn after_failure(previous: Option<&Self>, interval: Duration) -> Self {
+        let base_delay = previous
+            .map_or(interval, |previous| previous.base_delay.saturating_mul(2))
+            .min(MAX_RECONNECT_DELAY);
+        // Jitter only the deadline. At the cap, spread retries over the last quarter.
+        let range = if base_delay == MAX_RECONNECT_DELAY {
+            MAX_RECONNECT_DELAY * 3 / 4..=MAX_RECONNECT_DELAY
+        } else {
+            base_delay..=(base_delay * 2).min(MAX_RECONNECT_DELAY)
+        };
+        let delay = rand::thread_rng().gen_range(range);
+        Self {
+            retry_at: time::Instant::now() + delay,
+            base_delay,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ManualConnectorState {
     connectors: DashSet<Url>,
     reconnecting: DashSet<Url>,
     removed: DashSet<Url>,
-    state_lock: Mutex<()>,
+    // The same lock guards the retry schedule and transitions between the sets.
+    state_lock: Mutex<BTreeMap<Url, RetryBackoff>>,
 }
 
 struct ManualConnectorData<H>
@@ -414,6 +450,26 @@ struct ReconnectReservation {
 impl ReconnectReservation {
     fn new(state: Arc<ManualConnectorState>, url: Url) -> Self {
         Self { state, url }
+    }
+
+    fn record_result(&self, result: anyhow::Result<()>, interval: Duration) {
+        let mut retries = self.state.state_lock.lock().unwrap();
+        if self.state.removed.contains(&self.url) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                retries.remove(&self.url);
+            }
+            Err(error) => {
+                let previous = retries.get(&self.url);
+                if previous.is_none() {
+                    tracing::warn!(target: "CORE::INSTANCE::CONNECTION", url = %self.url, error = %format_args!("{error:#}"), "manual connection failed; retrying");
+                }
+                let next = RetryBackoff::after_failure(previous, interval);
+                retries.insert(self.url.clone(), next);
+            }
+        }
     }
 }
 
@@ -501,7 +557,8 @@ where
     }
 
     pub fn remove_connector(&self, url: &Url) -> bool {
-        let _state_guard = self.data.state.state_lock.lock().unwrap();
+        let mut retries = self.data.state.state_lock.lock().unwrap();
+        retries.remove(url);
         if self.data.state.connectors.remove(url).is_some() {
             tracing::warn!(%url, "manual connector removed");
             return true;
@@ -514,7 +571,8 @@ where
     }
 
     pub fn clear_connectors(&self) {
-        let _state_guard = self.data.state.state_lock.lock().unwrap();
+        let mut retries = self.data.state.state_lock.lock().unwrap();
+        retries.clear();
         self.data.state.connectors.clear();
         for url in self.data.state.reconnecting.iter() {
             self.data.state.removed.insert(url.key().clone());
@@ -561,28 +619,22 @@ where
             tokio::select! {
                 _ = cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    for url in take_dead_connectors_for_reconnect(&data) {
+                    let Some(peer_manager) = data.peer_manager.upgrade() else {
+                        break;
+                    };
+                    for url in take_dead_connectors_for_reconnect(&data.state, |url| client_url_is_alive(&peer_manager, url)) {
                         let task_data = data.clone();
                         let reservation =
                             ReconnectReservation::new(data.state.clone(), url.clone());
                         reconnect_tasks.spawn(async move {
-                            let result = reconnect(task_data, url.clone()).await;
-                            drop(reservation);
-                            (url, result)
+                            let interval = task_data.options.reconnect_interval;
+                            reservation.record_result(reconnect(task_data, url).await, interval);
                         });
                     }
                 }
                 result = reconnect_tasks.join_next(), if !reconnect_tasks.is_empty() => {
-                    let Some(result) = result else {
-                        continue;
-                    };
-                    match result {
-                        Ok((url, reconnect_result)) => {
-                            tracing::warn!(?url, ?reconnect_result, "manual reconnect task done");
-                        }
-                        Err(error) => {
-                            tracing::error!(?error, "manual reconnect task failed");
-                        }
+                    if let Some(Err(error)) = result {
+                        tracing::error!(?error, "manual reconnect task failed");
                     }
                 }
             }
@@ -618,38 +670,52 @@ fn restore_interrupted_connectors(state: &ManualConnectorState) {
     }
 }
 
-fn take_dead_connectors_for_reconnect<H>(data: &ManualConnectorData<H>) -> BTreeSet<Url>
-where
-    H: ManualConnectorHost,
-{
-    let _state_guard = data.state.state_lock.lock().unwrap();
-    let Some(peer_manager) = data.peer_manager.upgrade() else {
-        tracing::warn!("peer manager is gone, skip manual reconnect");
-        return BTreeSet::new();
-    };
-    let dead_connectors = data
-        .state
+fn take_dead_connectors_for_reconnect(
+    state: &ManualConnectorState,
+    is_alive: impl Fn(&Url) -> bool,
+) -> BTreeSet<Url> {
+    let mut retries = state.state_lock.lock().unwrap();
+    let now = time::Instant::now();
+    let dead_connectors = state
         .connectors
         .iter()
         .filter_map(|entry| {
             let url = entry.key();
-            (!client_url_is_alive(&peer_manager, url)).then(|| url.clone())
+            if is_alive(url) {
+                retries.remove(url);
+                None
+            } else {
+                retries
+                    .get(url)
+                    .is_none_or(|retry| now >= retry.retry_at)
+                    .then(|| url.clone())
+            }
         })
         .collect::<BTreeSet<_>>();
     for url in &dead_connectors {
-        let removed = data.state.connectors.remove(url);
+        let removed = state.connectors.remove(url);
         debug_assert!(removed.is_some());
-        let inserted = data.state.reconnecting.insert(url.clone());
+        let inserted = state.reconnecting.insert(url.clone());
         debug_assert!(inserted);
     }
     dead_connectors
 }
 
 fn client_url_is_alive(peer_manager: &PeerManagerCore, url: &Url) -> bool {
-    peer_manager.get_peer_map().is_client_url_alive(url)
-        || peer_manager
-            .get_foreign_network_client()
-            .is_client_url_alive(url)
+    configured_or_dialed_url_is_alive(url, |url| {
+        peer_manager.get_peer_map().is_client_url_alive(url)
+            || peer_manager
+                .get_foreign_network_client()
+                .is_client_url_alive(url)
+    })
+}
+
+// A connection is registered under the URL its tunnel dialed. That is the configured URL after
+// `convert_idn_to_ascii`, which lower-cases and punycodes the host, so `tcp://Peer.Example` is
+// registered as `tcp://peer.example`; a resolved endpoint registers the configured URL itself.
+fn configured_or_dialed_url_is_alive(url: &Url, is_alive: impl Fn(&Url) -> bool) -> bool {
+    is_alive(url)
+        || convert_idn_to_ascii(url.clone()).is_ok_and(|dialed| dialed != *url && is_alive(&dialed))
 }
 
 /// Follows discovery URLs until one names a transport: a built-in one, or a
@@ -746,7 +812,7 @@ async fn resolve_reconnect_ip_versions(
         ),
     )
     .await?;
-    tracing::info!(?addrs, %url, "manual preflight resolve done");
+    tracing::debug!(?addrs, %url, "manual preflight resolve done");
 
     let mut ip_versions = Vec::new();
     if addrs.iter().any(SocketAddr::is_ipv4) {
@@ -776,7 +842,7 @@ where
     let is_external = data.host.supports_external_tunnel(url.scheme());
     validate_connector_url(&url, is_external)?;
     let connect_timeout = connector_dial_timeout(&data, &url, is_external);
-    tracing::info!(%url, "manual reconnect start");
+    tracing::debug!(%url, "manual reconnect start");
     let normalized_url = if is_external {
         url.clone()
     } else {
@@ -912,6 +978,7 @@ where
         url: requested_url.clone(),
     });
 
+    let mut dial = ClientDial::new(data.host.clone(), data.protocol.as_ref());
     let tunnel = with_timeout_budget("connect", started_at, connect_timeout, async {
         if endpoint.url.scheme() == "ring" {
             return connect_ring_tunnel(&data.ring_registry, &endpoint.url);
@@ -926,25 +993,29 @@ where
                 });
         }
         let transport = transport.expect("non-Ring endpoint should have a transport");
-        let connected = match resolved {
-            Some((remote_addr, bind_addrs)) => {
-                connect_resolved(
-                    data.host.clone(),
-                    transport,
+        if let Some((remote_addr, bind_addrs)) = resolved {
+            return dial
+                .connect(
+                    data.options.ip_transport(transport)?,
                     remote_addr,
                     bind_addrs,
-                    data.options.tcp_bind.clone(),
-                    data.options.udp_bind.clone(),
+                    endpoint.url,
                 )
-                .await?
-            }
-            None => {
-                ConnectedTransport::ByteStream(data.host.connect_byte_stream(&endpoint.url).await?)
-            }
-        };
-        data.protocol.upgrade_client(connected, endpoint.url).await
+                .await;
+        }
+        let stream = data.host.connect_byte_stream(&endpoint.url).await?;
+        data.protocol
+            .upgrade_client(ConnectedTransport::ByteStream(stream), endpoint.url)
+            .await
     })
-    .await?;
+    .await
+    .map_err(|error| {
+        if dial.interface_connect_pending {
+            anyhow::anyhow!("{error}; if the peer is otherwise reachable, try --bind-device false")
+        } else {
+            error
+        }
+    })?;
     let tunnel =
         apply_resolved_endpoint_info(tunnel, requested_url.clone(), endpoint.tunnel_prefixes);
     let peer_manager = data
@@ -961,34 +1032,6 @@ where
         .await?;
     tracing::info!(peer_id, %conn_id, %requested_url, "manual reconnect succeeded");
     Ok(())
-}
-
-pub(crate) async fn connect_resolved<H>(
-    host: Arc<H>,
-    transport: ManualTransport,
-    remote_addr: SocketAddr,
-    bind_addrs: Vec<SocketAddr>,
-    tcp_bind: TcpBindOptions,
-    udp_bind: UdpBindOptions,
-) -> anyhow::Result<ConnectedTransport<<H as VirtualTcpSocketFactory>::Socket>>
-where
-    H: ManualConnectorHost,
-{
-    match transport {
-        ManualTransport::Tcp(purpose) => {
-            transport::connect_tcp(host, remote_addr, bind_addrs, tcp_bind, purpose)
-                .await
-                .map(ConnectedTransport::Tcp)
-        }
-        ManualTransport::Udp(mode) => {
-            transport::connect_udp(host, remote_addr, bind_addrs, udp_bind, mode)
-                .await
-                .map(ConnectedTransport::Udp)
-        }
-        ManualTransport::ByteStream => {
-            anyhow::bail!("external byte streams do not use an IP transport address")
-        }
-    }
 }
 
 pub(crate) async fn resolve_remote_addr<H>(
@@ -1091,12 +1134,16 @@ pub(crate) async fn resolve_url_addrs(
     let addrs = match host {
         url::Host::Ipv4(addr) => vec![SocketAddr::new(IpAddr::V4(addr), port)],
         url::Host::Ipv6(addr) => vec![SocketAddr::new(IpAddr::V6(addr), port)],
-        url::Host::Domain(host) => dns
-            .resolve(DnsQuery::new(host, context))
-            .await?
-            .into_iter()
-            .map(|addr| SocketAddr::new(addr, port))
-            .collect(),
+        url::Host::Domain(host) => {
+            let ips = if let Ok(ip) = host.parse::<IpAddr>() {
+                vec![ip]
+            } else {
+                dns.resolve(DnsQuery::new(host, context)).await?
+            };
+            ips.into_iter()
+                .map(|addr| SocketAddr::new(addr, port))
+                .collect()
+        }
     };
     let addrs = addrs
         .into_iter()
@@ -1201,6 +1248,80 @@ mod tests {
         assert!(state.connectors.contains(url));
         assert!(!state.reconnecting.contains(url));
         assert!(!state.removed.contains(url));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn offline_connector_backs_off_independently_until_recovery() {
+        let state = Arc::new(ManualConnectorState::default());
+        let peer: Url = "tcp://127.0.0.1:11010".parse().unwrap();
+        let other: Url = "tcp://127.0.0.1:11011".parse().unwrap();
+        let tick = Duration::from_secs(1);
+        let due = || take_dead_connectors_for_reconnect(&state, |_| false);
+        let finish = |url: &Url, result| {
+            ReconnectReservation::new(state.clone(), url.clone()).record_result(result, tick);
+        };
+        state.connectors.insert(peer.clone());
+        assert_eq!(due(), BTreeSet::from([peer.clone()]));
+        for (base, min, max) in [
+            (1, 1, 2),
+            (2, 2, 4),
+            (4, 4, 8),
+            (8, 8, 16),
+            (16, 16, 32),
+            (32, 32, 60),
+            (60, 45, 60),
+            (60, 45, 60),
+        ] {
+            finish(&peer, Err(anyhow::anyhow!("offline")));
+            let delay = {
+                let retries = state.state_lock.lock().unwrap();
+                let retry = &retries[&peer];
+                assert_eq!(retry.base_delay, tick * base);
+                retry.retry_at - time::Instant::now()
+            };
+            assert!((tick * min..=tick * max).contains(&delay));
+            if base == 8 {
+                state.connectors.insert(other.clone());
+                assert_eq!(due(), BTreeSet::from([other.clone()]));
+                finish(&other, Ok(()));
+            }
+            let due_peer = || take_dead_connectors_for_reconnect(&state, |url| url == &other);
+            tokio::time::advance(delay - tick).await;
+            assert!(due_peer().is_empty());
+            tokio::time::advance(tick).await;
+            assert_eq!(due_peer(), BTreeSet::from([peer.clone()]));
+        }
+        finish(&peer, Ok(()));
+        let due_peer = || take_dead_connectors_for_reconnect(&state, |url| url == &other);
+        assert_eq!(due_peer(), BTreeSet::from([peer.clone()]));
+        finish(&peer, Err(anyhow::anyhow!("offline again")));
+        tokio::time::advance(tick * 2).await;
+        assert_eq!(due_peer(), BTreeSet::from([peer]));
+    }
+
+    #[test]
+    fn connector_is_alive_when_registered_under_its_dialed_url() {
+        let alive: Vec<Url> = vec![
+            "udp://localhost:26000".parse().unwrap(),
+            "tcp://xn--rksmrgs-5wao1o.nu:11010".parse().unwrap(),
+        ];
+        let is_alive = |url: &Url| alive.contains(url);
+
+        for configured in [
+            "udp://localhost:26000",
+            "udp://LocalHost:26000",
+            "tcp://Räksmörgås.nu:11010",
+        ] {
+            let configured: Url = configured.parse().unwrap();
+            assert!(
+                configured_or_dialed_url_is_alive(&configured, is_alive),
+                "{configured} should match its live connection"
+            );
+        }
+        for configured in ["udp://LocalHost:26001", "tcp://other.nu:11010"] {
+            let configured: Url = configured.parse().unwrap();
+            assert!(!configured_or_dialed_url_is_alive(&configured, is_alive));
+        }
     }
 
     #[test]
@@ -1472,6 +1593,43 @@ mod tests {
             options.connect_timeout(&"tcp://127.0.0.1".parse().unwrap(), &Protocol),
             Duration::from_secs(2)
         );
+    }
+
+    #[tokio::test]
+    async fn literal_urls_bypass_dns_and_keep_port_and_family_filters() {
+        let resolver = StaticDnsResolver {
+            ips: Vec::new(),
+            queries: Mutex::new(Vec::new()),
+        };
+        for (url, expected) in [
+            ("tcp://192.168.10.2", "192.168.10.2:11010"),
+            ("udp://0.0.0.0:12000", "0.0.0.0:12000"),
+            ("ws://198.51.100.2:12000", "198.51.100.2:12000"),
+            ("tcp://[2001:db8::1]", "[2001:db8::1]:11010"),
+        ] {
+            let url: Url = url.parse().unwrap();
+            let expected: SocketAddr = expected.parse().unwrap();
+            for ip_version in [IpVersion::Both, IpVersion::V4, IpVersion::V6] {
+                let result = resolve_url_addrs(
+                    &url,
+                    11010,
+                    SocketContext::default().with_ip_version(ip_version),
+                    &resolver,
+                )
+                .await;
+                if matches!(ip_version, IpVersion::Both)
+                    || matches!(ip_version, IpVersion::V4) == expected.is_ipv4()
+                {
+                    assert_eq!(result.unwrap(), [expected]);
+                } else {
+                    assert!(matches!(
+                        result.unwrap_err().downcast_ref::<TunnelError>(),
+                        Some(TunnelError::NoDnsRecordFound(version)) if *version == ip_version
+                    ));
+                }
+            }
+        }
+        assert!(resolver.queries.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
