@@ -47,4 +47,7 @@ allow-git = [
     "https://github.com/EasyTier/tokio-websockets",
     "https://github.com/EasyTier/thunk.git",
     "https://github.com/EasyTier/service-manager-rs.git",
+    # Pulled in by upstream easytier-web v2.7.2 (not used by easytier-iroh).
+    "https://github.com/ramosbugs/oauth2-rs",
+    "https://github.com/ramosbugs/openidconnect-rs",
 ]
