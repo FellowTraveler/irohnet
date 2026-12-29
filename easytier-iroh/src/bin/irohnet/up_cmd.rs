@@ -90,11 +90,13 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
     if let (Some(dns_addr), Some(catalog)) = (node_cfg.dns_listen_addr, dns_catalog) {
         let dns_server =
             bind_mesh_dns(dns_addr, dns_allowed_ip, effective_dns_tld, catalog.clone()).await?;
+        let snap = catalog.load();
         tracing::info!(
             listen = %dns_server.local_addr(),
             tld = %dns_server.tld(),
-            entries = catalog.load().len(),
-            "starting authoritative mesh DNS responder"
+            entries = snap.len(),
+            delegations = snap.delegation_count(),
+            "starting authoritative mesh DNS responder (UDP + TCP)"
         );
         dns_server.spawn(bg_cancel.clone());
     }

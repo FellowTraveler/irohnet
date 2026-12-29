@@ -319,6 +319,7 @@ mod tests {
                 exit_node: false,
             }],
             policy: Default::default(),
+            dns: Default::default(),
         }
     }
 

@@ -122,6 +122,7 @@ pub(super) fn make_pair_guards() -> (EndpointId, EndpointId, MeshGuard, MeshGuar
                 },
             ],
         },
+        dns: Default::default(),
     };
     let compiled = Arc::new(CompiledPolicy::compile(&bundle).unwrap());
     let guard_a = MeshGuard::new(id_a, compiled.clone());

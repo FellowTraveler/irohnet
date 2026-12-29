@@ -31,6 +31,7 @@ async fn concurrent_enrollments_serialize_serials_and_ips_with_file_lock() {
             exit_node: false,
         }],
         policy: PolicySpec::default(),
+        dns: Default::default(),
     };
     let bundle_path = dir.path().join("bundle.toml");
     let bundle_out = dir.path().join("bundle.signed");
@@ -148,4 +149,101 @@ async fn concurrent_enrollments_serialize_serials_and_ips_with_file_lock() {
     assert_eq!(final_payload.devices.len(), 3);
     assert!(final_payload.device_by_id(&id1).is_some());
     assert!(final_payload.device_by_id(&id2).is_some());
+}
+
+#[tokio::test]
+async fn invite_rejects_joiner_hostname_inside_delegated_dns_zone() {
+    use easytier_iroh::bundle::{DnsConfig, DnsDelegationSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin_key_path = dir.path().join("admin.key");
+    let admin = load_or_create_and_lock(&admin_key_path).unwrap();
+    let admin_pub = admin.endpoint_id();
+    drop(admin);
+
+    let seed_id = SecretKey::generate().public();
+    let initial = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "mesh".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![BundleDevice {
+            name: "ipa1.austin".to_owned(),
+            endpoint_id: seed_id,
+            ipv4: "10.77.0.1".parse().unwrap(),
+            tags: Vec::new(),
+            direct_addrs: Vec::new(),
+            advertise_routes: Vec::new(),
+            exit_node: false,
+        }],
+        policy: PolicySpec::default(),
+        dns: DnsConfig {
+            delegations: vec![DnsDelegationSpec {
+                zone: "ipa".to_owned(),
+                devices: vec!["ipa1.austin".to_owned()],
+                port: 53,
+            }],
+        },
+    };
+    let bundle_path = dir.path().join("bundle.toml");
+    let bundle_out = dir.path().join("bundle.signed");
+    std::fs::write(&bundle_path, toml::to_string_pretty(&initial).unwrap()).unwrap();
+
+    let ctx = EnrollContext {
+        admin_key_path,
+        admin_pubkey: admin_pub,
+        bundle_path,
+        bundle_out_path: bundle_out,
+        push_bundle: None,
+        source_kind: BundleSourceKind::UnsignedToml,
+        in_place_signed: false,
+        auto_approve: true,
+        fixed_name: None,
+        fixed_ip: None,
+        tags: Vec::new(),
+        dns_tld: "mesh".to_owned(),
+        pending_toml: Arc::new(Mutex::new(None)),
+        latest_payload: Arc::new(Mutex::new(initial)),
+        active_lock: Arc::new(Mutex::new(None)),
+    };
+
+    for blocked in ["ipa", "client1.ipa", "sub.client1.ipa"] {
+        let dec = approve_joiner(
+            &ctx,
+            PendingJoin {
+                endpoint_id: SecretKey::generate().public(),
+                requested_hostname: blocked.to_owned(),
+                psk_matched: true,
+            },
+        )
+        .await
+        .unwrap();
+        release_enroll_lock(&ctx);
+        match dec {
+            ApprovalDecision::Reject { reason } => {
+                assert!(
+                    reason.contains("delegated DNS zone"),
+                    "expected delegated-zone rejection for {blocked}, got: {reason}"
+                );
+            }
+            ApprovalDecision::Approve { .. } => {
+                panic!("hostname {blocked} inside delegated zone must be rejected");
+            }
+        }
+    }
+
+    // Device outside the delegated zone enrolls cleanly.
+    let ok = approve_joiner(
+        &ctx,
+        PendingJoin {
+            endpoint_id: SecretKey::generate().public(),
+            requested_hostname: "workstation.austin".to_owned(),
+            psk_matched: true,
+        },
+    )
+    .await
+    .unwrap();
+    release_enroll_lock(&ctx);
+    assert!(matches!(ok, ApprovalDecision::Approve { .. }));
 }

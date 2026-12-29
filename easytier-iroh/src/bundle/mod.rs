@@ -6,6 +6,7 @@
 //! `b"irohnet-bundle-v1\0" || payload_bytes`. Verification uses strict Ed25519
 //! (`iroh::PublicKey::verify`) against the node's pinned admin public key.
 
+mod dns_spec;
 mod policy_spec;
 
 use std::{
@@ -18,8 +19,16 @@ use cidr::Ipv4Cidr;
 use iroh::{EndpointId, PublicKey, RelayUrl, SecretKey, Signature};
 use serde::{Deserialize, Serialize};
 
-use self::policy_spec::{cidrs_overlap, validate_tag_name};
+use self::{
+    dns_spec::validate_dns_config,
+    policy_spec::{cidrs_overlap, validate_tag_name},
+};
 
+pub(crate) use self::dns_spec::name_matches_zone;
+pub use self::dns_spec::{
+    DEFAULT_DELEGATION_PORT, DnsConfig, DnsDelegationSpec, is_reverse_zone_name,
+    resolve_delegation_device,
+};
 pub(crate) use self::policy_spec::validate_policy_spec;
 pub use self::policy_spec::{
     PolicyProto, PolicyRuleSpec, PolicySpec, PortRange, validate_device_name,
@@ -70,6 +79,8 @@ pub struct BundlePayload {
     pub devices: Vec<BundleDevice>,
     #[serde(default)]
     pub policy: PolicySpec,
+    #[serde(default, skip_serializing_if = "DnsConfig::is_empty")]
+    pub dns: DnsConfig,
 }
 
 impl BundlePayload {
@@ -160,7 +171,14 @@ impl BundlePayload {
         }
 
         validate_policy_spec(&self.policy)?;
+        validate_dns_config(&self.dns, &self.devices)?;
         Ok(())
+    }
+
+    /// Returns the delegated forward DNS zone if `name` equals or falls under
+    /// a delegated subdomain (case-insensitive).
+    pub fn delegated_zone_for_device(&self, name: &str) -> Option<&str> {
+        self.dns.delegated_zone_for_device(name)
     }
 
     /// Looks up a device entry by its Ed25519 [`EndpointId`].

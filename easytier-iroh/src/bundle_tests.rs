@@ -52,6 +52,7 @@ fn sample_payload(serial: u64, id_a: EndpointId, id_b: EndpointId) -> BundlePayl
                 },
             ],
         },
+        dns: DnsConfig::default(),
     }
 }
 
@@ -242,4 +243,152 @@ fn rejects_slash_zero_subnet_canonicalizes_envelope_and_inspect_is_readonly() {
         !serial_path.exists(),
         "BundleStore::inspect must not mutate disk"
     );
+}
+
+#[test]
+fn dns_delegations_resolve_by_name_and_endpoint_id_and_omit_empty_dns_in_toml() {
+    let admin = SecretKey::generate();
+    let id_a = SecretKey::generate().public();
+    let id_b = SecretKey::generate().public();
+
+    // Empty DNS section must not appear in serialized TOML (preserves v0.1.2 compatibility).
+    let plain = sample_payload(1, id_a, id_b);
+    let plain_toml = toml::to_string_pretty(&plain).unwrap();
+    assert!(
+        !plain_toml.contains("[dns"),
+        "empty dns section must be omitted for backward compatibility: {plain_toml}"
+    );
+
+    // Valid delegations by device name AND by 64-hex endpoint_id, plus reverse zone.
+    let mut with_dns = sample_payload(2, id_a, id_b);
+    with_dns.dns = DnsConfig {
+        delegations: vec![
+            DnsDelegationSpec {
+                zone: "ipa".to_owned(),
+                devices: vec!["mac-arm".to_owned(), id_b.to_string()],
+                port: DEFAULT_DELEGATION_PORT,
+            },
+            DnsDelegationSpec {
+                zone: "77.10.in-addr.arpa".to_owned(),
+                devices: vec![id_a.to_string()],
+                port: 5353,
+            },
+        ],
+    };
+    let signed = SignedBundle::sign(&with_dns, &admin).unwrap();
+    let verified = SignedBundle::verify_bytes(signed.raw_bytes(), &admin.public()).unwrap();
+    assert_eq!(verified.payload(), &with_dns);
+
+    // Verify TOML parsing defaults port to 53 when omitted.
+    let raw_toml =
+        format!("{plain_toml}\n[[dns.delegations]]\nzone = \"ipa\"\ndevices = [\"mac-arm\"]\n");
+    let parsed = BundlePayload::from_toml_str(&raw_toml).unwrap();
+    assert_eq!(parsed.dns.delegations.len(), 1);
+    assert_eq!(parsed.dns.delegations[0].port, 53);
+}
+
+#[test]
+fn dns_delegations_reject_devices_in_zone_overlaps_and_invalid_targets() {
+    let id_a = SecretKey::generate().public();
+    let id_b = SecretKey::generate().public();
+    let unknown_id = SecretKey::generate().public();
+
+    let mk = |delegations: Vec<DnsDelegationSpec>| {
+        let mut p = sample_payload(1, id_a, id_b);
+        p.dns = DnsConfig { delegations };
+        p
+    };
+
+    // Device directly equal to or nested inside a delegated zone must fail.
+    let mut at_zone = mk(vec![DnsDelegationSpec {
+        zone: "ipa".to_owned(),
+        devices: vec!["mac-arm".to_owned()],
+        port: 53,
+    }]);
+    at_zone.devices[1].name = "ipa".to_owned();
+    assert!(at_zone.validate().is_err());
+
+    let mut under_zone = mk(vec![DnsDelegationSpec {
+        zone: "ipa".to_owned(),
+        devices: vec!["mac-arm".to_owned()],
+        port: 53,
+    }]);
+    under_zone.devices[1].name = "dc1.ipa".to_owned();
+    assert!(under_zone.validate().is_err());
+
+    // Sibling name that merely shares a suffix without a dot (`myipa`) is allowed.
+    let mut sibling = mk(vec![DnsDelegationSpec {
+        zone: "ipa".to_owned(),
+        devices: vec!["mac-arm".to_owned()],
+        port: 53,
+    }]);
+    sibling.devices[1].name = "myipa".to_owned();
+    assert!(sibling.validate().is_ok());
+
+    // Raw IP, unknown device name, unknown endpoint_id, empty list, duplicate target, port 0.
+    for bad_devices in [
+        vec![],
+        vec!["10.77.0.1".to_owned()],
+        vec!["ghost".to_owned()],
+        vec![unknown_id.to_string()],
+        vec!["mac-arm".to_owned(), id_a.to_string()],
+        vec![" mac-arm ".to_owned()],
+    ] {
+        let p = mk(vec![DnsDelegationSpec {
+            zone: "ipa".to_owned(),
+            devices: bad_devices,
+            port: 53,
+        }]);
+        assert!(p.validate().is_err());
+    }
+    assert!(
+        mk(vec![DnsDelegationSpec {
+            zone: "ipa".to_owned(),
+            devices: vec!["mac-arm".to_owned()],
+            port: 0,
+        }])
+        .validate()
+        .is_err()
+    );
+
+    // Duplicate & overlapping forward/reverse zones must fail.
+    for (z1, z2) in [
+        ("ipa", "ipa"),
+        ("ipa", "sub.ipa"),
+        ("sub.ipa", "ipa"),
+        ("77.10.in-addr.arpa", "0.77.10.in-addr.arpa"),
+    ] {
+        let p = mk(vec![
+            DnsDelegationSpec {
+                zone: z1.to_owned(),
+                devices: vec!["mac-arm".to_owned()],
+                port: 53,
+            },
+            DnsDelegationSpec {
+                zone: z2.to_owned(),
+                devices: vec!["mac-intel".to_owned()],
+                port: 53,
+            },
+        ]);
+        assert!(p.validate().is_err(), "{z1} vs {z2} should be rejected");
+    }
+
+    // Invalid or overly broad reverse zones must fail.
+    for bad_zone in [
+        "",
+        "in-addr.arpa",
+        "arpa",
+        "ip6.arpa",
+        "01.10.in-addr.arpa",
+        "256.10.in-addr.arpa",
+        "1.2.3.4.5.in-addr.arpa",
+        "Upper.ipa",
+    ] {
+        let p = mk(vec![DnsDelegationSpec {
+            zone: bad_zone.to_owned(),
+            devices: vec!["mac-arm".to_owned()],
+            port: 53,
+        }]);
+        assert!(p.validate().is_err(), "{bad_zone:?} should be rejected");
+    }
 }

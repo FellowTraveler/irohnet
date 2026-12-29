@@ -288,6 +288,7 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
                     ports: Vec::new(),
                 }],
             },
+            dns: Default::default(),
         };
         SignedBundle::sign(&payload, signer).unwrap()
     };
@@ -686,6 +687,7 @@ async fn cohosted_multi_key_identities_share_factory_and_propagate_bundles() {
                     ports: Vec::new(),
                 }],
             },
+            dns: Default::default(),
         };
         SignedBundle::sign(&payload, &admin).unwrap()
     };
@@ -948,6 +950,7 @@ async fn policy_scoped_peering_and_dynamic_bundle_reload() {
                 },
             ],
             policy: PolicySpec { rules },
+            dns: Default::default(),
         };
         SignedBundle::sign(&payload, &admin).unwrap()
     };
@@ -1233,6 +1236,7 @@ async fn lazy_tunnel_dials_on_first_packet_replays_burst_and_reaps_idle() {
                 ports: Vec::new(),
             }],
         },
+        dns: Default::default(),
     };
     let b1 = SignedBundle::sign(&payload, &admin).unwrap();
     let path_a = dir.path().join("a.signed");
@@ -1481,6 +1485,7 @@ async fn newly_invited_peer_self_bootstraps_via_provisional_bundle_and_forgers_a
                     ports: Vec::new(),
                 }],
             },
+            dns: Default::default(),
         };
         SignedBundle::sign(&payload, signer).unwrap()
     };

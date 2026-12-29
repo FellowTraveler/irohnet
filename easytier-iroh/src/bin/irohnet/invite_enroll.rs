@@ -150,6 +150,13 @@ pub(crate) async fn approve_joiner(
             .await?
         } else {
             let preview_name = resolve_assigned_name(ctx, &pending)?;
+            if let Some(zone) = preview.delegated_zone_for_device(&preview_name) {
+                return Ok(ApprovalDecision::Reject {
+                    reason: format!(
+                        "device name {preview_name:?} cannot be registered inside delegated DNS zone {zone:?}; retry with --name"
+                    ),
+                });
+            }
             let preview_ip = match ctx.fixed_ip {
                 Some(ip) => ip,
                 None => next_available_ipv4(&preview)?,
@@ -195,6 +202,13 @@ pub(crate) async fn approve_joiner(
     }
 
     let assigned_name = resolve_assigned_name(ctx, &pending)?;
+    if let Some(zone) = current_payload.delegated_zone_for_device(&assigned_name) {
+        return Ok(ApprovalDecision::Reject {
+            reason: format!(
+                "device name {assigned_name:?} cannot be registered inside delegated DNS zone {zone:?}; retry with --name"
+            ),
+        });
+    }
     if current_payload
         .devices
         .iter()

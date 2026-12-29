@@ -5,8 +5,14 @@ use std::net::Ipv4Addr;
 /// DNS answer TTL in seconds (kept short so bundle updates reflect promptly).
 pub(super) const DNS_TTL_SECS: u32 = 30;
 
-/// Maximum accepted UDP DNS query payload size.
-pub(super) const MAX_UDP_DNS_BYTES: usize = 1232;
+/// Maximum accepted UDP DNS payload size (accommodates EDNS0/DNSSEC and RFC 2136 updates).
+pub(super) const MAX_UDP_DNS_BYTES: usize = 4096;
+
+/// Advertised EDNS0 UDP payload size in locally generated responses (RFC 9715).
+const EDNS_ADVERTISED_UDP_BYTES: u16 = 1232;
+
+pub(super) const OPCODE_QUERY: u8 = 0;
+pub(super) const OPCODE_UPDATE: u8 = 5;
 
 pub(super) const QTYPE_A: u16 = 1;
 pub(super) const QTYPE_SOA: u16 = 6;
@@ -18,6 +24,7 @@ pub(super) const QCLASS_ANY: u16 = 255;
 
 pub(super) const RCODE_NOERROR: u8 = 0;
 pub(super) const RCODE_FORMERR: u8 = 1;
+pub(super) const RCODE_SERVFAIL: u8 = 2;
 pub(super) const RCODE_NXDOMAIN: u8 = 3;
 pub(super) const RCODE_NOTIMP: u8 = 4;
 pub(super) const RCODE_REFUSED: u8 = 5;
@@ -88,7 +95,7 @@ fn append_edns_opt(out: &mut Vec<u8>) {
     // Root name (0x00), TYPE=OPT(41), CLASS=UDP payload size(1232), TTL=0, RDLEN=0.
     out.push(0);
     out.extend_from_slice(&QTYPE_OPT.to_be_bytes());
-    out.extend_from_slice(&(MAX_UDP_DNS_BYTES as u16).to_be_bytes());
+    out.extend_from_slice(&EDNS_ADVERTISED_UDP_BYTES.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&0u16.to_be_bytes());
 }
@@ -155,6 +162,7 @@ pub(super) fn encode_dns_name(out: &mut Vec<u8>, host: &str, tld: &str) -> bool 
 
 struct DnsHeader {
     id: [u8; 2],
+    opcode: u8,
     rd: bool,
     aa: bool,
     rcode: u8,
@@ -166,7 +174,8 @@ struct DnsHeader {
 
 impl DnsHeader {
     fn encode(self) -> [u8; 12] {
-        let mut flags: u16 = 0x8000 | u16::from(self.rcode & 0x0f);
+        let mut flags: u16 =
+            0x8000 | (u16::from(self.opcode & 0x0f) << 11) | u16::from(self.rcode & 0x0f);
         if self.aa {
             flags |= 0x0400;
         }
@@ -182,6 +191,38 @@ impl DnsHeader {
         hdr[10..12].copy_from_slice(&self.arcount.to_be_bytes());
         hdr
     }
+}
+
+pub(super) fn build_servfail_response(
+    id: [u8; 2],
+    opcode: u8,
+    rd: bool,
+    question: &[u8],
+    has_edns: bool,
+) -> Vec<u8> {
+    let qdcount = u16::from(!question.is_empty());
+    let include_opt = opcode == OPCODE_QUERY && has_edns;
+    let arcount = u16::from(include_opt);
+    let mut out = Vec::with_capacity(12 + question.len() + if include_opt { 11 } else { 0 });
+    out.extend_from_slice(
+        &DnsHeader {
+            id,
+            opcode,
+            rd,
+            aa: false,
+            rcode: RCODE_SERVFAIL,
+            qdcount,
+            ancount: 0,
+            nscount: 0,
+            arcount,
+        }
+        .encode(),
+    );
+    out.extend_from_slice(question);
+    if include_opt {
+        append_edns_opt(&mut out);
+    }
+    out
 }
 
 pub(super) fn build_error_response(
@@ -205,6 +246,7 @@ pub(super) fn build_error_response(
     out.extend_from_slice(
         &DnsHeader {
             id,
+            opcode: OPCODE_QUERY,
             rd,
             aa,
             rcode,
@@ -237,6 +279,7 @@ pub(super) fn build_answer_response(
     out.extend_from_slice(
         &DnsHeader {
             id,
+            opcode: OPCODE_QUERY,
             rd,
             aa: true,
             rcode: RCODE_NOERROR,

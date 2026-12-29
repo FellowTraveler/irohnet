@@ -211,6 +211,9 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
                 "--name {clean:?} is already assigned in {}",
                 bundle_path.display()
             );
+            if let Some(zone) = initial_payload.delegated_zone_for_device(&clean) {
+                bail!("--name {clean:?} cannot be registered inside delegated DNS zone {zone:?}");
+            }
             Some(clean)
         }
         None => None,

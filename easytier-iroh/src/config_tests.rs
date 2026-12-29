@@ -193,6 +193,7 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
             },
         ],
         policy: PolicySpec::default(),
+        dns: Default::default(),
     };
     let signed = SignedBundle::sign(&payload, &admin).unwrap();
 
@@ -374,6 +375,7 @@ exclude_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
             },
         ],
         policy: PolicySpec::default(),
+        dns: Default::default(),
     };
     let signed = SignedBundle::sign(&payload, &admin).unwrap();
 
@@ -495,6 +497,7 @@ dev_name = "utun9"
             },
         ],
         policy: PolicySpec::default(),
+        dns: Default::default(),
     };
     let signed = SignedBundle::sign(&payload, &admin).unwrap();
 
@@ -565,6 +568,7 @@ fn resolve_with_bundle_scopes_easytier_dial_peers_to_policy_while_keeping_full_g
                 ports: vec![PortRange::Range { start: 22, end: 22 }],
             }],
         },
+        dns: Default::default(),
     };
     let signed = SignedBundle::sign(&payload, &admin).unwrap();
 

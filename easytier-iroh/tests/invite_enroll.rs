@@ -28,6 +28,7 @@ fn base_bundle() -> BundlePayload {
             exit_node: false,
         }],
         policy: PolicySpec::default(),
+        dns: Default::default(),
     }
 }
 

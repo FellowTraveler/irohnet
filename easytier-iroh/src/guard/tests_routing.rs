@@ -69,6 +69,7 @@ fn enforces_signed_subnet_routes_and_exit_node_grants_fail_closed() {
                 },
             ],
         },
+        dns: Default::default(),
     };
     let compiled = Arc::new(CompiledPolicy::compile(&bundle).unwrap());
     let g_client = MeshGuard::new(id_client, compiled.clone());
@@ -389,6 +390,7 @@ fn blocks_zero_forward_counter_rpc_relay_and_exit_ssrf_to_private_and_cgnat() {
                 ports: vec![PortRange::Any],
             }],
         },
+        dns: Default::default(),
     };
     let compiled = Arc::new(CompiledPolicy::compile(&payload).unwrap());
     let g_exit = MeshGuard::new(id_router, compiled);

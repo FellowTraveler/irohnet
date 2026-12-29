@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    wire::{
+        QCLASS_IN, QTYPE_A, QTYPE_PTR, RCODE_FORMERR, RCODE_NOERROR, RCODE_NXDOMAIN, RCODE_REFUSED,
+    },
+    *,
+};
 
 fn build_query(id: u16, name: &str, qtype: u16) -> Vec<u8> {
     let mut pkt = Vec::new();

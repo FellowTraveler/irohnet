@@ -40,6 +40,7 @@ fuzz_target!(|data: &[u8]| {
             },
         ],
         policy,
+        dns: Default::default(),
     };
 
     if let Ok(compiled) = easytier_iroh::policy::CompiledPolicy::compile(&payload) {

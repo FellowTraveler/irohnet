@@ -79,6 +79,9 @@ pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
             println!("serial:       {}", payload.serial);
             println!("devices:      {}", payload.devices.len());
             println!("rules:        {}", payload.policy.rules.len());
+            if !payload.dns.delegations.is_empty() {
+                println!("delegations:  {}", payload.dns.delegations.len());
+            }
             Ok(())
         }
         BundleCommand::Verify {
@@ -137,4 +140,10 @@ fn print_bundle_summary(status: &str, payload: &BundlePayload) {
         );
     }
     println!("policy_rules: {}", payload.policy.rules.len());
+    if !payload.dns.delegations.is_empty() {
+        println!("dns_delegations: {}", payload.dns.delegations.len());
+        for d in &payload.dns.delegations {
+            println!("  - {:<24} -> {:?} (port {})", d.zone, d.devices, d.port);
+        }
+    }
 }

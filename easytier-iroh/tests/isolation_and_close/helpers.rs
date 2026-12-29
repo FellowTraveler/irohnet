@@ -58,6 +58,7 @@ pub fn sign_bundle(
                 ports: vec![PortRange::Any],
             }],
         },
+        dns: Default::default(),
     };
     SignedBundle::sign(&payload, admin_key).unwrap()
 }

@@ -82,7 +82,7 @@ ssh mac-intel.mesh
   - `framing` / `tunnel` / `listener` / `connector`：基于 iroh QUIC Datagram 的 EasyTier `Tunnel` 实现，超 MTU 数据包自动回退至按需开启的单向 QUIC 流。
   - `bundle` / `bundle_store` / `bundle_sync` / `registry`：严格 Ed25519 签名 Bundle、`.serial` 防回滚持久化、`irohnet/bundle/1` 节点间同步与即时吊销连接注册表。
   - `policy` / `conntrack` / `packet_parse` / `guard`：默认拒绝策略编译器、有界回包状态跟踪、严格 IPv4/L4 解析器与 fail-closed 隧道守卫。
-  - `dns` / `status`：签名 Bundle 驱动的回环权威 DNS（`<name>.mesh`）以及无密钥只读 Unix 套接字状态查询（`irohnet status` / `meshctl status`）。
+  - `dns` / `status`：签名 Bundle 驱动的 UDP + TCP 权威网格 DNS（`<name>.mesh`、`A`/`AAAA`/`PTR`，支持通过 `[[dns.delegations]]` 将子域和反向解析区委托给已入网设备以对接 FreeIPA/BIND 与 RFC 2136 动态更新）以及无密钥只读状态查询（`irohnet status` / `meshctl status`）。
 
 详细架构、调用链与威胁模型请参阅 [docs/ARCHITECTURE-NOTES.md](docs/ARCHITECTURE-NOTES.md) 与 [SECURITY.md](SECURITY.md)。
 

@@ -163,8 +163,10 @@ ssh mac-intel.mesh
   - `policy` / `conntrack` / `packet_parse` / `guard` — deny-by-default
     evaluator, bounded reply tracker, strict IPv4/L4 parser, and per-tunnel
     fail-closed guard.
-  - `dns` / `status` — signed-bundle authoritative DNS responder supporting
-    dotted hierarchical names (`A`/`AAAA`/`PTR`, loopback or TUN-IP bind) and
+  - `dns` / `status` — signed-bundle authoritative UDP + TCP DNS responder
+    supporting dotted hierarchical names (`A`/`AAAA`/`PTR`, loopback or TUN-IP
+    bind), conditional subdomain & reverse-zone delegation (`[[dns.delegations]]`
+    with UDP/TCP forwarding and RFC 2136 updates for FreeIPA/BIND), and
     read-only status IPC (Unix domain socket / Windows Named Pipe).
   - `invite` — one-time QR/link & PSK batch enrollment over ephemeral
     `irohnet/enroll/1` QUIC sessions with cross-process file locking and
