@@ -165,13 +165,14 @@ impl MeshGuard {
             remote_port: 0,
             direction: reply_dir,
         };
-        let tracked = self
-            .conntrack
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .check_and_refresh_for_serial(policy.serial(), &reply_key, now, false);
+        let (tracked, serial_current) = {
+            let mut ct = self.conntrack.lock().unwrap_or_else(|e| e.into_inner());
+            let tracked = ct.check_and_refresh_for_serial(policy.serial(), &reply_key, now, false);
+            (tracked, policy.serial() >= ct.policy_serial())
+        };
         if tracked
-            || (matches!(scope, RouteScope::MeshDevice)
+            || (serial_current
+                && matches!(scope, RouteScope::MeshDevice)
                 && self.scope_allows_initiation(
                     policy,
                     remote_id,

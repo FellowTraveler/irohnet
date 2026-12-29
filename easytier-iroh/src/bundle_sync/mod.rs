@@ -112,7 +112,24 @@ impl BundleRuntime {
         dns_catalog: Option<DnsCatalogHandle>,
         sibling_ids: HashSet<EndpointId>,
     ) -> Arc<Self> {
-        let initial_serial = store.current().serial();
+        let initial_bundle = store.current();
+        let initial_serial = initial_bundle.serial();
+        let initial_peer_allowed: HashSet<EndpointId> =
+            if initial_bundle.payload().device_by_id(&local_id).is_some() {
+                CompiledPolicy::compile(initial_bundle.payload())
+                    .map(|compiled| {
+                        compiled
+                            .policy_peers(local_id)
+                            .into_iter()
+                            .filter(|id| *id != local_id && !sibling_ids.contains(id))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
+        iroh.allowlist()
+            .set_peer_allowed(initial_peer_allowed.iter().copied());
         Arc::new(Self {
             local_id,
             iroh,
@@ -198,6 +215,7 @@ impl BundleRuntime {
 
         if !local_present {
             self.iroh.allowlist().set_allow_provisional_bundle(false);
+            self.iroh.allowlist().set_peer_allowed(std::iter::empty());
             self.iroh.allowlist().replace(std::iter::empty());
             self.iroh.sync_peers(&payload.relay_urls, &[]);
             self.dial_sync.notify(&HashSet::new());
@@ -238,9 +256,13 @@ impl BundleRuntime {
             })
             .collect();
 
-        // Update allowlist BEFORE retaining connections so `ConnectionRegistry::register`
-        // can never admit a revoked peer racing with `retain_allowed`.
+        // Update allowlist (both member set and stricter PEER_ALPN policy subset)
+        // BEFORE retaining connections so `ConnectionRegistry::register` can never
+        // admit a revoked or policy-isolated peer racing with `retain_allowed`.
         self.iroh.allowlist().replace(allowed.iter().copied());
+        self.iroh
+            .allowlist()
+            .set_peer_allowed(dial_peers.iter().copied());
         self.iroh.sync_peers_with_registry(
             &payload.relay_urls,
             &peer_hints,

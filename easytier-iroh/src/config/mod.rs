@@ -170,6 +170,7 @@ pub struct ResolvedBundleConfig {
     pub advertise_routes: Vec<Ipv4Cidr>,
     pub peer_routes: Vec<Ipv4Cidr>,
     pub enable_exit_node: bool,
+    pub exit_node_id: Option<EndpointId>,
     pub exit_node_ip: Option<Ipv4Addr>,
     pub exit_routes: Vec<Ipv4Cidr>,
 }

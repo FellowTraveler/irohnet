@@ -53,6 +53,7 @@ fn sample_payload(serial: u64, id_a: EndpointId, id_b: EndpointId) -> BundlePayl
             ],
         },
         dns: DnsConfig::default(),
+        expires_at: None,
     }
 }
 

@@ -194,6 +194,7 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
         ],
         policy: PolicySpec::default(),
         dns: Default::default(),
+        expires_at: None,
     };
     let signed = SignedBundle::sign(&payload, &admin).unwrap();
 
@@ -220,6 +221,9 @@ fn bundle_mode_resolves_identity_and_refuses_unenrolled_device() {
         Some(vec!["198.51.100.0/24".parse().unwrap()])
     );
     assert!(!et_client.get_flags().enable_exit_node);
+    assert!(et_client.get_flags().relay_network_whitelist.is_empty());
+    assert!(!et_client.get_flags().relay_all_peer_rpc);
+    assert!(!et_client.get_flags().accept_dns);
 
     // Router side enables proxy_cidrs + enable_exit_node + use_smoltcp.
     let res_router = cfg.resolve_with_bundle(peer_key.public(), &signed).unwrap();
@@ -376,6 +380,7 @@ exclude_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
         ],
         policy: PolicySpec::default(),
         dns: Default::default(),
+        expires_at: None,
     };
     let signed = SignedBundle::sign(&payload, &admin).unwrap();
 
@@ -498,6 +503,7 @@ dev_name = "utun9"
         ],
         policy: PolicySpec::default(),
         dns: Default::default(),
+        expires_at: None,
     };
     let signed = SignedBundle::sign(&payload, &admin).unwrap();
 
@@ -569,6 +575,7 @@ fn resolve_with_bundle_scopes_easytier_dial_peers_to_policy_while_keeping_full_g
             }],
         },
         dns: Default::default(),
+        expires_at: None,
     };
     let signed = SignedBundle::sign(&payload, &admin).unwrap();
 

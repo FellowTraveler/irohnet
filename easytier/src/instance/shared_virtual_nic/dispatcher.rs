@@ -514,11 +514,28 @@ pub(super) struct SharedVirtualNicDispatcher {
 }
 
 impl SharedVirtualNicDispatcher {
+    #[cfg(test)]
     pub(super) fn start(
         tunnel: Box<dyn Tunnel>,
         member_tunnel_table: SharedVirtualNicMemberTunnelTable,
         valid: Arc<AtomicBool>,
         ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
+    ) -> Self {
+        Self::start_with_source_isolation(
+            tunnel,
+            member_tunnel_table,
+            valid,
+            ipv4_addresses,
+            false,
+        )
+    }
+
+    pub(super) fn start_with_source_isolation(
+        tunnel: Box<dyn Tunnel>,
+        member_tunnel_table: SharedVirtualNicMemberTunnelTable,
+        valid: Arc<AtomicBool>,
+        ipv4_addresses: Arc<ArcSwap<BTreeSet<Ipv4Inet>>>,
+        strict_source_isolation: bool,
     ) -> Self {
         let (tun_stream, tun_sink) = tunnel.split();
         let (control_sender, control_receiver) = mpsc::unbounded_channel();
@@ -533,7 +550,10 @@ impl SharedVirtualNicDispatcher {
             member_tunnel_table,
             valid,
             ipv4_addresses,
-            state: SharedVirtualNicDispatcherState::default(),
+            state: SharedVirtualNicDispatcherState {
+                strict_source_isolation,
+                ..Default::default()
+            },
         };
 
         Self {
@@ -829,6 +849,10 @@ struct SharedVirtualNicDispatcherState {
     source_table: SharedVirtualNicSourceTable,
     // Mobile VPNs can supply synthetic sources, unlike desktop subnet forwarding.
     translate_unknown_sources: bool,
+    // Disables cross-member source-IP NAT rewriting when distinct identities
+    // share one subnet TUN so traffic bound to one identity cannot masquerade
+    // as another co-hosted identity.
+    strict_source_isolation: bool,
 }
 
 impl SharedVirtualNicDispatcherState {
@@ -965,6 +989,9 @@ impl SharedVirtualNicDispatcherState {
         let source_owner = self.source_table.owner_of_source(&packet, &self.members);
         if self.members.len() == 1 {
             let member_id = *self.members.keys().next().unwrap();
+            if self.strict_source_isolation && source_owner == SourceOwner::Inactive {
+                return false;
+            }
             // Keep native flow reservations for later members, without creating
             // translations while this member has exclusive use of the TUN.
             let source_owner = source_owner
@@ -984,11 +1011,22 @@ impl SharedVirtualNicDispatcherState {
             preferred_destination_owner,
         );
         if let Some(member_id) = destination_owner {
-            let translate_source = should_translate_source_for_member(
-                source_owner,
-                member_id,
-                self.translate_unknown_sources,
-            );
+            if self.strict_source_isolation {
+                match source_owner {
+                    SourceOwner::Active(src) if src != member_id => return false,
+                    SourceOwner::Inactive => return false,
+                    SourceOwner::Active(_) | SourceOwner::None => {}
+                }
+            }
+            let translate_source = if self.strict_source_isolation {
+                false
+            } else {
+                should_translate_source_for_member(
+                    source_owner,
+                    member_id,
+                    self.translate_unknown_sources,
+                )
+            };
             return self.send_packet_to_member_with_translation(
                 member_id,
                 source_owner.active_member(),

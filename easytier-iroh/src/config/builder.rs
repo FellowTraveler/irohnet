@@ -211,6 +211,9 @@ impl NodeConfig {
         flags.disable_upnp = true;
         flags.p2p_only = true;
         flags.disable_relay_data = true;
+        flags.relay_network_whitelist = String::new();
+        flags.relay_all_peer_rpc = false;
+        flags.accept_dns = false;
         flags.enable_kcp_proxy = false;
         flags.disable_kcp_input = true;
         flags.disable_relay_kcp = true;
@@ -294,7 +297,7 @@ impl NodeConfig {
             Vec::new()
         };
 
-        let (exit_node_ip, exit_routes) =
+        let (exit_node_id, exit_node_ip, exit_routes) =
             self.resolve_exit_routes(local_id, bundle, &peer_routes)?;
 
         let dns_tld = self.effective_dns_tld(Some(&payload.network_name));
@@ -311,6 +314,7 @@ impl NodeConfig {
             advertise_routes: local_dev.advertise_routes.clone(),
             peer_routes,
             enable_exit_node: local_dev.exit_node,
+            exit_node_id,
             exit_node_ip,
             exit_routes,
         })
@@ -321,7 +325,7 @@ impl NodeConfig {
         local_id: EndpointId,
         bundle: &SignedBundle,
         peer_routes: &[Ipv4Cidr],
-    ) -> anyhow::Result<(Option<Ipv4Addr>, Vec<Ipv4Cidr>)> {
+    ) -> anyhow::Result<(Option<EndpointId>, Option<Ipv4Addr>, Vec<Ipv4Cidr>)> {
         let payload = bundle.payload();
         if let Some(ref exit_name) = self.use_exit_node {
             let Some(exit_dev) = payload.device_by_name(exit_name) else {
@@ -358,13 +362,17 @@ impl NodeConfig {
                     "exit_route {cidr} overlaps an advertised peer subnet route"
                 );
             }
-            Ok((Some(exit_dev.ipv4), self.exit_routes.clone()))
+            Ok((
+                Some(exit_dev.endpoint_id),
+                Some(exit_dev.ipv4),
+                self.exit_routes.clone(),
+            ))
         } else {
             ensure!(
                 self.exit_routes.is_empty(),
                 "exit_routes cannot be set without use_exit_node"
             );
-            Ok((None, Vec::new()))
+            Ok((None, None, Vec::new()))
         }
     }
 }

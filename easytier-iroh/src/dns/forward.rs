@@ -3,12 +3,14 @@
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
     time::Duration,
 };
 
+use iroh::EndpointId;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
-    net::{TcpStream, UdpSocket},
+    net::{TcpSocket, TcpStream, UdpSocket},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -16,6 +18,79 @@ use super::{
     DnsAction, DnsCatalogHandle, classify_dns_packet,
     wire::{MAX_UDP_DNS_BYTES, RCODE_SERVFAIL},
 };
+use crate::{guard::MeshGuard, policy::IpProto};
+
+/// Policy and outbound-socket binding controls for delegated DNS forwarding.
+#[derive(Clone)]
+pub struct DnsForwardPolicy {
+    pub local_id: EndpointId,
+    /// Local host virtual IPv4 addresses (primary + any co-hosted identities).
+    pub local_vips: Vec<Ipv4Addr>,
+    /// Mesh TUN source IPv4 bound on outbound forward sockets when forwarding
+    /// to non-loopback upstreams so delegated queries never escape the TUN.
+    pub outbound_bind_ip: Option<Ipv4Addr>,
+    pub guard: Option<Arc<MeshGuard>>,
+    pub no_tun: bool,
+}
+
+impl DnsForwardPolicy {
+    pub(super) fn filter_upstreams(
+        &self,
+        client: SocketAddr,
+        upstreams: &[SocketAddr],
+        proto: IpProto,
+    ) -> Vec<SocketAddr> {
+        let is_local = client.ip().is_loopback()
+            || matches!(client.ip(), IpAddr::V4(ip) if self.local_vips.contains(&ip));
+        let mut allowed = Vec::with_capacity(upstreams.len());
+        for &upstream in upstreams {
+            if self.no_tun && !upstream.ip().is_loopback() {
+                continue;
+            }
+            if is_local {
+                allowed.push(upstream);
+                continue;
+            }
+            if self.remote_client_allowed(client, upstream, proto) {
+                allowed.push(upstream);
+            }
+        }
+        allowed
+    }
+
+    fn remote_client_allowed(
+        &self,
+        client: SocketAddr,
+        upstream: SocketAddr,
+        proto: IpProto,
+    ) -> bool {
+        let Some(ref guard) = self.guard else {
+            return false;
+        };
+        let policy = guard.policy();
+        if policy.is_expired() {
+            return false;
+        }
+        let (IpAddr::V4(src_ip), IpAddr::V4(dst_ip)) = (client.ip(), upstream.ip()) else {
+            return false;
+        };
+        let (Some(src_id), Some(dst_id)) = (policy.owner_of_ip(src_ip), policy.owner_of_ip(dst_ip))
+        else {
+            return false;
+        };
+        policy.allows(src_id, dst_id, proto, Some(upstream.port()))
+    }
+
+    pub(super) fn outbound_bind_addr(&self, upstream: SocketAddr) -> SocketAddr {
+        if !upstream.ip().is_loopback()
+            && upstream.is_ipv4()
+            && let Some(vip) = self.outbound_bind_ip
+        {
+            return SocketAddr::new(IpAddr::V4(vip), 0);
+        }
+        bind_addr_for(upstream)
+    }
+}
 
 /// Per-upstream timeout when forwarding a delegated DNS query or RFC 2136 update.
 pub(super) const FORWARD_TIMEOUT: Duration = Duration::from_secs(2);
@@ -64,14 +139,26 @@ pub(super) async fn forward_udp(
     packet: &[u8],
     upstreams: &[SocketAddr],
     local_listen: SocketAddr,
+    client_addr: SocketAddr,
+    forward_policy: Option<&DnsForwardPolicy>,
 ) -> Option<Vec<u8>> {
+    let filtered;
+    let targets: &[SocketAddr] = if let Some(policy) = forward_policy {
+        filtered = policy.filter_upstreams(client_addr, upstreams, IpProto::Udp);
+        &filtered
+    } else {
+        upstreams
+    };
     let mut fallback_servfail: Option<Vec<u8>> = None;
-    for &upstream in upstreams {
+    for &upstream in targets {
         if upstream == local_listen {
             tracing::warn!(%upstream, "skipping DNS forward target equal to local dns_listen_addr");
             continue;
         }
-        match forward_udp_once(packet, upstream).await {
+        let bind_addr = forward_policy
+            .map(|p| p.outbound_bind_addr(upstream))
+            .unwrap_or_else(|| bind_addr_for(upstream));
+        match forward_udp_once(packet, upstream, bind_addr).await {
             Some(reply) if !is_servfail(&reply) => return Some(reply),
             Some(reply) if fallback_servfail.is_none() => {
                 fallback_servfail = Some(reply);
@@ -82,8 +169,12 @@ pub(super) async fn forward_udp(
     fallback_servfail
 }
 
-async fn forward_udp_once(packet: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
-    let sock = UdpSocket::bind(bind_addr_for(upstream)).await.ok()?;
+async fn forward_udp_once(
+    packet: &[u8],
+    upstream: SocketAddr,
+    bind_addr: SocketAddr,
+) -> Option<Vec<u8>> {
+    let sock = UdpSocket::bind(bind_addr).await.ok()?;
     sock.connect(upstream).await.ok()?;
     sock.send(packet).await.ok()?;
     let mut buf = vec![0u8; MAX_UDP_DNS_BYTES];
@@ -105,14 +196,26 @@ pub(super) async fn forward_tcp(
     packet: &[u8],
     upstreams: &[SocketAddr],
     local_listen: SocketAddr,
+    client_addr: SocketAddr,
+    forward_policy: Option<&DnsForwardPolicy>,
 ) -> Option<Vec<u8>> {
+    let filtered;
+    let targets: &[SocketAddr] = if let Some(policy) = forward_policy {
+        filtered = policy.filter_upstreams(client_addr, upstreams, IpProto::Tcp);
+        &filtered
+    } else {
+        upstreams
+    };
     let mut fallback_servfail: Option<Vec<u8>> = None;
-    for &upstream in upstreams {
+    for &upstream in targets {
         if upstream == local_listen {
             tracing::warn!(%upstream, "skipping DNS forward target equal to local dns_listen_addr");
             continue;
         }
-        match forward_tcp_once(packet, upstream).await {
+        let bind_addr = forward_policy
+            .map(|p| p.outbound_bind_addr(upstream))
+            .unwrap_or_else(|| bind_addr_for(upstream));
+        match forward_tcp_once(packet, upstream, bind_addr).await {
             Some(reply) if !is_servfail(&reply) => return Some(reply),
             Some(reply) if fallback_servfail.is_none() => {
                 fallback_servfail = Some(reply);
@@ -123,9 +226,28 @@ pub(super) async fn forward_tcp(
     fallback_servfail
 }
 
-async fn forward_tcp_once(packet: &[u8], upstream: SocketAddr) -> Option<Vec<u8>> {
+async fn connect_tcp_upstream(
+    upstream: SocketAddr,
+    bind_addr: SocketAddr,
+) -> io::Result<TcpStream> {
+    if bind_addr.ip().is_unspecified() {
+        return TcpStream::connect(upstream).await;
+    }
+    let socket = match upstream {
+        SocketAddr::V4(_) => TcpSocket::new_v4()?,
+        SocketAddr::V6(_) => TcpSocket::new_v6()?,
+    };
+    socket.bind(bind_addr)?;
+    socket.connect(upstream).await
+}
+
+async fn forward_tcp_once(
+    packet: &[u8],
+    upstream: SocketAddr,
+    bind_addr: SocketAddr,
+) -> Option<Vec<u8>> {
     let result = tokio::time::timeout(FORWARD_TIMEOUT, async {
-        let mut stream = TcpStream::connect(upstream).await?;
+        let mut stream = connect_tcp_upstream(upstream, bind_addr).await?;
         write_tcp_message(&mut stream, packet).await?;
         read_tcp_message(&mut stream).await
     })
@@ -143,9 +265,11 @@ async fn forward_tcp_once(packet: &[u8], upstream: SocketAddr) -> Option<Vec<u8>
 /// Serves RFC 1035 2-byte length-prefixed DNS requests on one local TCP connection.
 pub(super) async fn serve_tcp_connection(
     mut stream: TcpStream,
+    peer_addr: SocketAddr,
     local_addr: SocketAddr,
     tld: String,
     catalog: DnsCatalogHandle,
+    forward_policy: Option<DnsForwardPolicy>,
     cancel: CancellationToken,
 ) {
     for _ in 0..MAX_TCP_QUERIES_PER_CONN {
@@ -168,9 +292,15 @@ pub(super) async fn serve_tcp_connection(
             DnsAction::Forward {
                 upstreams,
                 servfail_reply,
-            } => forward_tcp(&packet, &upstreams, local_addr)
-                .await
-                .unwrap_or(servfail_reply),
+            } => forward_tcp(
+                &packet,
+                &upstreams,
+                local_addr,
+                peer_addr,
+                forward_policy.as_ref(),
+            )
+            .await
+            .unwrap_or(servfail_reply),
         };
         let write_ok = tokio::time::timeout(TCP_IO_TIMEOUT, write_tcp_message(&mut stream, &reply))
             .await

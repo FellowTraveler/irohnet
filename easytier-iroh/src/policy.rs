@@ -7,6 +7,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::Ipv4Addr,
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use cidr::Ipv4Cidr;
@@ -47,6 +48,7 @@ struct CompiledRule {
 #[derive(Debug, Clone)]
 pub struct CompiledPolicy {
     serial: u64,
+    expires_at: Option<u64>,
     subnet: Ipv4Cidr,
     by_id: HashMap<EndpointId, DeviceIdentity>,
     by_ip: HashMap<Ipv4Addr, EndpointId>,
@@ -103,6 +105,7 @@ impl CompiledPolicy {
 
         Ok(Self {
             serial: payload.serial,
+            expires_at: payload.expires_at,
             subnet: payload.subnet,
             by_id,
             by_ip,
@@ -112,6 +115,28 @@ impl CompiledPolicy {
 
     pub fn serial(&self) -> u64 {
         self.serial
+    }
+
+    pub fn expires_at(&self) -> Option<u64> {
+        self.expires_at
+    }
+
+    /// Returns `true` if this bundle carries an `expires_at` timestamp that has
+    /// elapsed at `now_unix_secs`.
+    pub fn is_expired_at(&self, now_unix_secs: u64) -> bool {
+        self.expires_at.is_some_and(|exp| now_unix_secs >= exp)
+    }
+
+    /// Returns `true` if this bundle has expired according to wall-clock time.
+    pub fn is_expired(&self) -> bool {
+        let Some(exp) = self.expires_at else {
+            return false;
+        };
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        now >= exp
     }
 
     pub fn subnet(&self) -> Ipv4Cidr {
@@ -199,6 +224,26 @@ impl CompiledPolicy {
         }
         self.rules.iter().any(|rule| {
             rule.src.contains(&src) && rule.dst_exit && proto_and_port_match(rule, proto, dst_port)
+        })
+    }
+
+    /// Zero-allocation check matching `self.policy_peers(local_id).contains(&remote_id)`.
+    pub fn is_policy_peer(&self, local_id: EndpointId, remote_id: EndpointId) -> bool {
+        if local_id == remote_id {
+            return false;
+        }
+        let (Some(local_dev), Some(remote_dev)) =
+            (self.by_id.get(&local_id), self.by_id.get(&remote_id))
+        else {
+            return false;
+        };
+        self.rules.iter().any(|rule| {
+            (rule.src.contains(&local_id)
+                && (rule.dst_devices.contains(&remote_id)
+                    || local_matches_gateway_rule(remote_dev, rule)))
+                || (rule.src.contains(&remote_id)
+                    && (rule.dst_devices.contains(&local_id)
+                        || local_matches_gateway_rule(local_dev, rule)))
         })
     }
 

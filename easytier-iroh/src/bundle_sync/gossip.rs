@@ -26,6 +26,33 @@ const PERIODIC_GOSSIP_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_PEER_BACKOFF: Duration = Duration::from_secs(120);
 
 impl BundleRuntime {
+    /// Performs a bounded initial bundle sync against up to a small subset of
+    /// known peers before opening data-plane tunnels so a restarted node learns
+    /// of recent revocations or policy changes immediately.
+    pub async fn sync_initial_bounded(self: &Arc<Self>, budget: Duration) {
+        let candidates: Vec<EndpointId> = self.iroh.allowlist().snapshot().into_iter().collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let targets = select_gossip_targets(
+            self.local_id,
+            &candidates,
+            optimal_bucket_k(candidates.len().saturating_add(1)),
+            FORCED_RANDOM_PEERS,
+            true,
+            |_| false,
+        );
+        let mut set = tokio::task::JoinSet::new();
+        for peer_id in targets.into_iter().take(4) {
+            let rt = self.clone();
+            set.spawn(async move {
+                let _ = rt.sync_with_peer(peer_id).await;
+            });
+        }
+        let _ =
+            tokio::time::timeout(budget, async { while set.join_next().await.is_some() {} }).await;
+    }
+
     /// Concurrently gossips the active signed bundle to a Kademlia XOR-bucket
     /// $O(\log N)$ subset of allowed peers (plus random anti-entropy peers) with
     /// per-peer deduplication, backoff-aware failover, and bounded concurrency.

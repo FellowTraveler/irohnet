@@ -59,6 +59,7 @@ pub fn sign_bundle(
             }],
         },
         dns: Default::default(),
+        expires_at: None,
     };
     SignedBundle::sign(&payload, admin_key).unwrap()
 }

@@ -13,7 +13,7 @@ mod stats;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU32, Ordering},
     },
     time::Instant,
@@ -24,7 +24,7 @@ use easytier_core::packet::{PacketType, ZCPacket};
 use iroh::EndpointId;
 
 use self::{
-    scope::{classify_route_scope, is_allowed_control_type},
+    scope::{RouteScope, classify_route_scope, is_allowed_control_type},
     stats::ControlBucket,
 };
 use crate::{conntrack::Conntrack, policy::CompiledPolicy};
@@ -46,13 +46,27 @@ impl std::fmt::Debug for ActivityHookSlot {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PinnedExitNode {
+    #[default]
+    Unrestricted,
+    NoneConfigured,
+    Pinned(EndpointId),
+}
+
 /// Shared, dynamically updatable mesh guard installed on every [`IrohTunnel`](crate::tunnel::IrohTunnel).
 #[derive(Debug)]
 pub struct MeshGuard {
     pub(super) local_id: EndpointId,
     /// Local EasyTier `peer_id` learned on the first outbound `HandShake` (or set explicitly).
-    /// Enforces zero multi-hop forwarding across peers for `RpcReq`/`RpcResp`/`Data`.
-    local_easytier_peer_id: AtomicU32,
+    /// Enforces zero multi-hop forwarding across peers for `HandShake`/`RpcReq`/`RpcResp`/`Data`.
+    pub(super) local_easytier_peer_id: AtomicU32,
+    /// Per-remote EasyTier `peer_id` observed on inbound `HandShake`, preventing
+    /// a compromised direct peer from spoofing another peer's `from_peer_id`.
+    pub(super) remote_easytier_peer_ids: Mutex<HashMap<EndpointId, u32>>,
+    /// Locally configured exit node (if any), preventing another `exit_node = true`
+    /// peer from hijacking egress exit traffic via OSPF.
+    pinned_exit_node: RwLock<PinnedExitNode>,
     policy: ArcSwap<CompiledPolicy>,
     pub(super) conntrack: Mutex<Conntrack>,
     control_buckets: Mutex<HashMap<EndpointId, ControlBucket>>,
@@ -67,12 +81,27 @@ impl MeshGuard {
         Self {
             local_id,
             local_easytier_peer_id: AtomicU32::new(0),
+            remote_easytier_peer_ids: Mutex::new(HashMap::new()),
+            pinned_exit_node: RwLock::new(PinnedExitNode::Unrestricted),
             policy: ArcSwap::from(initial_policy),
             conntrack: Mutex::new(ct),
             control_buckets: Mutex::new(HashMap::new()),
             stats: Arc::new(GuardStats::default()),
             data_activity: ActivityHookSlot(OnceLock::new()),
         }
+    }
+
+    /// Pins outbound `ExitRequest` packets to the locally configured exit node
+    /// (`Some(id)`), or forbids all outbound exit traffic when `None`.
+    pub fn set_pinned_exit_node(&self, exit_node: Option<EndpointId>) {
+        let mode = match exit_node {
+            Some(id) => PinnedExitNode::Pinned(id),
+            None => PinnedExitNode::NoneConfigured,
+        };
+        *self
+            .pinned_exit_node
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = mode;
     }
 
     /// Registers a one-time zero-lock hook invoked on every allowed data packet
@@ -101,6 +130,10 @@ impl MeshGuard {
             .unwrap_or_else(|e| e.into_inner())
             .clear_for_serial(new_serial);
         self.control_buckets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.remote_easytier_peer_ids
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -183,6 +216,7 @@ impl MeshGuard {
         let is_exit_flag = hdr.is_exit_node();
         let ptype = hdr.packet_type;
         self.enforce_zero_forwarding(
+            remote_id,
             ptype,
             hdr.from_peer_id.get(),
             hdr.to_peer_id.get(),
@@ -190,10 +224,21 @@ impl MeshGuard {
         )?;
 
         if is_allowed_control_type(ptype) {
-            return self.check_control_packet(remote_id, is_egress, is_exit_flag, now);
+            return self.check_control_packet(
+                &policy,
+                remote_id,
+                ptype,
+                packet.payload().len(),
+                is_egress,
+                is_exit_flag,
+                now,
+            );
         }
         if ptype != PacketType::Data as u8 {
             return Err(GuardDropReason::DisallowedPacketType);
+        }
+        if policy.is_expired() {
+            return Err(GuardDropReason::BundleExpired);
         }
 
         let parsed = parse_ipv4_packet(packet.payload())?;
@@ -208,6 +253,9 @@ impl MeshGuard {
             is_egress,
             is_exit_flag,
         )?;
+        if is_egress && matches!(scope, RouteScope::ExitRequest { .. }) {
+            self.check_pinned_exit(remote_id)?;
+        }
         let (ct_local_ip, ct_remote_ip) = if is_egress {
             (parsed.src_ip, parsed.dst_ip)
         } else {
@@ -227,47 +275,39 @@ impl MeshGuard {
         Ok(true)
     }
 
-    fn enforce_zero_forwarding(
-        &self,
-        ptype: u8,
-        from_peer_id: u32,
-        to_peer_id: u32,
-        is_egress: bool,
-    ) -> Result<(), GuardDropReason> {
-        if is_egress && ptype == PacketType::HandShake as u8 && from_peer_id != 0 {
-            let _ = self.local_easytier_peer_id.compare_exchange(
-                0,
-                from_peer_id,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
-        let is_routed_type = ptype == PacketType::Data as u8
-            || ptype == PacketType::RpcReq as u8
-            || ptype == PacketType::RpcResp as u8;
-        if is_routed_type {
-            let local_et_id = self.local_easytier_peer_id.load(Ordering::Acquire);
-            if local_et_id != 0 {
-                if is_egress && from_peer_id != local_et_id {
-                    return Err(GuardDropReason::ForwardedData);
-                }
-                if !is_egress && to_peer_id != local_et_id {
-                    return Err(GuardDropReason::ForwardedData);
-                }
+    fn check_pinned_exit(&self, remote_id: EndpointId) -> Result<(), GuardDropReason> {
+        match *self
+            .pinned_exit_node
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            PinnedExitNode::Unrestricted => Ok(()),
+            PinnedExitNode::Pinned(expected) if expected == remote_id => Ok(()),
+            PinnedExitNode::Pinned(_) | PinnedExitNode::NoneConfigured => {
+                Err(GuardDropReason::PolicyDenied)
             }
         }
-        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_control_packet(
         &self,
+        policy: &CompiledPolicy,
         remote_id: EndpointId,
+        ptype: u8,
+        payload_len: usize,
         is_egress: bool,
         is_exit_flag: bool,
         now: Instant,
     ) -> Result<bool, GuardDropReason> {
         if is_exit_flag {
             return Err(GuardDropReason::ForbiddenFlags);
+        }
+        if !policy.is_policy_peer(self.local_id, remote_id) {
+            return Err(GuardDropReason::PolicyDenied);
+        }
+        if (ptype == PacketType::Ping as u8 || ptype == PacketType::Pong as u8) && payload_len < 4 {
+            return Err(GuardDropReason::MalformedHeader);
         }
         if !is_egress {
             let mut buckets = self

@@ -29,6 +29,7 @@ fn base_bundle() -> BundlePayload {
         }],
         policy: PolicySpec::default(),
         dns: Default::default(),
+        expires_at: None,
     }
 }
 

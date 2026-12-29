@@ -2,16 +2,20 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::Ipv4Addr,
     sync::Arc,
     time::{Duration, Instant},
 };
 
-use easytier::instance::factory::NativeCoreInstance;
+use anyhow::Context as _;
+use easytier::instance::factory::{NativeCoreInstance, NativeInstanceFactory};
 use easytier_iroh::{
+    build_external_transport,
     bundle_sync::{BundleRuntime, LazyTunnelController, LazyTunnelOptions},
     config::{NodeConfig, ResolvedBundleConfig},
+    dns::{DnsCatalog, DnsCatalogHandle, DnsForwardPolicy},
     endpoint::IrohEndpoint,
-    key_store::DeviceKey,
+    key_store::{DeviceKey, load_or_create_and_lock},
     mglru::MglruConfig,
     status::{
         GuardStatsSnapshot, HostedIdentityStatus, PeerStatusEntry, StatusProvider, StatusSnapshot,
@@ -208,6 +212,75 @@ pub(crate) fn build_bundle_status_provider(
     })
 }
 
+#[allow(clippy::type_complexity)]
+pub(crate) async fn start_static_mode(
+    node_cfg: &NodeConfig,
+    factory: &NativeInstanceFactory,
+    started_at: Instant,
+) -> anyhow::Result<(
+    Vec<RunningIdentity>,
+    bool,
+    Ipv4Addr,
+    DnsForwardPolicy,
+    String,
+    Option<DnsCatalogHandle>,
+    StatusProvider,
+    Vec<Arc<BundleRuntime>>,
+)> {
+    let device_key = load_or_create_and_lock(&node_cfg.key_path)?;
+    let local_id = device_key.endpoint_id();
+    let virtual_ipv4 = node_cfg
+        .virtual_ipv4
+        .ok_or_else(|| anyhow::anyhow!("virtual_ipv4 missing in validated static config"))?;
+    let dns_catalog = node_cfg.dns_listen_addr.map(|_| {
+        DnsCatalogHandle::new(DnsCatalog::from_entries([(
+            node_cfg.hostname.clone(),
+            virtual_ipv4.address(),
+        )]))
+    });
+    tracing::info!(
+        hostname = %node_cfg.hostname,
+        endpoint_id = %local_id,
+        virtual_ipv4 = %virtual_ipv4,
+        mtu = node_cfg.mtu,
+        relays = node_cfg.relay_urls.len(),
+        peers = node_cfg.peers.len(),
+        "starting irohnet (static config; no signed bundle/guard)"
+    );
+    let has_relays = !node_cfg.relay_urls.is_empty();
+    let iroh = IrohEndpoint::bind(node_cfg.to_endpoint_config(device_key.secret_key().clone())?)
+        .await
+        .context("failed to start iroh endpoint")?;
+    let transport = build_external_transport(&iroh);
+    let et_config = node_cfg.to_easytier_config(local_id)?;
+    let instance = factory
+        .create_with_external_transport(et_config, transport)
+        .context("failed to create EasyTier instance")?;
+    let dns_forward_policy = DnsForwardPolicy {
+        local_id,
+        local_vips: vec![virtual_ipv4.address()],
+        outbound_bind_ip: Some(virtual_ipv4.address()),
+        guard: None,
+        no_tun: node_cfg.no_tun,
+    };
+    let status_provider = build_static_status_provider(local_id, started_at, node_cfg);
+    Ok((
+        vec![RunningIdentity {
+            local_id,
+            device_key,
+            iroh,
+            instance,
+        }],
+        has_relays,
+        virtual_ipv4.address(),
+        dns_forward_policy,
+        node_cfg.effective_dns_tld(None),
+        dns_catalog,
+        status_provider,
+        Vec::new(),
+    ))
+}
+
 pub(crate) fn build_static_status_provider(
     local_id: EndpointId,
     started_at: Instant,
@@ -244,6 +317,7 @@ pub(crate) async fn bind_mesh_dns(
     local_vip: std::net::Ipv4Addr,
     tld: String,
     catalog: easytier_iroh::dns::DnsCatalogHandle,
+    forward_policy: Option<easytier_iroh::dns::DnsForwardPolicy>,
 ) -> anyhow::Result<easytier_iroh::dns::MeshDnsServer> {
     let attempts = if listen_addr.ip().is_loopback() {
         1
@@ -260,7 +334,12 @@ pub(crate) async fn bind_mesh_dns(
         )
         .await
         {
-            Ok(server) => return Ok(server),
+            Ok(server) => {
+                return Ok(match forward_policy {
+                    Some(policy) => server.with_forward_policy(policy),
+                    None => server,
+                });
+            }
             Err(err) => {
                 last_err = Some(err);
                 if attempt + 1 < attempts {

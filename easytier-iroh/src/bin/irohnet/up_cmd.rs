@@ -12,11 +12,11 @@ use anyhow::{Context as _, bail, ensure};
 use easytier::instance::factory::NativeInstanceFactory;
 use easytier_core::process_runtime::CoreProcessRuntime;
 use easytier_iroh::{
-    SCHEME, build_external_transport, build_guarded_external_transport,
+    SCHEME, build_guarded_external_transport,
     bundle::BundleStore,
     bundle_sync::BundleRuntime,
     config::NodeConfig,
-    dns::{DnsCatalog, DnsCatalogHandle},
+    dns::{DnsCatalog, DnsCatalogHandle, DnsForwardPolicy},
     endpoint::IrohEndpoint,
     guard::MeshGuard,
     key_store::{DeviceKey, load_or_create_and_lock},
@@ -30,8 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::up_status::{
     HostedBundleIdentity, RunningIdentity, attach_bundle_tunnel_controller, bind_mesh_dns,
-    build_bundle_status_provider, build_static_status_provider, shutdown_all,
-    wait_for_shutdown_signal,
+    build_bundle_status_provider, shutdown_all, start_static_mode, wait_for_shutdown_signal,
 };
 
 pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
@@ -48,6 +47,7 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         identities,
         has_relays,
         dns_allowed_ip,
+        dns_forward_policy,
         effective_dns_tld,
         dns_catalog,
         status_provider,
@@ -78,6 +78,12 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
         }
     }
 
+    if let Some(primary_rt) = runtimes.first() {
+        primary_rt
+            .sync_initial_bounded(std::time::Duration::from_secs(2))
+            .await;
+    }
+
     for id in &identities {
         id.instance
             .start()
@@ -88,8 +94,14 @@ pub async fn cmd_up(config_path: PathBuf) -> anyhow::Result<()> {
     // Bind mesh DNS AFTER instance.start() so binding a local TUN IPv4 succeeds
     // once the TUN interface address is assigned.
     if let (Some(dns_addr), Some(catalog)) = (node_cfg.dns_listen_addr, dns_catalog) {
-        let dns_server =
-            bind_mesh_dns(dns_addr, dns_allowed_ip, effective_dns_tld, catalog.clone()).await?;
+        let dns_server = bind_mesh_dns(
+            dns_addr,
+            dns_allowed_ip,
+            effective_dns_tld,
+            catalog.clone(),
+            Some(dns_forward_policy),
+        )
+        .await?;
         let snap = catalog.load();
         tracing::info!(
             listen = %dns_server.local_addr(),
@@ -158,6 +170,7 @@ async fn start_bundle_mode(
     Vec<RunningIdentity>,
     bool,
     Ipv4Addr,
+    DnsForwardPolicy,
     String,
     Option<DnsCatalogHandle>,
     easytier_iroh::status::StatusProvider,
@@ -226,6 +239,10 @@ async fn start_bundle_mode(
     } else {
         primary_vip
     };
+    let local_vips: Vec<Ipv4Addr> = resolved_list
+        .iter()
+        .map(|r| r.virtual_ipv4.address())
+        .collect();
     let effective_dns_tld = resolved_list
         .first()
         .map(|r| r.dns_tld.clone())
@@ -259,6 +276,7 @@ async fn start_bundle_mode(
             "starting irohnet identity (signed-bundle + mesh guard)"
         );
         let guard = Arc::new(MeshGuard::new(local_id, compiled.clone()));
+        guard.set_pinned_exit_node(resolved.exit_node_id);
         let ep_cfg = node_cfg.to_bundle_endpoint_config(device_key.secret_key().clone(), &resolved);
         let iroh = IrohEndpoint::bind(ep_cfg)
             .await
@@ -268,7 +286,7 @@ async fn start_bundle_mode(
             local_id,
             iroh.clone(),
             store.clone(),
-            guard,
+            guard.clone(),
             registry,
             if idx == 0 { dns_catalog.clone() } else { None },
             sibling_set,
@@ -278,6 +296,7 @@ async fn start_bundle_mode(
         let instance = factory
             .create_with_external_transport(et_config, transport)
             .with_context(|| format!("failed to create EasyTier instance for {local_id}"))?;
+        guard.set_local_easytier_peer_id(instance.peer_id());
         let tunnel_controller = attach_bundle_tunnel_controller(
             node_cfg,
             &resolved,
@@ -307,74 +326,25 @@ async fn start_bundle_mode(
         rt.spawn_background_tasks_with_watcher(bg_cancel.clone(), idx == 0);
     }
 
+    let primary_guard = runtimes.first().map(|rt| rt.guard().clone());
+    let primary_id = all_ids[0];
+    let dns_forward_policy = DnsForwardPolicy {
+        local_id: primary_id,
+        local_vips,
+        outbound_bind_ip: Some(dns_allowed_ip),
+        guard: primary_guard,
+        no_tun: node_cfg.no_tun,
+    };
+
     let status_provider = build_bundle_status_provider(started_at, node_cfg, hosted);
     Ok((
         running,
         has_relays,
         dns_allowed_ip,
+        dns_forward_policy,
         effective_dns_tld,
         dns_catalog,
         status_provider,
         runtimes,
-    ))
-}
-
-#[allow(clippy::type_complexity)]
-async fn start_static_mode(
-    node_cfg: &NodeConfig,
-    factory: &NativeInstanceFactory,
-    started_at: Instant,
-) -> anyhow::Result<(
-    Vec<RunningIdentity>,
-    bool,
-    Ipv4Addr,
-    String,
-    Option<DnsCatalogHandle>,
-    easytier_iroh::status::StatusProvider,
-    Vec<Arc<BundleRuntime>>,
-)> {
-    let device_key = load_or_create_and_lock(&node_cfg.key_path)?;
-    let local_id = device_key.endpoint_id();
-    let virtual_ipv4 = node_cfg
-        .virtual_ipv4
-        .ok_or_else(|| anyhow::anyhow!("virtual_ipv4 missing in validated static config"))?;
-    let dns_catalog = node_cfg.dns_listen_addr.map(|_| {
-        DnsCatalogHandle::new(DnsCatalog::from_entries([(
-            node_cfg.hostname.clone(),
-            virtual_ipv4.address(),
-        )]))
-    });
-    tracing::info!(
-        hostname = %node_cfg.hostname,
-        endpoint_id = %local_id,
-        virtual_ipv4 = %virtual_ipv4,
-        mtu = node_cfg.mtu,
-        relays = node_cfg.relay_urls.len(),
-        peers = node_cfg.peers.len(),
-        "starting irohnet (static config; no signed bundle/guard)"
-    );
-    let has_relays = !node_cfg.relay_urls.is_empty();
-    let iroh = IrohEndpoint::bind(node_cfg.to_endpoint_config(device_key.secret_key().clone())?)
-        .await
-        .context("failed to start iroh endpoint")?;
-    let transport = build_external_transport(&iroh);
-    let et_config = node_cfg.to_easytier_config(local_id)?;
-    let instance = factory
-        .create_with_external_transport(et_config, transport)
-        .context("failed to create EasyTier instance")?;
-    let status_provider = build_static_status_provider(local_id, started_at, node_cfg);
-    Ok((
-        vec![RunningIdentity {
-            local_id,
-            device_key,
-            iroh,
-            instance,
-        }],
-        has_relays,
-        virtual_ipv4.address(),
-        node_cfg.effective_dns_tld(None),
-        dns_catalog,
-        status_provider,
-        Vec::new(),
     ))
 }

@@ -271,3 +271,149 @@ async fn delegated_forwarding_fails_over_across_replicas_and_guards_self_loop() 
 
     cancel.cancel();
 }
+
+#[test]
+fn dns_forward_policy_enforces_mesh_policy_no_tun_and_outbound_vip_binding() {
+    use iroh::SecretKey;
+
+    use crate::{
+        bundle::{
+            BUNDLE_FORMAT_VERSION, BundleDevice, BundlePayload, PolicyProto, PolicyRuleSpec,
+            PolicySpec, PortRange,
+        },
+        guard::MeshGuard,
+        policy::{CompiledPolicy, IpProto},
+    };
+
+    let id_local = SecretKey::generate().public();
+    let id_allowed_peer = SecretKey::generate().public();
+    let id_denied_peer = SecretKey::generate().public();
+    let id_dns = SecretKey::generate().public();
+    let vip_local: Ipv4Addr = "10.77.0.1".parse().unwrap();
+    let vip_allowed: Ipv4Addr = "10.77.0.2".parse().unwrap();
+    let vip_denied: Ipv4Addr = "10.77.0.3".parse().unwrap();
+    let vip_dns: Ipv4Addr = "10.77.0.10".parse().unwrap();
+
+    let payload = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "mesh".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![
+            BundleDevice {
+                name: "local".to_owned(),
+                endpoint_id: id_local,
+                ipv4: vip_local,
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "allowed".to_owned(),
+                endpoint_id: id_allowed_peer,
+                ipv4: vip_allowed,
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "denied".to_owned(),
+                endpoint_id: id_denied_peer,
+                ipv4: vip_denied,
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "dns1".to_owned(),
+                endpoint_id: id_dns,
+                ipv4: vip_dns,
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+        ],
+        policy: PolicySpec {
+            rules: vec![PolicyRuleSpec {
+                src: vec!["device:allowed".to_owned()],
+                dst: vec!["device:dns1".to_owned()],
+                proto: PolicyProto::Udp.into(),
+                ports: vec![PortRange::Range { start: 53, end: 53 }],
+            }],
+        },
+        dns: Default::default(),
+        expires_at: None,
+    };
+    let guard = Arc::new(MeshGuard::new(
+        id_local,
+        Arc::new(CompiledPolicy::compile(&payload).unwrap()),
+    ));
+    let policy = DnsForwardPolicy {
+        local_id: id_local,
+        local_vips: vec![vip_local],
+        outbound_bind_ip: Some(vip_local),
+        guard: Some(guard),
+        no_tun: false,
+    };
+    let upstreams = vec![SocketAddr::new(IpAddr::V4(vip_dns), 53)];
+
+    // Loopback and local TUN IP (Windows NRPT) are allowed.
+    assert_eq!(
+        policy.filter_upstreams("127.0.0.1:50000".parse().unwrap(), &upstreams, IpProto::Udp),
+        upstreams
+    );
+    assert_eq!(
+        policy.filter_upstreams(
+            SocketAddr::new(IpAddr::V4(vip_local), 50001),
+            &upstreams,
+            IpProto::Tcp
+        ),
+        upstreams
+    );
+    // Remote peer permitted for UDP/53 is allowed on UDP but denied on TCP.
+    assert_eq!(
+        policy.filter_upstreams(
+            SocketAddr::new(IpAddr::V4(vip_allowed), 50002),
+            &upstreams,
+            IpProto::Udp
+        ),
+        upstreams
+    );
+    assert!(
+        policy
+            .filter_upstreams(
+                SocketAddr::new(IpAddr::V4(vip_allowed), 50002),
+                &upstreams,
+                IpProto::Tcp
+            )
+            .is_empty()
+    );
+    // Remote peer without policy rule cannot pivot through local DNS forwarder.
+    assert!(
+        policy
+            .filter_upstreams(
+                SocketAddr::new(IpAddr::V4(vip_denied), 50003),
+                &upstreams,
+                IpProto::Udp
+            )
+            .is_empty()
+    );
+    // Outbound socket binds to local TUN VIP for mesh upstreams.
+    assert_eq!(
+        policy.outbound_bind_addr(upstreams[0]),
+        SocketAddr::new(IpAddr::V4(vip_local), 0)
+    );
+    // Under no_tun = true, non-loopback forwarding is refused.
+    let mut no_tun_policy = policy;
+    no_tun_policy.no_tun = true;
+    assert!(
+        no_tun_policy
+            .filter_upstreams("127.0.0.1:50000".parse().unwrap(), &upstreams, IpProto::Udp)
+            .is_empty()
+    );
+}

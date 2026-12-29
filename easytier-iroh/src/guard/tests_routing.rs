@@ -70,6 +70,7 @@ fn enforces_signed_subnet_routes_and_exit_node_grants_fail_closed() {
             ],
         },
         dns: Default::default(),
+        expires_at: None,
     };
     let compiled = Arc::new(CompiledPolicy::compile(&bundle).unwrap());
     let g_client = MeshGuard::new(id_client, compiled.clone());
@@ -296,7 +297,7 @@ fn rejects_control_forwarding_control_flood_ipv4_options_port_zero_and_bad_tcp_f
     );
 
     let now = std::time::Instant::now();
-    let ping_ctrl = wrap_zc(PacketType::Ping, b"p");
+    let ping_ctrl = wrap_zc(PacketType::Ping, b"ping");
     let mut hit_limit = false;
     for _ in 0..600 {
         if g_b.check_packet(id_a, &ping_ctrl, false, now)
@@ -391,6 +392,7 @@ fn blocks_zero_forward_counter_rpc_relay_and_exit_ssrf_to_private_and_cgnat() {
             }],
         },
         dns: Default::default(),
+        expires_at: None,
     };
     let compiled = Arc::new(CompiledPolicy::compile(&payload).unwrap());
     let g_exit = MeshGuard::new(id_router, compiled);
@@ -444,4 +446,146 @@ fn admits_stateful_icmp_frag_needed_for_live_flow_and_blocks_unmatched() {
     let syn = wrap_zc(PacketType::Data, &inner_tcp);
     assert_eq!(g_a.check_egress(id_b, &syn), GuardDecision::Allow);
     assert_eq!(g_a.check_ingress(id_b, &pmtud_pkt), GuardDecision::Allow);
+}
+
+#[test]
+fn enforces_policy_peer_control_gate_short_ping_expiry_exit_pinning_and_peer_id_binding() {
+    let id_client = SecretKey::generate().public();
+    let id_exit_a = SecretKey::generate().public();
+    let id_exit_b = SecretKey::generate().public();
+    let id_isolated = SecretKey::generate().public();
+    let ip_client: Ipv4Addr = "10.77.0.1".parse().unwrap();
+    let ip_wan: Ipv4Addr = "203.0.113.20".parse().unwrap();
+
+    let payload = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 1,
+        network_name: "mesh".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![
+            BundleDevice {
+                name: "client".to_owned(),
+                endpoint_id: id_client,
+                ipv4: ip_client,
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+            BundleDevice {
+                name: "exit-a".to_owned(),
+                endpoint_id: id_exit_a,
+                ipv4: "10.77.0.2".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: true,
+            },
+            BundleDevice {
+                name: "exit-b".to_owned(),
+                endpoint_id: id_exit_b,
+                ipv4: "10.77.0.3".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: true,
+            },
+            BundleDevice {
+                name: "isolated".to_owned(),
+                endpoint_id: id_isolated,
+                ipv4: "10.77.0.4".parse().unwrap(),
+                tags: Vec::new(),
+                direct_addrs: Vec::new(),
+                advertise_routes: Vec::new(),
+                exit_node: false,
+            },
+        ],
+        policy: PolicySpec {
+            rules: vec![PolicyRuleSpec {
+                src: vec!["device:client".to_owned()],
+                dst: vec!["exit".to_owned()],
+                proto: PolicyProto::Tcp.into(),
+                ports: vec![PortRange::Range {
+                    start: 443,
+                    end: 443,
+                }],
+            }],
+        },
+        dns: Default::default(),
+        expires_at: None,
+    };
+    let compiled = Arc::new(CompiledPolicy::compile(&payload).unwrap());
+    let guard = MeshGuard::new(id_client, compiled);
+    guard.set_local_easytier_peer_id(100);
+
+    // Policy-isolated member cannot send control packets.
+    let mut ctrl = wrap_zc(PacketType::RpcReq, b"rpc");
+    ctrl.fill_peer_manager_hdr(300, 100, PacketType::RpcReq as u8);
+    assert_eq!(
+        guard.check_ingress(id_isolated, &ctrl),
+        GuardDecision::Deny(GuardDropReason::PolicyDenied)
+    );
+
+    // Short (<4B) Ping/Pong payloads must fail closed before reaching EasyTier.
+    for short_type in [PacketType::Ping, PacketType::Pong] {
+        let short = wrap_zc(short_type, b"123");
+        assert_eq!(
+            guard.check_ingress(id_exit_a, &short),
+            GuardDecision::Deny(GuardDropReason::MalformedHeader)
+        );
+    }
+
+    // Exit-node pinning blocks hijacking egress exit traffic to another exit_node = true peer.
+    let mut exit_syn = wrap_zc(
+        PacketType::Data,
+        &build_ipv4_tcp(ip_client, ip_wan, 51000, 443, TCP_FLAG_SYN, 0),
+    );
+    exit_syn.fill_peer_manager_hdr(100, 200, PacketType::Data as u8);
+    exit_syn
+        .mut_peer_manager_header()
+        .unwrap()
+        .set_exit_node(true);
+    guard.set_pinned_exit_node(Some(id_exit_a));
+    assert_eq!(
+        guard.check_egress(id_exit_a, &exit_syn),
+        GuardDecision::Allow
+    );
+    assert_eq!(
+        guard.check_egress(id_exit_b, &exit_syn),
+        GuardDecision::Deny(GuardDropReason::PolicyDenied)
+    );
+    guard.set_pinned_exit_node(None);
+    assert_eq!(
+        guard.check_egress(id_exit_a, &exit_syn),
+        GuardDecision::Deny(GuardDropReason::PolicyDenied)
+    );
+
+    // Inbound HandShake binds remote EasyTier peer_id and blocks spoofed from_peer_id or wrong to_peer_id.
+    let mut bad_hs = wrap_zc(PacketType::HandShake, b"hs");
+    bad_hs.fill_peer_manager_hdr(200, 999, PacketType::HandShake as u8);
+    assert_eq!(
+        guard.check_ingress(id_exit_a, &bad_hs),
+        GuardDecision::Deny(GuardDropReason::ForwardedData)
+    );
+    let mut ok_hs = wrap_zc(PacketType::HandShake, b"hs");
+    ok_hs.fill_peer_manager_hdr(200, 0, PacketType::HandShake as u8);
+    assert_eq!(guard.check_ingress(id_exit_a, &ok_hs), GuardDecision::Allow);
+    let mut spoof_rpc = wrap_zc(PacketType::RpcReq, b"rpc");
+    spoof_rpc.fill_peer_manager_hdr(201, 100, PacketType::RpcReq as u8);
+    assert_eq!(
+        guard.check_ingress(id_exit_a, &spoof_rpc),
+        GuardDecision::Deny(GuardDropReason::ForwardedData)
+    );
+
+    // Expired bundle drops data-plane traffic fail-closed.
+    let mut expired_payload = payload;
+    expired_payload.serial = 2;
+    expired_payload.expires_at = Some(1);
+    guard.update_policy(Arc::new(CompiledPolicy::compile(&expired_payload).unwrap()));
+    guard.set_pinned_exit_node(Some(id_exit_a));
+    assert_eq!(
+        guard.check_egress(id_exit_a, &exit_syn),
+        GuardDecision::Deny(GuardDropReason::BundleExpired)
+    );
 }

@@ -1,11 +1,11 @@
 //! Route-scope classification and IPv4 anti-spoofing / SSRF checks for [`MeshGuard`](super::MeshGuard).
 
-use std::net::Ipv4Addr;
+use std::{net::Ipv4Addr, sync::atomic::Ordering};
 
 use easytier_core::packet::PacketType;
 use iroh::EndpointId;
 
-use super::stats::GuardDropReason;
+use super::{MeshGuard, stats::GuardDropReason};
 use crate::policy::CompiledPolicy;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,4 +126,82 @@ pub(super) fn is_allowed_control_type(packet_type: u8) -> bool {
             || x == PacketType::RpcReq as u8
             || x == PacketType::RpcResp as u8
     )
+}
+
+impl MeshGuard {
+    pub(super) fn enforce_zero_forwarding(
+        &self,
+        remote_id: EndpointId,
+        ptype: u8,
+        from_peer_id: u32,
+        to_peer_id: u32,
+        is_egress: bool,
+    ) -> Result<(), GuardDropReason> {
+        if ptype == PacketType::HandShake as u8 {
+            return self.enforce_handshake_binding(remote_id, from_peer_id, to_peer_id, is_egress);
+        }
+        let is_routed_type = ptype == PacketType::Data as u8
+            || ptype == PacketType::RpcReq as u8
+            || ptype == PacketType::RpcResp as u8;
+        if is_routed_type {
+            let local_et_id = self.local_easytier_peer_id.load(Ordering::Acquire);
+            if local_et_id != 0 {
+                if is_egress && from_peer_id != local_et_id {
+                    return Err(GuardDropReason::ForwardedData);
+                }
+                if !is_egress && to_peer_id != local_et_id {
+                    return Err(GuardDropReason::ForwardedData);
+                }
+            }
+            if !is_egress {
+                let bound = self
+                    .remote_easytier_peer_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&remote_id)
+                    .copied();
+                if let Some(expected) = bound
+                    && from_peer_id != expected
+                {
+                    return Err(GuardDropReason::ForwardedData);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn enforce_handshake_binding(
+        &self,
+        remote_id: EndpointId,
+        from_peer_id: u32,
+        to_peer_id: u32,
+        is_egress: bool,
+    ) -> Result<(), GuardDropReason> {
+        if is_egress {
+            if from_peer_id != 0 {
+                let _ = self.local_easytier_peer_id.compare_exchange(
+                    0,
+                    from_peer_id,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            let local_et_id = self.local_easytier_peer_id.load(Ordering::Acquire);
+            if local_et_id != 0 && from_peer_id != local_et_id {
+                return Err(GuardDropReason::ForwardedData);
+            }
+        } else {
+            let local_et_id = self.local_easytier_peer_id.load(Ordering::Acquire);
+            if local_et_id != 0 && to_peer_id != 0 && to_peer_id != local_et_id {
+                return Err(GuardDropReason::ForwardedData);
+            }
+            if from_peer_id != 0 {
+                self.remote_easytier_peer_ids
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(remote_id, from_peer_id);
+            }
+        }
+        Ok(())
+    }
 }

@@ -22,8 +22,10 @@ gethostname.workspace = true
 hmac.workspace = true
 iroh = { version = "=1.7.0", default-features = false, features = ["fast-apple-datapath", "tls-ring-ml-kem", "unstable-custom-transports"] }
 iroh-mdns-address-lookup = "0.6.1"
+noq = { version = "=1.7.0", default-features = false, features = ["rustls-ring"] }
 qrcodegen = "1.8"
 rand.workspace = true
+rustls = { version = "0.23", default-features = false }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true

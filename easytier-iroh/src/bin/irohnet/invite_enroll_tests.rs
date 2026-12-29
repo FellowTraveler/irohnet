@@ -32,6 +32,7 @@ async fn concurrent_enrollments_serialize_serials_and_ips_with_file_lock() {
         }],
         policy: PolicySpec::default(),
         dns: Default::default(),
+        expires_at: None,
     };
     let bundle_path = dir.path().join("bundle.toml");
     let bundle_out = dir.path().join("bundle.signed");
@@ -185,6 +186,7 @@ async fn invite_rejects_joiner_hostname_inside_delegated_dns_zone() {
                 port: 53,
             }],
         },
+        expires_at: None,
     };
     let bundle_path = dir.path().join("bundle.toml");
     let bundle_out = dir.path().join("bundle.signed");

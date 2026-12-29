@@ -320,6 +320,7 @@ mod tests {
             }],
             policy: Default::default(),
             dns: Default::default(),
+            expires_at: None,
         }
     }
 

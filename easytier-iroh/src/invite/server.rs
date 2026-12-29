@@ -9,7 +9,11 @@ use iroh::{
 };
 use rand::RngCore as _;
 
-use crate::{ENROLL_ALPN, endpoint::validate_relay_auth_token};
+use crate::{
+    ENROLL_ALPN,
+    admission::{CODE_PQ_REQUIRED, is_pq_hybrid_handshake},
+    endpoint::validate_relay_auth_token,
+};
 
 pub use super::wire::{ApprovalDecision, EnrolledDevice, InviteServerConfig, PendingJoin};
 use super::{
@@ -241,6 +245,11 @@ impl InviteServer {
             };
 
             let remote_id = conn.remote_id();
+            if !is_pq_hybrid_handshake(&conn) {
+                tracing::warn!(peer = %remote_id.fmt_short(), "rejecting invite peer without X25519MLKEM768 key exchange");
+                conn.close(CODE_PQ_REQUIRED, b"post-quantum key exchange required");
+                continue;
+            }
             tracing::info!(peer = %remote_id.fmt_short(), "joining device connected");
             let step_timeout =
                 Duration::from_secs(expires_at.saturating_sub(now_unix_secs()).max(1))

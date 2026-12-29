@@ -10,6 +10,7 @@ use iroh::{
 
 use crate::{
     ENROLL_ALPN,
+    admission::{CODE_PQ_REQUIRED, is_pq_hybrid_handshake},
     bundle::{SignedBundle, validate_device_name},
     dns::validate_dns_tld,
     hex,
@@ -110,6 +111,10 @@ pub async fn join_with_invite_psk(
         .await
         .context("timed out connecting to inviter")?
         .context("failed to connect to inviter endpoint")?;
+        if !is_pq_hybrid_handshake(&conn) {
+            conn.close(CODE_PQ_REQUIRED, b"post-quantum key exchange required");
+            bail!("inviter did not negotiate X25519MLKEM768 post-quantum key exchange");
+        }
 
         let (mut send, mut recv) = tokio::time::timeout(ENROLL_STEP_TIMEOUT, conn.open_bi())
             .await

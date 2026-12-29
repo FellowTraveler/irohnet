@@ -81,6 +81,10 @@ pub struct BundlePayload {
     pub policy: PolicySpec,
     #[serde(default, skip_serializing_if = "DnsConfig::is_empty")]
     pub dns: DnsConfig,
+    /// Optional Unix timestamp (seconds since epoch) after which data-plane
+    /// traffic fails closed until a newer non-expired signed bundle is synced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
 }
 
 impl BundlePayload {
@@ -99,6 +103,9 @@ impl BundlePayload {
             self.version
         );
         ensure!(self.serial >= 1, "bundle serial must be >= 1");
+        if let Some(exp) = self.expires_at {
+            ensure!(exp >= 1, "bundle expires_at must be >= 1 when set");
+        }
         ensure!(
             !self.network_name.trim().is_empty(),
             "bundle network_name must not be empty"

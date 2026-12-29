@@ -32,6 +32,7 @@ fn test_bundle(id_a: EndpointId, id_b: EndpointId, rules: Vec<PolicyRuleSpec>) -
         ],
         policy: PolicySpec { rules },
         dns: Default::default(),
+        expires_at: None,
     }
 }
 
@@ -223,6 +224,7 @@ fn policy_peers_scopes_direct_subnet_and_exit_neighbors_bidirectionally() {
             ],
         },
         dns: Default::default(),
+        expires_at: None,
     };
 
     let policy = CompiledPolicy::compile(&payload).unwrap();

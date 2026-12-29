@@ -66,7 +66,7 @@ impl ConnectionRegistry {
         {
             let mut map = self.conns.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(ref allowlist) = self.allowlist
-                && !allowlist.is_allowed(&remote)
+                && !allowlist.is_peer_allowed(&remote)
             {
                 drop(map);
                 conn.close(CODE_PEER_REVOKED, REASON_PEER_REVOKED);

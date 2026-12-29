@@ -21,6 +21,7 @@ pub enum GuardDropReason {
     LocalMulticastEgress,
     PolicyDenied,
     ControlRateLimited,
+    BundleExpired,
 }
 
 /// Decision returned by [`MeshGuard`](super::MeshGuard) for a single packet.
@@ -48,6 +49,7 @@ pub struct GuardStats {
     pub local_multicast_egress: AtomicU64,
     pub policy_denied: AtomicU64,
     pub control_rate_limited: AtomicU64,
+    pub bundle_expired: AtomicU64,
     pub dropped_ingress: AtomicU64,
     pub dropped_egress: AtomicU64,
 }
@@ -68,6 +70,7 @@ impl GuardStats {
             GuardDropReason::LocalMulticastEgress => &self.local_multicast_egress,
             GuardDropReason::PolicyDenied => &self.policy_denied,
             GuardDropReason::ControlRateLimited => &self.control_rate_limited,
+            GuardDropReason::BundleExpired => &self.bundle_expired,
         };
         counter.fetch_add(1, Ordering::Relaxed);
         if is_egress {
@@ -91,13 +94,14 @@ impl GuardStats {
             + self.local_multicast_egress.load(Ordering::Relaxed)
             + self.policy_denied.load(Ordering::Relaxed)
             + self.control_rate_limited.load(Ordering::Relaxed)
+            + self.bundle_expired.load(Ordering::Relaxed)
     }
 }
 
 /// Per-peer token bucket limiting control-plane packet rate (`HandShake`/`Ping`/`Pong`/`Rpc*`)
 /// so a compromised peer cannot flood EasyTier's internal control/RPC queues.
-const CONTROL_RATE_PER_SEC: f64 = 250.0;
-const CONTROL_BURST: f64 = 500.0;
+const CONTROL_RATE_PER_SEC: f64 = 40.0;
+const CONTROL_BURST: f64 = 80.0;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct ControlBucket {

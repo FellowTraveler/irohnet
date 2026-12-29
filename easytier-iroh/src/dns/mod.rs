@@ -28,6 +28,7 @@ use tokio_util::sync::CancellationToken;
 
 pub use self::{
     catalog::{CompiledDelegation, DnsCatalog, DnsCatalogHandle, validate_dns_tld},
+    forward::DnsForwardPolicy,
     handler::handle_dns_query,
 };
 use self::{
@@ -51,6 +52,7 @@ pub struct MeshDnsServer {
     local_addr: SocketAddr,
     tld: String,
     catalog: DnsCatalogHandle,
+    forward_policy: Option<DnsForwardPolicy>,
 }
 
 impl MeshDnsServer {
@@ -85,7 +87,14 @@ impl MeshDnsServer {
             local_addr,
             tld,
             catalog,
+            forward_policy: None,
         })
+    }
+
+    /// Attaches a policy and outbound-binding guard for delegated zone forwarding.
+    pub fn with_forward_policy(mut self, policy: DnsForwardPolicy) -> Self {
+        self.forward_policy = Some(policy);
+        self
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -103,6 +112,7 @@ impl MeshDnsServer {
             self.local_addr,
             self.tld.clone(),
             self.catalog.clone(),
+            self.forward_policy.clone(),
             cancel.clone(),
         );
         spawn_tcp_loop(
@@ -110,6 +120,7 @@ impl MeshDnsServer {
             self.local_addr,
             self.tld,
             self.catalog,
+            self.forward_policy,
             cancel,
         );
     }
@@ -149,6 +160,7 @@ fn spawn_udp_loop(
     local_addr: SocketAddr,
     tld: String,
     catalog: DnsCatalogHandle,
+    forward_policy: Option<DnsForwardPolicy>,
     cancel: CancellationToken,
 ) {
     let forward_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FORWARD_TASKS));
@@ -191,6 +203,7 @@ fn spawn_udp_loop(
                         servfail_reply,
                         local_addr,
                         peer,
+                        forward_policy.clone(),
                     )
                     .await;
                 }
@@ -199,6 +212,7 @@ fn spawn_udp_loop(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_udp_forward(
     socket: &Arc<UdpSocket>,
     forward_sem: &Arc<Semaphore>,
@@ -207,6 +221,7 @@ async fn dispatch_udp_forward(
     servfail_reply: Vec<u8>,
     local_addr: SocketAddr,
     peer: SocketAddr,
+    forward_policy: Option<DnsForwardPolicy>,
 ) {
     let Ok(permit) = forward_sem.clone().try_acquire_owned() else {
         let _ = socket.send_to(&servfail_reply, peer).await;
@@ -215,9 +230,15 @@ async fn dispatch_udp_forward(
     let sock = Arc::clone(socket);
     tokio::spawn(async move {
         let _permit = permit;
-        let reply = forward_udp(&packet, &upstreams, local_addr)
-            .await
-            .unwrap_or(servfail_reply);
+        let reply = forward_udp(
+            &packet,
+            &upstreams,
+            local_addr,
+            peer,
+            forward_policy.as_ref(),
+        )
+        .await
+        .unwrap_or(servfail_reply);
         let _ = sock.send_to(&reply, peer).await;
     });
 }
@@ -227,16 +248,17 @@ fn spawn_tcp_loop(
     local_addr: SocketAddr,
     tld: String,
     catalog: DnsCatalogHandle,
+    forward_policy: Option<DnsForwardPolicy>,
     cancel: CancellationToken,
 ) {
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
     tokio::spawn(async move {
         loop {
-            let stream = tokio::select! {
+            let (stream, peer) = tokio::select! {
                 biased;
                 () = cancel.cancelled() => break,
                 res = listener.accept() => match res {
-                    Ok((stream, _peer)) => stream,
+                    Ok(pair) => pair,
                     Err(err) => {
                         tracing::debug!(%err, "mesh DNS TCP accept error");
                         tokio::select! {
@@ -254,11 +276,20 @@ fn spawn_tcp_loop(
             };
             let tld_clone = tld.clone();
             let catalog_clone = catalog.clone();
+            let policy_clone = forward_policy.clone();
             let cancel_clone = cancel.clone();
             tokio::spawn(async move {
                 let _permit = permit;
-                serve_tcp_connection(stream, local_addr, tld_clone, catalog_clone, cancel_clone)
-                    .await;
+                serve_tcp_connection(
+                    stream,
+                    peer,
+                    local_addr,
+                    tld_clone,
+                    catalog_clone,
+                    policy_clone,
+                    cancel_clone,
+                )
+                .await;
             });
         }
     });

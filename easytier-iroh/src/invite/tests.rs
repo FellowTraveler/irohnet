@@ -35,6 +35,7 @@ fn sample_payload() -> BundlePayload {
         ],
         policy: PolicySpec::default(),
         dns: Default::default(),
+        expires_at: None,
     }
 }
 
@@ -247,6 +248,7 @@ fn node_config_defaults_dns_tld_to_bundle_network_name() {
         }],
         policy: PolicySpec::default(),
         dns: Default::default(),
+        expires_at: None,
     };
     let signed = crate::bundle::SignedBundle::sign(&payload, &admin).unwrap();
 
