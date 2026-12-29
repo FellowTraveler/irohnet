@@ -7,13 +7,8 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (SemVer, e.g. 0.1.0; must match easytier-iroh/Cargo.toml)"
+        description: "Dry-run version (SemVer, e.g. 0.1.5; must match easytier-iroh/Cargo.toml; never publishes)"
         type: string
-        required: true
-      publish:
-        description: "Publish GitHub Release (leave false for a build & RPM verification dry run)"
-        type: boolean
-        default: false
         required: true
 
 permissions:
@@ -30,7 +25,7 @@ jobs:
       version: ${{ steps.ver.outputs.version }}
       tag: ${{ steps.ver.outputs.tag }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Verify release version matches easytier-iroh/Cargo.toml
         id: ver
         run: |
@@ -53,10 +48,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Ensure rustfmt and clippy components
         run: rustup component add rustfmt clippy
-      - uses: Swatinem/rust-cache@v2
       - name: Format, clippy & test (easytier-iroh)
         run: |
           cargo fmt -p easytier-iroh -- --check
@@ -84,7 +78,7 @@ jobs:
             cross: true
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Linux build dependencies
         run: |
           sudo apt-get update
@@ -95,11 +89,10 @@ jobs:
           else
             sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
           fi
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Add cross Rust target (${{ matrix.target }})
         if: matrix.cross
         run: rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
       - name: Build release binary (${{ matrix.target }})
         env:
           CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER: powerpc64le-linux-gnu-gcc
@@ -119,7 +112,7 @@ jobs:
           fi
       - name: Set up QEMU for ppc64le RPM build & verification
         if: matrix.cross
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: ppc64le
       - name: Package Linux tarball
@@ -142,6 +135,7 @@ jobs:
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
+          FEDORA44="fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e"
           PLATFORM_ARGS=()
           if [[ "${{ matrix.cross }}" == "true" ]]; then
             PLATFORM_ARGS=(--platform "linux/${{ matrix.arch }}")
@@ -151,7 +145,7 @@ jobs:
             -e IROHNET_BIN=/work/target/irohnet-release-bin \
             -e IROHNET_VERSION="$VERSION" \
             -e OUT_DIR=/work/dist \
-            fedora:44 bash -euo pipefail -c '
+            "$FEDORA44" bash -euo pipefail -c '
               dnf install -y --setopt=install_weak_deps=False rpm-build systemd-rpm-macros
               /work/deploy/linux/rpm/build-rpm.sh
             '
@@ -159,13 +153,15 @@ jobs:
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
+          FEDORA44="fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e"
+          FEDORA45="fedora:45@sha256:a7d72ba2745b100a3351087472e5ee7b2450af7cf331e7673007e3817612839c"
           PLATFORM_ARGS=()
           if [[ "${{ matrix.cross }}" == "true" ]]; then
             PLATFORM_ARGS=(--platform "linux/${{ matrix.arch }}")
           fi
-          for fc in 44 45; do
-            echo "=== Testing RPM install on fedora:${fc} (${{ matrix.arch }}) ==="
-            docker run --rm "${PLATFORM_ARGS[@]}" -v "$PWD/dist:/dist:ro" "fedora:${fc}" bash -euo pipefail -c '
+          for img in "$FEDORA44" "$FEDORA45"; do
+            echo "=== Testing RPM install on ${img} (${{ matrix.arch }}) ==="
+            docker run --rm "${PLATFORM_ARGS[@]}" -v "$PWD/dist:/dist:ro" "$img" bash -euo pipefail -c '
               dnf install -y /dist/irohnet-*.rpm
               test -x /usr/bin/irohnet
               test -L /usr/bin/meshctl
@@ -179,7 +175,7 @@ jobs:
               stat -c "%a %U:%G" /var/lib/irohnet | grep -q "^750 irohnet:irohnet$"
             '
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-linux-${{ matrix.arch }}
           path: dist/*
@@ -195,13 +191,12 @@ jobs:
           - x86_64-apple-darwin
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install protoc
         run: brew install protobuf
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Add Rust target (${{ matrix.target }})
         run: rustup target add ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
       - name: Build release binary (${{ matrix.target }})
         run: |
           cargo build --locked --release --target ${{ matrix.target }} -p easytier-iroh --bin irohnet
@@ -234,22 +229,21 @@ jobs:
           if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
             ./scripts/test-macos-installer.sh "dist/irohnet-${VERSION}-${TARGET}.pkg"
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-macos-${{ matrix.target }}
           path: dist/*
 
   build-windows:
-    name: Windows (x86_64-pc-windows-msvc)
+    name: Windows build (x86_64-pc-windows-msvc)
     needs: validate-version
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install protoc
         shell: pwsh
         run: choco install protoc -y --no-progress
-      - uses: dtolnay/rust-toolchain@1.95
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Build release binary (windows-x86_64)
         shell: pwsh
         run: cargo build --locked --release -p easytier-iroh --bin irohnet
@@ -270,6 +264,36 @@ jobs:
               exit 1
             }
           }
+      - name: Stage unsigned Windows payload
+        shell: pwsh
+        run: |
+          $stage = "unsigned-win"
+          New-Item -ItemType Directory -Force -Path "$stage\deploy\windows" | Out-Null
+          Copy-Item "target\release\irohnet.exe" "$stage\irohnet.exe"
+          Copy-Item "easytier\third_party\x86_64\wintun.dll" "$stage\wintun.dll"
+          Copy-Item "deploy\windows\install-windows.ps1" "$stage\deploy\windows\"
+          Copy-Item "deploy\windows\uninstall-windows.ps1" "$stage\deploy\windows\"
+          Copy-Item "deploy\windows\trust-signing-cert.ps1" "$stage\deploy\windows\"
+          Copy-Item "deploy\windows\irohnet-codesign-root.cer" "$stage\deploy\windows\"
+          Copy-Item "deploy\windows\irohnet-codesign.cer" "$stage\deploy\windows\"
+          Copy-Item "LICENSE", "README.md", "docs\WINDOWS.md" "$stage\"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: unsigned-windows-x86_64
+          path: unsigned-win/**
+
+  sign-windows:
+    name: Windows Authenticode sign & E2E verify
+    needs:
+      - validate-version
+      - build-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: unsigned-windows-x86_64
+          path: unsigned-win
       - name: Sign Windows release files (Authenticode)
         id: codesign
         shell: pwsh
@@ -279,10 +303,10 @@ jobs:
         run: |
           $signedDir = Join-Path $env:RUNNER_TEMP "win-signed"
           New-Item -ItemType Directory -Force -Path $signedDir | Out-Null
-          Copy-Item "target\release\irohnet.exe" "$signedDir\irohnet.exe"
-          Copy-Item "deploy\windows\install-windows.ps1" "$signedDir\install-windows.ps1"
-          Copy-Item "deploy\windows\uninstall-windows.ps1" "$signedDir\uninstall-windows.ps1"
-          Copy-Item "deploy\windows\trust-signing-cert.ps1" "$signedDir\trust-signing-cert.ps1"
+          Copy-Item "unsigned-win\irohnet.exe" "$signedDir\irohnet.exe"
+          Copy-Item "unsigned-win\deploy\windows\install-windows.ps1" "$signedDir\install-windows.ps1"
+          Copy-Item "unsigned-win\deploy\windows\uninstall-windows.ps1" "$signedDir\uninstall-windows.ps1"
+          Copy-Item "unsigned-win\deploy\windows\trust-signing-cert.ps1" "$signedDir\trust-signing-cert.ps1"
 
           if (-not ($env:WINDOWS_CODESIGN_PFX_B64 -and $env:WINDOWS_CODESIGN_PFX_PASSWORD)) {
             "enabled=false" >> $env:GITHUB_OUTPUT
@@ -327,6 +351,7 @@ jobs:
             "-ExecutionPolicy", "Bypass",
             "-File", "scripts\test-windows-installer.ps1",
             "-BinaryPath", (Join-Path $signedDir "irohnet.exe"),
+            "-WintunDll", "unsigned-win\wintun.dll",
             "-InstallScript", (Join-Path $signedDir "install-windows.ps1"),
             "-UninstallScript", (Join-Path $signedDir "uninstall-windows.ps1"),
             "-TrustScript", (Join-Path $signedDir "trust-signing-cert.ps1")
@@ -350,12 +375,12 @@ jobs:
           Copy-Item "$signedDir\install-windows.ps1" "$stage\deploy\windows\"
           Copy-Item "$signedDir\uninstall-windows.ps1" "$stage\deploy\windows\"
           Copy-Item "$signedDir\trust-signing-cert.ps1" "$stage\deploy\windows\"
-          Copy-Item "deploy\windows\irohnet-codesign-root.cer" "$stage\deploy\windows\"
-          Copy-Item "deploy\windows\irohnet-codesign.cer" "$stage\deploy\windows\"
-          Copy-Item "easytier\third_party\x86_64\wintun.dll" "$stage\"
-          Copy-Item "LICENSE", "README.md", "docs\WINDOWS.md" "$stage\"
+          Copy-Item "unsigned-win\deploy\windows\irohnet-codesign-root.cer" "$stage\deploy\windows\"
+          Copy-Item "unsigned-win\deploy\windows\irohnet-codesign.cer" "$stage\deploy\windows\"
+          Copy-Item "unsigned-win\wintun.dll" "$stage\"
+          Copy-Item "unsigned-win\LICENSE", "unsigned-win\README.md", "unsigned-win\WINDOWS.md" "$stage\"
           Compress-Archive -Path $stage -DestinationPath "dist\irohnet-$($env:VERSION)-$target.zip" -Force
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: release-windows-x86_64
           path: dist/*
@@ -366,15 +391,18 @@ jobs:
       - validate-version
       - build-linux-and-rpm
       - build-macos
-      - build-windows
-    if: github.event_name == 'push' || inputs.publish == true
+      - sign-windows
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/irohnet-v')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: release-*
           path: release-assets
           merge-multiple: true
       - name: Generate SHA256SUMS.txt
@@ -382,14 +410,28 @@ jobs:
           cd release-assets
           sha256sum * > SHA256SUMS.txt
           cat SHA256SUMS.txt
-      - name: Create or update GitHub Release
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: release-assets/*
+      - name: Create GitHub Release (refuse overwrite)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.validate-version.outputs.tag }}
           VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "error: GitHub Release '$TAG' already exists; refusing to overwrite published assets" >&2
+            exit 1
+          fi
           NOTES=$(cat <<EOF
           ## irohnet ${VERSION}
+
+          ### Verify release integrity
+          \`\`\`sh
+          sha256sum -c SHA256SUMS.txt --ignore-missing
+          gh attestation verify <asset-file> --repo ${GITHUB_REPOSITORY}
+          \`\`\`
 
           ### One-step Fedora 44 / 45 RPM install & upgrade
           \`\`\`sh
@@ -413,14 +455,10 @@ jobs:
           Installs \`/usr/local/bin/irohnet\` (\`/usr/local/bin/meshctl\`), \`/Library/LaunchDaemons/com.irohnet.daemon.plist\`, and \`/etc/irohnet/node.toml.example\` (restarting the daemon automatically on upgrades).
 
           ### Windows (\`x86_64-pc-windows-msvc\`)
-          Download \`irohnet-${VERSION}-x86_64-pc-windows-msvc.zip\` (includes Authenticode-signed \`irohnet.exe\` and PowerShell scripts, WHQL-signed \`wintun.dll\`, and \`deploy\\windows\\trust-signing-cert.ps1\` to trust the \`irohnet\` code-signing CA). See \`docs/WINDOWS.md\`.
+          Download \`irohnet-${VERSION}-x86_64-pc-windows-msvc.zip\` (includes Authenticode-signed \`irohnet.exe\` and PowerShell scripts, WHQL-signed \`wintun.dll\`, and \`deploy\\windows\\trust-signing-cert.ps1\` to trust the \`irohnet\` code-signing CA strictly for Code Signing). See \`docs/WINDOWS.md\`.
           EOF
           )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" release-assets/* --clobber
-          else
-            gh release create "$TAG" release-assets/* \
-              --title "irohnet ${VERSION}" \
-              --notes "$NOTES" \
-              --generate-notes
-          fi
+          gh release create "$TAG" release-assets/* \
+            --title "irohnet ${VERSION}" \
+            --notes "$NOTES" \
+            --generate-notes

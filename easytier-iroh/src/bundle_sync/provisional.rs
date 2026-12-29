@@ -253,7 +253,8 @@ impl BundleRuntime {
         let peer_bytes = match recv_res {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(err)) => {
-                tracing::debug!(remote = %remote.fmt_short(), %err, "provisional peer failed to send signed bundle");
+                let clean = crate::sanitize_remote_text(&err.to_string(), 256);
+                tracing::debug!(remote = %remote.fmt_short(), err = %clean, "provisional peer failed to send signed bundle");
                 self.provisional.record_failure(remote, Instant::now());
                 conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
                 return;

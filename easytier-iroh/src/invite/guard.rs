@@ -14,19 +14,8 @@ const PEER_COOLDOWN: Duration = Duration::from_secs(30);
 const MAX_COOLDOWN_PEERS: usize = 256;
 const MAX_TRACKED_REJECTED_PEERS: usize = 256;
 
-/// Sanitizes untrusted remote text (hostnames, close reasons, rejection messages)
-/// by stripping control characters / ANSI escapes and capping length.
 pub(super) fn sanitize_remote_text(raw: &str, max_len: usize) -> String {
-    let mut out = String::with_capacity(raw.len().min(max_len));
-    for ch in raw.chars() {
-        if out.len() >= max_len {
-            break;
-        }
-        if !ch.is_control() {
-            out.push(ch);
-        }
-    }
-    out.trim().to_owned()
+    crate::sanitize_remote_text(raw, max_len)
 }
 
 /// Tracks per-peer probe cooldowns, global valid-token PSK strike limits,
@@ -182,7 +171,8 @@ pub(super) async fn accept_and_auth_joiner(
     let conn = match tokio::time::timeout(hs_timeout, incoming).await {
         Ok(Ok(conn)) => conn,
         Ok(Err(err)) => {
-            tracing::warn!(error = %err, "incoming invite QUIC handshake failed (continuing)");
+            let clean = sanitize_remote_text(&err.to_string(), 256);
+            tracing::warn!(error = %clean, "incoming invite QUIC handshake failed (continuing)");
             return AuthConnOutcome::Continue;
         }
         Err(_) => {
@@ -209,7 +199,8 @@ pub(super) async fn accept_and_auth_joiner(
     let (mut send, mut recv) = match tokio::time::timeout(step_timeout, conn.accept_bi()).await {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => {
-            tracing::warn!(peer = %remote_id.fmt_short(), error = %err, "failed to accept enroll stream");
+            let clean = sanitize_remote_text(&err.to_string(), 256);
+            tracing::warn!(peer = %remote_id.fmt_short(), error = %clean, "failed to accept enroll stream");
             conn.close(CODE_ENROLL_ERROR.into(), b"stream error");
             return AuthConnOutcome::Continue;
         }
@@ -229,7 +220,8 @@ pub(super) async fn accept_and_auth_joiner(
     {
         Ok(Ok(req)) => req,
         Ok(Err(err)) => {
-            tracing::warn!(peer = %remote_id.fmt_short(), error = %err, "malformed enroll request");
+            let clean = sanitize_remote_text(&err.to_string(), 256);
+            tracing::warn!(peer = %remote_id.fmt_short(), error = %clean, "malformed enroll request");
             state.record_peer_probe(remote_id, Instant::now());
             send_rejection(
                 &mut send,

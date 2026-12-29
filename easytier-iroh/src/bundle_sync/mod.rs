@@ -348,7 +348,8 @@ impl BundleRuntime {
         match res {
             Ok((send_res, recv_res)) => {
                 if let Err(err) = send_res {
-                    tracing::debug!(remote = %remote.fmt_short(), %err, "failed sending bundle on incoming sync");
+                    let clean = crate::sanitize_remote_text(&err.to_string(), 256);
+                    tracing::debug!(remote = %remote.fmt_short(), err = %clean, "failed sending bundle on incoming sync");
                 }
                 match recv_res {
                     Ok(peer_bytes) => {
@@ -356,7 +357,8 @@ impl BundleRuntime {
                         self.ingest_peer_bundle_async(remote, peer_bytes).await;
                     }
                     Err(err) => {
-                        tracing::debug!(remote = %remote.fmt_short(), %err, "failed reading bundle on incoming sync");
+                        let clean = crate::sanitize_remote_text(&err.to_string(), 256);
+                        tracing::debug!(remote = %remote.fmt_short(), err = %clean, "failed reading bundle on incoming sync");
                     }
                 }
             }

@@ -227,7 +227,8 @@ async fn accept_loop(
                 timed = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => match timed {
                     Ok(Ok(conn)) => conn,
                     Ok(Err(err)) => {
-                        tracing::debug!(%err, "ignoring failed or rejected incoming iroh connection");
+                        let clean = crate::sanitize_remote_text(&err.to_string(), 256);
+                        tracing::debug!(err = %clean, "ignoring failed or rejected incoming iroh connection");
                         return;
                     }
                     Err(_) => {

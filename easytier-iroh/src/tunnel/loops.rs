@@ -75,7 +75,8 @@ pub(super) async fn writer_loop(
                     | SendDatagramError::UnsupportedByPeer,
                 ) => {}
                 Err(SendDatagramError::ConnectionLost(err)) => {
-                    tracing::debug!(remote = %remote.fmt_short(), %err, "iroh connection lost on datagram send");
+                    let clean = crate::sanitize_remote_text(&err.to_string(), 256);
+                    tracing::debug!(remote = %remote.fmt_short(), err = %clean, "iroh connection lost on datagram send");
                     cancel.cancel();
                     break;
                 }
@@ -138,7 +139,8 @@ pub(super) async fn fallback_writer_loop(
                         fallback_stream.insert(stream)
                     }
                     Ok(Err(err)) => {
-                        tracing::debug!(remote = %remote.fmt_short(), %err, "failed to open iroh fallback stream");
+                        let clean = crate::sanitize_remote_text(&err.to_string(), 256);
+                        tracing::debug!(remote = %remote.fmt_short(), err = %clean, "failed to open iroh fallback stream");
                         cancel.cancel();
                         conn.close(CODE_NORMAL_CLOSE, b"fallback open failed");
                         break;
@@ -161,7 +163,8 @@ pub(super) async fn fallback_writer_loop(
         match write_res {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
-                tracing::debug!(remote = %remote.fmt_short(), %err, "iroh fallback stream write failed");
+                let clean = crate::sanitize_remote_text(&err.to_string(), 256);
+                tracing::debug!(remote = %remote.fmt_short(), err = %clean, "iroh fallback stream write failed");
                 cancel.cancel();
                 conn.close(CODE_NORMAL_CLOSE, b"fallback write failed");
                 break;
@@ -216,7 +219,9 @@ pub(super) async fn datagram_reader_loop(
             Err(err) => {
                 if !cancel.is_cancelled() {
                     cancel.cancel();
-                    let _ = recv_tx.try_send(Err(TunnelError::IOError(std::io::Error::other(err))));
+                    let clean = crate::sanitize_remote_text(&err.to_string(), 256);
+                    let _ =
+                        recv_tx.try_send(Err(TunnelError::IOError(std::io::Error::other(clean))));
                 }
                 break;
             }
@@ -268,14 +273,15 @@ pub(super) async fn stream_reader_loop(
                 }
                 Ok(None) => break,
                 Err(FrameError::Io(io_err)) => {
+                    let clean_io = crate::sanitize_io_error(&io_err);
                     tracing::debug!(
                         remote = %remote.fmt_short(),
-                        %io_err,
+                        io_err = %clean_io,
                         "iroh fallback stream closed"
                     );
                     if !cancel.is_cancelled() {
                         cancel.cancel();
-                        let _ = recv_tx.try_send(Err(TunnelError::IOError(io_err)));
+                        let _ = recv_tx.try_send(Err(TunnelError::IOError(clean_io)));
                     }
                     return;
                 }

@@ -2,11 +2,14 @@
 """Scoped RustSec vulnerability gate for the `easytier-iroh` crate.
 
 Cross-references `cargo audit --json` against `cargo tree -p easytier-iroh`
-so advisories in unused upstream EasyTier workspace crates (`easytier-gui`,
-`easytier-web`, `easytier-uptime`) do not mask real CVEs in `irohnet`.
+across every supported target (plus `--target all` for host-gated build
+dependencies) so advisories in unused upstream EasyTier workspace crates
+(`easytier-gui`, `easytier-web`, `easytier-uptime`) do not mask real CVEs in
+`irohnet`.
 
-Exits non-zero if ANY vulnerability outside `UPSTREAM_BLOCKED_ADVISORIES`
-appears in `easytier-iroh`'s compiled dependency graph.
+Exits non-zero if ANY vulnerability outside the version-pinned
+`UPSTREAM_BLOCKED_ADVISORIES` map appears in `easytier-iroh`'s compiled or
+build dependency graph.
 """
 
 from __future__ import annotations
@@ -17,31 +20,33 @@ import subprocess
 import sys
 
 # Documented upstream-blocked advisories in `easytier-iroh`'s transitive graph.
+# Each entry pins an exact version prefix so regressions in iroh's newer copies
+# (`hickory-proto 0.26.*`, `curve25519-dalek 5.*`) are NEVER waived.
 # Remove entries as upstream EasyTier upgrades `hickory-*` (0.26.2+) and
 # `x25519-dalek` / `curve25519-dalek` (5.1.0+).
-UPSTREAM_BLOCKED_ADVISORIES: dict[tuple[str, str], str] = {
+UPSTREAM_BLOCKED_ADVISORIES: dict[tuple[str, str], tuple[str, str]] = {
     # Pulled in by upstream `easytier 2.7.2`'s Magic DNS (`hickory-server 0.25.2`).
     # `irohnet` disables EasyTier Magic DNS (`accept_dns = false`) and uses our
-    # zero-dependency loopback `dns.rs` responder instead.
-    ("RUSTSEC-2026-0118", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0119", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0487", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0489", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0490", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0491", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0504", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0505", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0511", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0512", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0530", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0531", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0532", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0549", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0550", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
-    ("RUSTSEC-2026-0551", "hickory-proto"): "upstream easytier Magic DNS disabled in irohnet",
+    # zero-dependency loopback `dns` responder instead.
+    ("RUSTSEC-2026-0118", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0119", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0487", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0489", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0490", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0491", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0504", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0505", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0511", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0512", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0530", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0531", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0532", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0549", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0550", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
+    ("RUSTSEC-2026-0551", "hickory-proto"): ("0.25.", "upstream easytier Magic DNS disabled in irohnet"),
     # Pulled in by upstream `easytier`'s `x25519-dalek 2.0.1` (AVX-512 backend).
     # `irohnet`'s own iroh 1.7.0 / ed25519-dalek 3.0.0 crypto runs on patched 5.1.0.
-    ("RUSTSEC-2026-0620", "curve25519-dalek"): "upstream easytier x25519-dalek 2.0; irohnet uses 5.1.0",
+    ("RUSTSEC-2026-0620", "curve25519-dalek"): ("4.", "upstream easytier x25519-dalek 2.0; irohnet uses 5.1.0"),
 }
 
 
@@ -50,6 +55,11 @@ SUPPORTED_TARGETS: tuple[str, ...] = (
     "x86_64-apple-darwin",
     "aarch64-unknown-linux-gnu",
     "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+    "powerpc64le-unknown-linux-gnu",
+    # `all` captures platform-gated build-dependencies (e.g. Windows build.rs crates)
+    # even when CI runs this audit on Linux.
+    "all",
 )
 
 
@@ -104,12 +114,9 @@ def main() -> int:
         if pkg not in iroh_pkgs:
             outside.append(v)
             continue
-        key = (adv_id, pkg[0])
-        # Never waive curve25519-dalek >=5.0.0 if a future advisory regresses iroh's copy.
-        if key in UPSTREAM_BLOCKED_ADVISORIES and not (
-            pkg[0] == "curve25519-dalek" and pkg[1].startswith("5.")
-        ):
-            documented.append((v, UPSTREAM_BLOCKED_ADVISORIES[key]))
+        waiver = UPSTREAM_BLOCKED_ADVISORIES.get((adv_id, pkg[0]))
+        if waiver is not None and pkg[1].startswith(waiver[0]):
+            documented.append((v, waiver[1]))
         else:
             unexpected.append(v)
 
@@ -141,6 +148,19 @@ def main() -> int:
         for v, reason in documented:
             lines.append(
                 f"| `{v['advisory']['id']}` | `{v['package']['name']}` | `{v['package']['version']}` | {reason} |"
+            )
+        lines.append("")
+        lines.append("</details>")
+        lines.append("")
+
+    if outside:
+        lines.append("<details><summary>Advisories outside easytier-iroh dependency graph</summary>")
+        lines.append("")
+        lines.append("| Advisory | Crate | Version | Title |")
+        lines.append("|---|---|---|---|")
+        for v in outside:
+            lines.append(
+                f"| `{v['advisory']['id']}` | `{v['package']['name']}` | `{v['package']['version']}` | {v['advisory']['title']} |"
             )
         lines.append("")
         lines.append("</details>")

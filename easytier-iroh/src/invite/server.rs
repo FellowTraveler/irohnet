@@ -268,7 +268,8 @@ impl InviteServer {
                 )
                 .await
                 {
-                    tracing::warn!(peer = %remote_id.fmt_short(), %err, "bundle re-delivery failed");
+                    let clean = super::guard::sanitize_remote_text(&err.to_string(), 256);
+                    tracing::warn!(peer = %remote_id.fmt_short(), err = %clean, "bundle re-delivery failed");
                 }
                 continue;
             }

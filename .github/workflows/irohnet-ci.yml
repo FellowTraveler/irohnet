@@ -6,7 +6,7 @@ on:
   pull_request:
     branches: [main]
   schedule:
-    # Weekly dependency and security audit sweep (Mondays 06:00 UTC).
+    # Weekly dependency, security audit, and fuzz smoke sweep (Mondays 06:00 UTC).
     - cron: "0 6 * * 1"
 
 permissions:
@@ -24,15 +24,15 @@ jobs:
     name: Linux fmt, clippy & test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install Linux build dependencies (mold, protoc)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Ensure rustfmt and clippy components
         run: rustup component add rustfmt clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Check formatting (easytier-iroh)
         run: cargo fmt -p easytier-iroh -- --check
       - name: Clippy (easytier-iroh)
@@ -68,17 +68,17 @@ jobs:
     name: Linux ppc64le cross-compile & Fedora RPM
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install ppc64le cross-compile dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross \
             protobuf-compiler libprotobuf-dev
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Add ppc64le Linux target
         run: rustup target add powerpc64le-unknown-linux-gnu
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary (powerpc64le-unknown-linux-gnu)
         env:
           CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER: powerpc64le-linux-gnu-gcc
@@ -89,11 +89,12 @@ jobs:
           powerpc64le-linux-gnu-strip target/powerpc64le-unknown-linux-gnu/release/irohnet
           file target/powerpc64le-unknown-linux-gnu/release/irohnet | grep -qi "64-bit LSB.*PowerPC"
       - name: Set up QEMU for ppc64le RPM verification
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
         with:
           platforms: ppc64le
       - name: Build and verify Fedora 44 ppc64le RPM
         run: |
+          FEDORA44="fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e"
           VERSION=$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' easytier-iroh/Cargo.toml)
           mkdir -p dist
           docker run --rm --platform linux/ppc64le \
@@ -101,12 +102,12 @@ jobs:
             -e IROHNET_BIN=/work/target/powerpc64le-unknown-linux-gnu/release/irohnet \
             -e IROHNET_VERSION="$VERSION" \
             -e OUT_DIR=/work/dist \
-            fedora:44 bash -euo pipefail -c '
+            "$FEDORA44" bash -euo pipefail -c '
               dnf install -y --setopt=install_weak_deps=False rpm-build systemd-rpm-macros
               /work/deploy/linux/rpm/build-rpm.sh
             '
           ls -la "dist/irohnet-${VERSION}-1.ppc64le.rpm"
-          docker run --rm --platform linux/ppc64le -v "$PWD/dist:/dist:ro" fedora:44 bash -euo pipefail -c '
+          docker run --rm --platform linux/ppc64le -v "$PWD/dist:/dist:ro" "$FEDORA44" bash -euo pipefail -c '
             dnf install -y /dist/irohnet-*.ppc64le.rpm
             /usr/bin/irohnet --version | grep -q "'"$VERSION"'"
             /usr/bin/meshctl --version | grep -q "'"$VERSION"'"
@@ -116,11 +117,11 @@ jobs:
     name: macOS arm64 build & test
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install protoc
         run: brew install protobuf
-      - uses: dtolnay/rust-toolchain@1.95
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Test (easytier-iroh)
         run: cargo test --locked -p easytier-iroh
       - name: Build release binary (arm64)
@@ -140,13 +141,13 @@ jobs:
     name: macOS x86_64 cross-compile
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install protoc
         run: brew install protobuf
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Add x86_64 macOS target
         run: rustup target add x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release binary (x86_64-apple-darwin)
         run: cargo build --locked --release --target x86_64-apple-darwin -p easytier-iroh --bin irohnet
 
@@ -154,14 +155,14 @@ jobs:
     name: Windows x86_64 clippy, test & release build
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install protoc
         shell: pwsh
         run: choco install protoc -y --no-progress
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Ensure clippy component
         run: rustup component add clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy (easytier-iroh)
         run: cargo clippy --locked -p easytier-iroh --all-targets --no-deps -- -D warnings
       - name: Test (easytier-iroh)
@@ -196,6 +197,13 @@ jobs:
               exit 1
             }
           }
+      - name: Verify trust-signing-cert.ps1 hash pinning & Code Signing EKU restriction
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File deploy\windows\trust-signing-cert.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          powershell -ExecutionPolicy Bypass -File deploy\windows\trust-signing-cert.ps1 -Remove
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify Windows installer, join, SYSTEM task & uninstall E2E
         shell: pwsh
         run: powershell -ExecutionPolicy Bypass -File scripts\test-windows-installer.ps1
@@ -204,13 +212,34 @@ jobs:
     name: Dependency policy & advisory audit
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.95
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@79536f047a033aa558f358128a1e991ee36b3583 # 1.95
       - name: Enforce cargo-deny bans & sources
-        uses: EmbarkStudios/cargo-deny-action@v2
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2
         with:
           command: check bans sources
       - name: Install cargo-audit
-        uses: taiki-e/install-action@cargo-audit
+        uses: taiki-e/install-action@3ed169ab7b00a47ce55e09fb7bbed0fb9990dade # cargo-audit
       - name: Scoped RustSec advisory gate (easytier-iroh)
         run: python3 scripts/audit-irohnet.py
+
+  fuzz-smoke:
+    name: Weekly fuzz target smoke sweep
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Install Linux build dependencies (mold, protoc)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
+      - name: Install nightly Rust toolchain & cargo-fuzz
+        run: |
+          rustup toolchain install nightly --profile minimal
+          cargo +nightly install --locked cargo-fuzz
+      - name: Run 15s smoke sweep across all fuzz targets
+        run: |
+          for target in framing bundle policy dns invite conntrack packet_parse; do
+            echo "=== Fuzzing $target (15s) ==="
+            cargo +nightly fuzz run "$target" -- -max_total_time=15
+          done

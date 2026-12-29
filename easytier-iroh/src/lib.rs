@@ -47,6 +47,28 @@ pub const BUNDLE_ALPN: &[u8] = b"irohnet/bundle/1";
 /// ALPN negotiated for one-time device enrollment (`irohnet invite` / `irohnet join`).
 pub const ENROLL_ALPN: &[u8] = b"irohnet/enroll/1";
 
+/// Strips C0/C1 control characters (including CR, LF, ESC, and 8-bit CSI) and
+/// caps byte length on untrusted remote peer text (hostnames, QUIC close reasons,
+/// rejection messages, and remote-triggered QUIC I/O error strings) before logging.
+pub(crate) fn sanitize_remote_text(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
+    for ch in raw.chars() {
+        if out.len() + ch.len_utf8() > max_len {
+            break;
+        }
+        if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
+}
+
+/// Sanitizes an [`std::io::Error`] whose message may contain remote-controlled
+/// QUIC `ConnectionClose` / `ApplicationClose` reason bytes while preserving its [`std::io::ErrorKind`].
+pub(crate) fn sanitize_io_error(err: &std::io::Error) -> std::io::Error {
+    std::io::Error::new(err.kind(), sanitize_remote_text(&err.to_string(), 256))
+}
+
 /// Builds the [`NativeExternalTransport`] that wires an [`endpoint::IrohEndpoint`]
 /// into EasyTier's `NativeInstanceFactory::with_external_transport`, with an
 /// `AllowedTunnelTypes::new(["iroh"])` admission gate (design decision D6).
@@ -170,5 +192,23 @@ mod tests {
                 "expected error for URL {raw}"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_remote_text_strips_c0_c1_controls_and_caps_utf8_bytes() {
+        let raw = " peer\r\n\x1b[31m\u{009b}2Jfake-log\x00 ";
+        assert_eq!(sanitize_remote_text(raw, 64), "peer[31m2Jfake-log");
+        // Multi-byte UTF-8 boundary cap must not panic or exceed max_len bytes.
+        let capped = sanitize_remote_text("héllo-wörld", 5);
+        assert!(capped.len() <= 5);
+        assert_eq!(capped, "héll");
+
+        let io_err = std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "closed: \x1b[2J\u{009b}31m\nspoof",
+        );
+        let clean = sanitize_io_error(&io_err);
+        assert_eq!(clean.kind(), std::io::ErrorKind::ConnectionReset);
+        assert_eq!(clean.to_string(), "closed: [2J31mspoof");
     }
 }
