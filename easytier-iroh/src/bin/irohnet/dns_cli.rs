@@ -96,11 +96,23 @@ pub fn run_dns_command(cmd: DnsCommand) -> Result<()> {
             println!("# Uninstall on macOS:");
             println!("sudo rm -f {resolver_path}");
             println!();
-            println!("# Linux (systemd-resolved per-link split-DNS — does NOT alter global DNS):");
-            println!("# Replace <tun> with the irohnet TUN interface name (e.g. tun0):");
+            println!(
+                "# Linux (systemd-resolved 258+ — interface-independent dns-delegate drop-in):"
+            );
+            println!("sudo mkdir -p /etc/systemd/dns-delegate.d");
+            println!(
+                "printf '[Delegate]\\nDNS={}:{}\\nDomains=~{tld}\\n' | sudo tee /etc/systemd/dns-delegate.d/irohnet-{tld}.dns-delegate >/dev/null",
+                addr.ip(),
+                addr.port()
+            );
+            println!("sudo systemctl reload-or-restart systemd-resolved");
+            println!("resolvectl query <device>.{tld}");
+            println!();
+            println!(
+                "# Linux (older systemd < 258 fallback — per-link on the irohnet TUN interface):"
+            );
             println!("sudo resolvectl dns <tun> {}:{}", addr.ip(), addr.port());
             println!("sudo resolvectl domain <tun> '~{tld}'");
-            println!("resolvectl query <device>.{tld}");
             println!();
             println!(
                 "# Windows (PowerShell as Administrator — NRPT split-DNS uses port 53 on your local TUN IP):"
