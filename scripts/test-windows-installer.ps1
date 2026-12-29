@@ -202,6 +202,8 @@ ports = ["*"]
     }
     $ErrorActionPreference = $prevEap
     if (-not $statusOk) {
+        Write-Host "--- last status output ---"
+        Write-Host $statusOut
         Write-Host "--- irohnet.log ---"
         if (Test-Path "$dataDir\irohnet.log") { Get-Content "$dataDir\irohnet.log" -Tail 80 }
         throw "SYSTEM Scheduled Task failed to come up and answer status:`n$statusOut"

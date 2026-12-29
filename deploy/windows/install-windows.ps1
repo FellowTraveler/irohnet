@@ -93,16 +93,47 @@ if ($WintunDll -ne "") {
     throw "wintun.dll not found beside irohnet.exe or in $InstallDir (pass -WintunDll <path-to-amd64-wintun.dll>)"
 }
 
-# Take ownership and recursively restrict C:\ProgramData\irohnet (without following
-# symlinks/junctions via /L) so pre-created files cannot hijack the SYSTEM service.
-& icacls $DataDir /setowner "*S-1-5-32-544" /T /L /C | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "icacls failed to set ownership on $DataDir (exit $LASTEXITCODE)"
+# Take ownership and restrict C:\ProgramData\irohnet and all existing children
+# (without following symlinks/junctions) so pre-created files cannot hijack the SYSTEM service.
+# (OI)(CI) inheritance flags apply only to directories; files receive (F) directly.
+function Protect-IrohnetTree {
+    param([string]$RootPath)
+    $queue = [System.Collections.Generic.Queue[string]]::new()
+    $queue.Enqueue($RootPath)
+    while ($queue.Count -gt 0) {
+        $dirPath = $queue.Dequeue()
+        $dirItem = Get-Item -LiteralPath $dirPath -Force
+        if (($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to use symlink/junction reparse point: $dirPath"
+        }
+        & icacls $dirPath /setowner "*S-1-5-32-544" /L | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls failed to set ownership on $dirPath (exit $LASTEXITCODE)"
+        }
+        & icacls $dirPath /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" /L | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            throw "icacls failed to set ACLs on $dirPath (exit $LASTEXITCODE)"
+        }
+        foreach ($child in (Get-ChildItem -LiteralPath $dirPath -Force)) {
+            if (($child.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing to use symlink/junction reparse point: $($child.FullName)"
+            }
+            if ($child.PSIsContainer) {
+                $queue.Enqueue($child.FullName)
+            } else {
+                & icacls $child.FullName /setowner "*S-1-5-32-544" /L | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    throw "icacls failed to set ownership on $($child.FullName) (exit $LASTEXITCODE)"
+                }
+                & icacls $child.FullName /inheritance:r /grant:r "*S-1-5-18:(F)" "*S-1-5-32-544:(F)" /L | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                    throw "icacls failed to set ACLs on $($child.FullName) (exit $LASTEXITCODE)"
+                }
+            }
+        }
+    }
 }
-& icacls $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" /T /L | Out-Null
-if ($LASTEXITCODE -ne 0) {
-    throw "icacls failed to set ACLs on $DataDir (exit $LASTEXITCODE)"
-}
+Protect-IrohnetTree -RootPath $DataDir
 
 # Add InstallDir to system PATH if not already present.
 $machinePath = [Environment]::GetEnvironmentVariable("Path", "Machine")
