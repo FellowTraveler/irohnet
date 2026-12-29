@@ -564,7 +564,7 @@ fn resolve_with_bundle_scopes_easytier_dial_peers_to_policy_while_keeping_full_g
             rules: vec![PolicyRuleSpec {
                 src: vec!["device:node-a".to_owned()],
                 dst: vec!["device:node-b".to_owned()],
-                proto: PolicyProto::Tcp,
+                proto: PolicyProto::Tcp.into(),
                 ports: vec![PortRange::Range { start: 22, end: 22 }],
             }],
         },

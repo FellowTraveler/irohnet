@@ -132,13 +132,7 @@ devices = ["ipa1.austin"]
 [[policy.rules]]
 src = ["tag:members"]
 dst = ["tag:ipa"]
-proto = "udp"
-ports = [53]
-
-[[policy.rules]]
-src = ["tag:members"]
-dst = ["tag:ipa"]
-proto = "tcp"
+proto = ["tcp", "udp"]
 ports = [53]
 ```
 

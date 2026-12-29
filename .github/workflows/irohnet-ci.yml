@@ -64,6 +64,54 @@ jobs:
             scripts/test-macos-installer.sh
           python3 -m py_compile scripts/audit-irohnet.py
 
+  linux-ppc64le-cross:
+    name: Linux ppc64le cross-compile & Fedora RPM
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install ppc64le cross-compile dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross \
+            protobuf-compiler libprotobuf-dev
+      - uses: dtolnay/rust-toolchain@1.95
+      - name: Add ppc64le Linux target
+        run: rustup target add powerpc64le-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary (powerpc64le-unknown-linux-gnu)
+        env:
+          CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER: powerpc64le-linux-gnu-gcc
+          CC_powerpc64le_unknown_linux_gnu: powerpc64le-linux-gnu-gcc
+          AR_powerpc64le_unknown_linux_gnu: powerpc64le-linux-gnu-ar
+        run: |
+          cargo build --locked --release --target powerpc64le-unknown-linux-gnu -p easytier-iroh --bin irohnet
+          powerpc64le-linux-gnu-strip target/powerpc64le-unknown-linux-gnu/release/irohnet
+          file target/powerpc64le-unknown-linux-gnu/release/irohnet | grep -qi "64-bit LSB.*PowerPC"
+      - name: Set up QEMU for ppc64le RPM verification
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: ppc64le
+      - name: Build and verify Fedora 44 ppc64le RPM
+        run: |
+          VERSION=$(awk -F'"' '/^version[[:space:]]*=/ {print $2; exit}' easytier-iroh/Cargo.toml)
+          mkdir -p dist
+          docker run --rm --platform linux/ppc64le \
+            -v "$PWD:/work" \
+            -e IROHNET_BIN=/work/target/powerpc64le-unknown-linux-gnu/release/irohnet \
+            -e IROHNET_VERSION="$VERSION" \
+            -e OUT_DIR=/work/dist \
+            fedora:44 bash -euo pipefail -c '
+              dnf install -y --setopt=install_weak_deps=False rpm-build systemd-rpm-macros
+              /work/deploy/linux/rpm/build-rpm.sh
+            '
+          ls -la "dist/irohnet-${VERSION}-1.ppc64le.rpm"
+          docker run --rm --platform linux/ppc64le -v "$PWD/dist:/dist:ro" fedora:44 bash -euo pipefail -c '
+            dnf install -y /dist/irohnet-*.ppc64le.rpm
+            /usr/bin/irohnet --version | grep -q "'"$VERSION"'"
+            /usr/bin/meshctl --version | grep -q "'"$VERSION"'"
+          '
+
   macos-arm64:
     name: macOS arm64 build & test
     runs-on: macos-15

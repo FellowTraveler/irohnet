@@ -5,13 +5,71 @@ use cidr::Ipv4Cidr;
 use serde::{Deserialize, Serialize};
 
 /// Protocol selector in a policy rule.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PolicyProto {
     Tcp,
     Udp,
     Icmp,
     Any,
+}
+
+/// One or more protocol selectors in a policy rule (`"tcp"` or `["tcp", "udp"]`).
+///
+/// Single-element lists serialize as a plain string (`proto = "tcp"`) so
+/// bundles that do not use array `proto` remain byte-compatible with older nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PolicyProtos(Vec<PolicyProto>);
+
+impl PolicyProtos {
+    pub fn single(proto: PolicyProto) -> Self {
+        Self(vec![proto])
+    }
+
+    pub fn from_vec(protos: Vec<PolicyProto>) -> Self {
+        Self(protos)
+    }
+
+    pub fn as_slice(&self) -> &[PolicyProto] {
+        &self.0
+    }
+}
+
+impl From<PolicyProto> for PolicyProtos {
+    fn from(proto: PolicyProto) -> Self {
+        Self::single(proto)
+    }
+}
+
+impl From<Vec<PolicyProto>> for PolicyProtos {
+    fn from(protos: Vec<PolicyProto>) -> Self {
+        Self(protos)
+    }
+}
+
+impl Serialize for PolicyProtos {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let [single] = self.0.as_slice() {
+            single.serialize(serializer)
+        } else {
+            self.0.serialize(serializer)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PolicyProtos {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum RawProtos {
+            One(PolicyProto),
+            Many(Vec<PolicyProto>),
+        }
+        match RawProtos::deserialize(deserializer)? {
+            RawProtos::One(p) => Ok(Self(vec![p])),
+            RawProtos::Many(v) => Ok(Self(v)),
+        }
+    }
 }
 
 /// Port match specification inside a policy rule (`"*"`, `22`, `"22"`, `"8000-8080"`).
@@ -92,7 +150,7 @@ impl<'de> Deserialize<'de> for PortRange {
 pub struct PolicyRuleSpec {
     pub src: Vec<String>,
     pub dst: Vec<String>,
-    pub proto: PolicyProto,
+    pub proto: PolicyProtos,
     #[serde(default)]
     pub ports: Vec<PortRange>,
 }
@@ -117,23 +175,44 @@ pub(crate) fn validate_policy_spec(policy: &PolicySpec) -> anyhow::Result<()> {
             validate_dst_selector(sel)
                 .with_context(|| format!("invalid dst selector in rule #{idx}"))?;
         }
-        match rule.proto {
+        validate_rule_protos(idx, rule.proto.as_slice(), &rule.ports)?;
+    }
+    Ok(())
+}
+
+fn validate_rule_protos(
+    idx: usize,
+    protos: &[PolicyProto],
+    ports: &[PortRange],
+) -> anyhow::Result<()> {
+    ensure!(!protos.is_empty(), "policy rule #{idx} has empty proto");
+    for (i, &proto) in protos.iter().enumerate() {
+        ensure!(
+            !protos[..i].contains(&proto),
+            "policy rule #{idx} lists duplicate proto {proto:?}"
+        );
+        if protos.len() > 1 {
+            ensure!(
+                proto != PolicyProto::Any,
+                "policy rule #{idx} cannot combine \"any\" with other protocols in proto array"
+            );
+        }
+        match proto {
             PolicyProto::Tcp | PolicyProto::Udp => {
                 ensure!(
-                    !rule.ports.is_empty(),
-                    "policy rule #{idx} ({:?}) must specify at least one port or \"*\"",
-                    rule.proto
+                    !ports.is_empty(),
+                    "policy rule #{idx} ({proto:?}) must specify at least one port or \"*\""
                 );
             }
             PolicyProto::Icmp => {
                 ensure!(
-                    rule.ports.is_empty(),
+                    ports.is_empty(),
                     "policy rule #{idx} (icmp) must not specify ports"
                 );
             }
             PolicyProto::Any => {
                 ensure!(
-                    rule.ports.is_empty() || rule.ports == [PortRange::Any],
+                    ports.is_empty() || ports == [PortRange::Any],
                     "policy rule #{idx} (any) cannot restrict specific ports; use tcp/udp rules"
                 );
             }

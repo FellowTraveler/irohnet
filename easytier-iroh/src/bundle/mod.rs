@@ -31,7 +31,7 @@ pub use self::dns_spec::{
 };
 pub(crate) use self::policy_spec::validate_policy_spec;
 pub use self::policy_spec::{
-    PolicyProto, PolicyRuleSpec, PolicySpec, PortRange, validate_device_name,
+    PolicyProto, PolicyProtos, PolicyRuleSpec, PolicySpec, PortRange, validate_device_name,
 };
 pub use crate::bundle_store::{ApplyOutcome, BundleStore};
 

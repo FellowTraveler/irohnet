@@ -35,7 +35,7 @@ fn sample_payload(serial: u64, id_a: EndpointId, id_b: EndpointId) -> BundlePayl
                 PolicyRuleSpec {
                     src: vec!["tag:workstations".to_owned()],
                     dst: vec!["device:mac-intel".to_owned()],
-                    proto: PolicyProto::Tcp,
+                    proto: PolicyProto::Tcp.into(),
                     ports: vec![
                         PortRange::Range { start: 22, end: 22 },
                         PortRange::Range {
@@ -47,7 +47,7 @@ fn sample_payload(serial: u64, id_a: EndpointId, id_b: EndpointId) -> BundlePayl
                 PolicyRuleSpec {
                     src: vec!["*".to_owned()],
                     dst: vec!["*".to_owned()],
-                    proto: PolicyProto::Icmp,
+                    proto: PolicyProto::Icmp.into(),
                     ports: Vec::new(),
                 },
             ],
@@ -155,7 +155,7 @@ fn rejects_oversized_and_invalid_payloads() {
     valid_routes.policy.rules.push(PolicyRuleSpec {
         src: vec!["device:mac-arm".to_owned()],
         dst: vec!["cidr:192.168.50.0/24".to_owned(), "exit".to_owned()],
-        proto: PolicyProto::Any,
+        proto: PolicyProto::Any.into(),
         ports: Vec::new(),
     });
     assert!(valid_routes.validate().is_ok());

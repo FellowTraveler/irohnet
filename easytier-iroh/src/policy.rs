@@ -38,7 +38,7 @@ struct CompiledRule {
     dst_devices: HashSet<EndpointId>,
     dst_cidrs: Vec<Ipv4Cidr>,
     dst_exit: bool,
-    proto: PolicyProto,
+    protos: Vec<PolicyProto>,
     ports: Vec<PortRange>,
 }
 
@@ -96,7 +96,7 @@ impl CompiledPolicy {
                 dst_devices,
                 dst_cidrs,
                 dst_exit,
-                proto: rule.proto,
+                protos: rule.proto.as_slice().to_vec(),
                 ports: rule.ports.clone(),
             });
         }
@@ -304,17 +304,14 @@ fn resolve_dst_selectors(
 }
 
 fn proto_and_port_match(rule: &CompiledRule, proto: IpProto, dst_port: Option<u16>) -> bool {
-    match (rule.proto, proto) {
+    rule.protos.iter().any(|&allowed| match (allowed, proto) {
         (PolicyProto::Any, _) => true,
         (PolicyProto::Icmp, IpProto::Icmp) => true,
         (PolicyProto::Tcp, IpProto::Tcp) | (PolicyProto::Udp, IpProto::Udp) => {
-            let Some(port) = dst_port else {
-                return false;
-            };
-            rule.ports.iter().any(|range| range.matches(port))
+            dst_port.is_some_and(|port| rule.ports.iter().any(|range| range.matches(port)))
         }
         _ => false,
-    }
+    })
 }
 
 #[cfg(test)]

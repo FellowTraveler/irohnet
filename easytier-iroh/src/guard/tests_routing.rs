@@ -55,13 +55,13 @@ fn enforces_signed_subnet_routes_and_exit_node_grants_fail_closed() {
                 PolicyRuleSpec {
                     src: vec!["device:client".to_owned()],
                     dst: vec!["cidr:198.51.100.0/24".to_owned()],
-                    proto: PolicyProto::Tcp,
+                    proto: PolicyProto::Tcp.into(),
                     ports: vec![PortRange::Range { start: 80, end: 80 }],
                 },
                 PolicyRuleSpec {
                     src: vec!["device:client".to_owned()],
                     dst: vec!["exit".to_owned()],
-                    proto: PolicyProto::Tcp,
+                    proto: PolicyProto::Tcp.into(),
                     ports: vec![PortRange::Range {
                         start: 443,
                         end: 443,
@@ -386,7 +386,7 @@ fn blocks_zero_forward_counter_rpc_relay_and_exit_ssrf_to_private_and_cgnat() {
             rules: vec![PolicyRuleSpec {
                 src: vec!["tag:clients".to_owned()],
                 dst: vec!["exit".to_owned()],
-                proto: PolicyProto::Tcp,
+                proto: PolicyProto::Tcp.into(),
                 ports: vec![PortRange::Any],
             }],
         },

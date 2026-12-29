@@ -284,7 +284,7 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
                 rules: vec![PolicyRuleSpec {
                     src: vec!["*".to_owned()],
                     dst: vec!["*".to_owned()],
-                    proto: PolicyProto::Icmp,
+                    proto: PolicyProto::Icmp.into(),
                     ports: Vec::new(),
                 }],
             },
@@ -683,7 +683,7 @@ async fn cohosted_multi_key_identities_share_factory_and_propagate_bundles() {
                 rules: vec![PolicyRuleSpec {
                     src: vec!["*".to_owned()],
                     dst: vec!["*".to_owned()],
-                    proto: PolicyProto::Icmp,
+                    proto: PolicyProto::Icmp.into(),
                     ports: Vec::new(),
                 }],
             },
@@ -903,14 +903,14 @@ async fn policy_scoped_peering_and_dynamic_bundle_reload() {
         let mut rules = vec![PolicyRuleSpec {
             src: vec!["device:node-a".to_owned()],
             dst: vec!["device:node-b".to_owned()],
-            proto: PolicyProto::Icmp,
+            proto: PolicyProto::Icmp.into(),
             ports: Vec::new(),
         }];
         if allow_c {
             rules.push(PolicyRuleSpec {
                 src: vec!["device:node-a".to_owned()],
                 dst: vec!["device:node-c".to_owned()],
-                proto: PolicyProto::Icmp,
+                proto: PolicyProto::Icmp.into(),
                 ports: Vec::new(),
             });
         }
@@ -1232,7 +1232,7 @@ async fn lazy_tunnel_dials_on_first_packet_replays_burst_and_reaps_idle() {
             rules: vec![PolicyRuleSpec {
                 src: vec!["device:lazy-a".to_owned()],
                 dst: vec!["device:lazy-b".to_owned()],
-                proto: PolicyProto::Icmp,
+                proto: PolicyProto::Icmp.into(),
                 ports: Vec::new(),
             }],
         },
@@ -1481,7 +1481,7 @@ async fn newly_invited_peer_self_bootstraps_via_provisional_bundle_and_forgers_a
                 rules: vec![PolicyRuleSpec {
                     src: vec!["*".to_owned()],
                     dst: vec!["*".to_owned()],
-                    proto: PolicyProto::Icmp,
+                    proto: PolicyProto::Icmp.into(),
                     ports: Vec::new(),
                 }],
             },

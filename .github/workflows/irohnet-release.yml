@@ -73,23 +73,55 @@ jobs:
           - arch: x86_64
             target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
+            cross: false
           - arch: aarch64
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
+            cross: false
+          - arch: ppc64le
+            target: powerpc64le-unknown-linux-gnu
+            runner: ubuntu-24.04
+            cross: true
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux build dependencies (mold, protoc)
+      - name: Install Linux build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            sudo apt-get install -y --no-install-recommends \
+              gcc-powerpc64le-linux-gnu libc6-dev-ppc64el-cross \
+              protobuf-compiler libprotobuf-dev
+          else
+            sudo apt-get install -y --no-install-recommends mold protobuf-compiler libprotobuf-dev
+          fi
       - uses: dtolnay/rust-toolchain@1.95
+      - name: Add cross Rust target (${{ matrix.target }})
+        if: matrix.cross
+        run: rustup target add ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary (${{ matrix.target }})
+        env:
+          CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER: powerpc64le-linux-gnu-gcc
+          CC_powerpc64le_unknown_linux_gnu: powerpc64le-linux-gnu-gcc
+          AR_powerpc64le_unknown_linux_gnu: powerpc64le-linux-gnu-ar
         run: |
-          cargo build --locked --release -p easytier-iroh --bin irohnet
-          strip target/release/irohnet
-          ./target/release/irohnet --version
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            cargo build --locked --release --target ${{ matrix.target }} -p easytier-iroh --bin irohnet
+            powerpc64le-linux-gnu-strip "target/${{ matrix.target }}/release/irohnet"
+            cp "target/${{ matrix.target }}/release/irohnet" target/irohnet-release-bin
+            file target/irohnet-release-bin | grep -qi "64-bit LSB.*PowerPC"
+          else
+            cargo build --locked --release -p easytier-iroh --bin irohnet
+            strip target/release/irohnet
+            ./target/release/irohnet --version
+            cp target/release/irohnet target/irohnet-release-bin
+          fi
+      - name: Set up QEMU for ppc64le RPM build & verification
+        if: matrix.cross
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: ppc64le
       - name: Package Linux tarball
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
@@ -99,7 +131,7 @@ jobs:
           STAGE=$(mktemp -d)
           PKG_DIR="$STAGE/irohnet-${VERSION}-${TARGET}"
           mkdir -p "$PKG_DIR/deploy/linux"
-          cp target/release/irohnet "$PKG_DIR/"
+          cp target/irohnet-release-bin "$PKG_DIR/irohnet"
           cp LICENSE README.md docs/OPERATIONS.md "$PKG_DIR/"
           cp deploy/linux/irohnet.service deploy/linux/irohnet@.service \
              deploy/linux/install-linux.sh deploy/linux/uninstall-linux.sh \
@@ -110,9 +142,13 @@ jobs:
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
-          docker run --rm \
+          PLATFORM_ARGS=()
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            PLATFORM_ARGS=(--platform "linux/${{ matrix.arch }}")
+          fi
+          docker run --rm "${PLATFORM_ARGS[@]}" \
             -v "$PWD:/work" \
-            -e IROHNET_BIN=/work/target/release/irohnet \
+            -e IROHNET_BIN=/work/target/irohnet-release-bin \
             -e IROHNET_VERSION="$VERSION" \
             -e OUT_DIR=/work/dist \
             fedora:44 bash -euo pipefail -c '
@@ -123,9 +159,13 @@ jobs:
         env:
           VERSION: ${{ needs.validate-version.outputs.version }}
         run: |
+          PLATFORM_ARGS=()
+          if [[ "${{ matrix.cross }}" == "true" ]]; then
+            PLATFORM_ARGS=(--platform "linux/${{ matrix.arch }}")
+          fi
           for fc in 44 45; do
             echo "=== Testing RPM install on fedora:${fc} (${{ matrix.arch }}) ==="
-            docker run --rm -v "$PWD/dist:/dist:ro" "fedora:${fc}" bash -euo pipefail -c '
+            docker run --rm "${PLATFORM_ARGS[@]}" -v "$PWD/dist:/dist:ro" "fedora:${fc}" bash -euo pipefail -c '
               dnf install -y /dist/irohnet-*.rpm
               test -x /usr/bin/irohnet
               test -L /usr/bin/meshctl

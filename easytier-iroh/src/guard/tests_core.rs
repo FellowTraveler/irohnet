@@ -111,13 +111,13 @@ pub(super) fn make_pair_guards() -> (EndpointId, EndpointId, MeshGuard, MeshGuar
                 PolicyRuleSpec {
                     src: vec!["device:a".to_owned()],
                     dst: vec!["device:b".to_owned()],
-                    proto: PolicyProto::Tcp,
+                    proto: PolicyProto::Tcp.into(),
                     ports: vec![PortRange::Range { start: 22, end: 22 }],
                 },
                 PolicyRuleSpec {
                     src: vec!["device:a".to_owned()],
                     dst: vec!["device:b".to_owned()],
-                    proto: PolicyProto::Icmp,
+                    proto: PolicyProto::Icmp.into(),
                     ports: Vec::new(),
                 },
             ],

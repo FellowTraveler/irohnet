@@ -54,7 +54,7 @@ pub fn sign_bundle(
             rules: vec![PolicyRuleSpec {
                 src: vec!["tag:member".to_owned()],
                 dst: vec!["tag:member".to_owned()],
-                proto: PolicyProto::Any,
+                proto: PolicyProto::Any.into(),
                 ports: vec![PortRange::Any],
             }],
         },

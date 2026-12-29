@@ -58,7 +58,7 @@ fn evaluates_device_tag_port_ranges_and_directionality() {
             PolicyRuleSpec {
                 src: vec!["tag:admin".to_owned()],
                 dst: vec!["device:intel".to_owned()],
-                proto: PolicyProto::Tcp,
+                proto: PolicyProto::Tcp.into(),
                 ports: vec![
                     PortRange::Range { start: 22, end: 22 },
                     PortRange::Range {
@@ -70,7 +70,7 @@ fn evaluates_device_tag_port_ranges_and_directionality() {
             PolicyRuleSpec {
                 src: vec!["*".to_owned()],
                 dst: vec!["*".to_owned()],
-                proto: PolicyProto::Icmp,
+                proto: PolicyProto::Icmp.into(),
                 ports: Vec::new(),
             },
         ],
@@ -103,13 +103,13 @@ fn evaluates_cidr_and_exit_route_selectors_deny_by_default() {
             PolicyRuleSpec {
                 src: vec!["device:arm".to_owned()],
                 dst: vec!["cidr:198.51.100.0/24".to_owned()],
-                proto: PolicyProto::Tcp,
+                proto: PolicyProto::Tcp.into(),
                 ports: vec![PortRange::Range { start: 80, end: 80 }],
             },
             PolicyRuleSpec {
                 src: vec!["device:arm".to_owned()],
                 dst: vec!["exit".to_owned()],
-                proto: PolicyProto::Tcp,
+                proto: PolicyProto::Tcp.into(),
                 ports: vec![PortRange::Range {
                     start: 443,
                     end: 443,
@@ -199,13 +199,13 @@ fn policy_peers_scopes_direct_subnet_and_exit_neighbors_bidirectionally() {
                 PolicyRuleSpec {
                     src: vec!["tag:ops".to_owned()],
                     dst: vec!["device:app".to_owned()],
-                    proto: PolicyProto::Tcp,
+                    proto: PolicyProto::Tcp.into(),
                     ports: vec![PortRange::Range { start: 22, end: 22 }],
                 },
                 PolicyRuleSpec {
                     src: vec!["device:client".to_owned()],
                     dst: vec!["cidr:198.51.100.128/25".to_owned()],
-                    proto: PolicyProto::Tcp,
+                    proto: PolicyProto::Tcp.into(),
                     ports: vec![PortRange::Range {
                         start: 443,
                         end: 443,
@@ -214,7 +214,7 @@ fn policy_peers_scopes_direct_subnet_and_exit_neighbors_bidirectionally() {
                 PolicyRuleSpec {
                     src: vec!["device:app".to_owned()],
                     dst: vec!["exit".to_owned()],
-                    proto: PolicyProto::Tcp,
+                    proto: PolicyProto::Tcp.into(),
                     ports: vec![PortRange::Range {
                         start: 443,
                         end: 443,
@@ -240,4 +240,81 @@ fn policy_peers_scopes_direct_subnet_and_exit_neighbors_bidirectionally() {
     // Non-member returns empty set.
     let outsider = SecretKey::generate().public();
     assert!(policy.policy_peers(outsider).is_empty());
+}
+
+#[test]
+fn policy_proto_array_allows_tcp_and_udp_and_validates_combinations() {
+    use crate::bundle::PolicyProtos;
+
+    let a = SecretKey::generate().public();
+    let b = SecretKey::generate().public();
+
+    // Array proto = ["tcp", "udp"] allows both TCP and UDP on port 53, denies ICMP and other ports.
+    let payload = test_bundle(
+        a,
+        b,
+        vec![PolicyRuleSpec {
+            src: vec!["*".to_owned()],
+            dst: vec!["device:intel".to_owned()],
+            proto: PolicyProtos::from_vec(vec![PolicyProto::Tcp, PolicyProto::Udp]),
+            ports: vec![PortRange::Range { start: 53, end: 53 }],
+        }],
+    );
+    let toml_text = toml::to_string_pretty(&payload).unwrap();
+    let reparsed = BundlePayload::from_toml_str(&toml_text).unwrap();
+    assert_eq!(reparsed, payload);
+
+    let policy = CompiledPolicy::compile(&reparsed).unwrap();
+    assert!(policy.allows(a, b, IpProto::Tcp, Some(53)));
+    assert!(policy.allows(a, b, IpProto::Udp, Some(53)));
+    assert!(!policy.allows(a, b, IpProto::Tcp, Some(80)));
+    assert!(!policy.allows(a, b, IpProto::Udp, Some(80)));
+    assert!(!policy.allows(a, b, IpProto::Icmp, None));
+
+    // Single proto still serializes as a plain string for wire compatibility with older nodes.
+    let single = test_bundle(
+        a,
+        b,
+        vec![PolicyRuleSpec {
+            src: vec!["*".to_owned()],
+            dst: vec!["device:intel".to_owned()],
+            proto: PolicyProto::Tcp.into(),
+            ports: vec![PortRange::Range { start: 22, end: 22 }],
+        }],
+    );
+    let single_toml = toml::to_string_pretty(&single).unwrap();
+    assert!(
+        single_toml.contains("proto = \"tcp\""),
+        "single proto must serialize as plain string: {single_toml}"
+    );
+
+    // Invalid combinations must fail validation: empty, duplicate, tcp+icmp, any+tcp.
+    for (protos, ports) in [
+        (vec![], vec![PortRange::Range { start: 53, end: 53 }]),
+        (
+            vec![PolicyProto::Tcp, PolicyProto::Tcp],
+            vec![PortRange::Range { start: 53, end: 53 }],
+        ),
+        (
+            vec![PolicyProto::Tcp, PolicyProto::Icmp],
+            vec![PortRange::Range { start: 53, end: 53 }],
+        ),
+        (vec![PolicyProto::Tcp, PolicyProto::Udp], vec![]),
+        (
+            vec![PolicyProto::Any, PolicyProto::Tcp],
+            vec![PortRange::Any],
+        ),
+    ] {
+        let bad = test_bundle(
+            a,
+            b,
+            vec![PolicyRuleSpec {
+                src: vec!["*".to_owned()],
+                dst: vec!["*".to_owned()],
+                proto: PolicyProtos::from_vec(protos),
+                ports,
+            }],
+        );
+        assert!(bad.validate().is_err());
+    }
 }
