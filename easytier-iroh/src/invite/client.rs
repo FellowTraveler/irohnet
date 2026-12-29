@@ -155,7 +155,8 @@ pub async fn join_with_invite_psk(
         match resp {
             EnrollResponse::Rejected { reason } => {
                 conn.close(CODE_ENROLL_ERROR.into(), b"rejected");
-                bail!("inviter rejected enrollment: {reason}");
+                let clean = super::guard::sanitize_remote_text(&reason, 256);
+                bail!("inviter rejected enrollment: {clean}");
             }
             EnrollResponse::Approved {
                 bundle_signed,

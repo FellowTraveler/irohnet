@@ -53,6 +53,13 @@ pub(super) async fn disk_watch_loop(rt: Arc<BundleRuntime>, cancel: Cancellation
                         Ok(ApplyOutcome::AlreadyCurrent { .. }) => {
                             last_stamp = stamp;
                         }
+                        Ok(ApplyOutcome::RejectedEquivocation { serial }) => {
+                            last_stamp = stamp;
+                            tracing::error!(
+                                serial,
+                                "ignoring equivocating signed bundle on disk (same serial, different signature)"
+                            );
+                        }
                         Ok(ApplyOutcome::RejectedRollback { current, offered }) => {
                             last_stamp = stamp;
                             tracing::warn!(current, offered, "ignoring rollback bundle on disk");

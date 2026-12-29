@@ -7,13 +7,14 @@
 //! signed bundle.
 
 mod builder;
+mod validate;
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context as _, ensure};
+use anyhow::Context as _;
 use cidr::{IpCidr, Ipv4Cidr, Ipv4Inet};
 use iroh::{EndpointId, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
@@ -21,12 +22,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     bundle::SignedBundle,
     dns::{DEFAULT_DNS_TLD, validate_dns_tld},
-    endpoint::validate_relay_auth_token,
     mdns::MdnsMode,
-    mglru::{
-        DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS, DEFAULT_MAX_ACTIVE_TUNNELS, MIN_IDLE_TUNNEL_TIMEOUT_SECS,
-        TunnelPoolMode,
-    },
+    mglru::{DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS, DEFAULT_MAX_ACTIVE_TUNNELS, TunnelPoolMode},
 };
 
 /// Default virtual interface MTU: sized so full-MTU IPv4 packets plus EasyTier's
@@ -36,10 +33,10 @@ use crate::{
 pub const DEFAULT_MESH_MTU: u32 = 1120;
 
 /// Minimum allowed virtual interface MTU (IPv4 RFC 791 minimum).
-const MIN_MESH_MTU: u32 = 576;
+pub(super) const MIN_MESH_MTU: u32 = 576;
 
 /// Maximum allowed virtual interface MTU (leaves headroom below `MAX_FRAME_BYTES`).
-const MAX_MESH_MTU: u32 = 4000;
+pub(super) const MAX_MESH_MTU: u32 = 4000;
 
 /// Default EasyTier logical network name when omitted from static `node.toml`.
 pub const DEFAULT_NETWORK_NAME: &str = "irohnet";
@@ -55,7 +52,7 @@ pub struct NodePeerConfig {
 }
 
 /// Top-level `node.toml` configuration for an `irohnet` node.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct NodeConfig {
     /// Device hostname inside the mesh (derived from the signed bundle in M4 mode).
@@ -250,132 +247,6 @@ impl NodeConfig {
             return Some("iroh0".to_owned());
         }
         None
-    }
-
-    /// Checks configuration invariants before starting the daemon.
-    pub fn validate(&self) -> anyhow::Result<()> {
-        ensure!(
-            self.admin_pubkey.is_some() == self.bundle_path.is_some(),
-            "admin_pubkey and bundle_path must both be set (or both omitted)"
-        );
-        ensure!(
-            (MIN_MESH_MTU..=MAX_MESH_MTU).contains(&self.mtu),
-            "mtu {} out of supported range [{MIN_MESH_MTU}, {MAX_MESH_MTU}]",
-            self.mtu
-        );
-        ensure!(
-            !self.key_path.as_os_str().is_empty(),
-            "key_path must not be empty"
-        );
-        if !self.extra_key_paths.is_empty() {
-            ensure!(
-                self.is_bundle_mode(),
-                "extra_key_paths requires signed-bundle mode (set admin_pubkey and bundle_path)"
-            );
-            ensure!(
-                self.bind_addr.is_none(),
-                "bind_addr cannot be combined with extra_key_paths"
-            );
-            let mut seen = std::collections::HashSet::new();
-            seen.insert(self.key_path.as_path());
-            for extra in &self.extra_key_paths {
-                ensure!(
-                    !extra.as_os_str().is_empty(),
-                    "extra_key_paths entries must not be empty"
-                );
-                ensure!(
-                    seen.insert(extra.as_path()),
-                    "duplicate key path {} in extra_key_paths",
-                    extra.display()
-                );
-            }
-            if cfg!(target_os = "macos") && !self.no_tun {
-                ensure!(
-                    self.dev_name
-                        .as_deref()
-                        .is_some_and(|n| !n.trim().is_empty()),
-                    "extra_key_paths on macOS requires an explicit dev_name (for example dev_name = \"utun9\")"
-                );
-            }
-        }
-        ensure!(
-            !self.relay_only || self.bind_addr.is_none(),
-            "bind_addr cannot be combined with relay_only = true"
-        );
-        ensure!(
-            !self.relay_only || self.mdns != MdnsMode::Advertise,
-            "mdns = \"advertise\" cannot be combined with relay_only = true"
-        );
-        if let Some(dns_addr) = self.dns_listen_addr {
-            ensure!(
-                !dns_addr.ip().is_unspecified() && !dns_addr.ip().is_multicast(),
-                "dns_listen_addr {dns_addr} must be loopback or this node's virtual_ipv4"
-            );
-            if !self.is_bundle_mode() {
-                let allowed = dns_addr.ip().is_loopback()
-                    || self
-                        .virtual_ipv4
-                        .is_some_and(|vip| dns_addr.ip() == IpAddr::V4(vip.address()));
-                ensure!(
-                    allowed,
-                    "dns_listen_addr {dns_addr} must be loopback or this node's virtual_ipv4"
-                );
-            }
-        }
-        if let Some(ref tok) = self.relay_auth_token {
-            validate_relay_auth_token(tok)?;
-        }
-        if let Some(ref tld) = self.dns_tld {
-            validate_dns_tld(tld)?;
-        }
-        ensure!(
-            self.max_active_tunnels >= 1,
-            "max_active_tunnels must be at least 1"
-        );
-        ensure!(
-            self.idle_tunnel_timeout_secs >= MIN_IDLE_TUNNEL_TIMEOUT_SECS,
-            "idle_tunnel_timeout_secs ({}) must be at least {MIN_IDLE_TUNNEL_TIMEOUT_SECS}",
-            self.idle_tunnel_timeout_secs
-        );
-
-        if !self.is_bundle_mode() {
-            ensure!(
-                !self.hostname.trim().is_empty(),
-                "hostname must not be empty"
-            );
-            let vip = self.virtual_ipv4.ok_or_else(|| {
-                anyhow::anyhow!("virtual_ipv4 is required when not using a signed bundle")
-            })?;
-            ensure!(
-                (1..=30).contains(&vip.network_length()),
-                "virtual_ipv4 {} must have prefix length 1..=30",
-                vip
-            );
-            ensure!(
-                vip.address() != vip.first_address() && vip.address() != vip.last_address(),
-                "virtual_ipv4 {} must be a host address (not network or broadcast)",
-                vip
-            );
-            ensure!(
-                self.use_exit_node.is_none()
-                    && self.exit_routes.is_empty()
-                    && self.serial_state_path.is_none(),
-                "use_exit_node, exit_routes, and serial_state_path are only valid in signed-bundle mode"
-            );
-            ensure!(
-                !self.network_name.trim().is_empty(),
-                "network_name must not be empty"
-            );
-            ensure!(
-                !self.relay_only || !self.relay_urls.is_empty(),
-                "relay_only = true requires at least one entry in relay_urls"
-            );
-            ensure!(
-                !self.require_relay_v3 || !self.relay_urls.is_empty(),
-                "require_relay_v3 = true requires at least one entry in relay_urls"
-            );
-        }
-        Ok(())
     }
 
     /// Resolves authoritative hostname, virtual IPv4, relay URLs, and peer list

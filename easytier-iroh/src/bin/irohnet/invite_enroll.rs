@@ -2,17 +2,16 @@
 //! persistence for `irohnet invite`.
 
 use std::{
-    fs::{File, OpenOptions},
-    io,
+    fs::File,
     net::Ipv4Addr,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{Arc, Mutex},
 };
 
-use anyhow::Context as _;
+use anyhow::{Context as _, anyhow};
 use easytier_iroh::{
-    bundle::{BundleDevice, BundlePayload, SignedBundle, validate_device_name},
-    bundle_store::atomic_write,
+    bundle::{BundleDevice, BundlePayload, MAX_BUNDLE_BYTES, SignedBundle, validate_device_name},
+    bundle_store::{atomic_write, read_bounded_file},
     invite::{
         ApprovalDecision, EnrolledDevice, PendingJoin, next_available_ipv4, sanitize_device_name,
     },
@@ -20,8 +19,11 @@ use easytier_iroh::{
 };
 use iroh::PublicKey;
 
-use crate::invite_ui::{
-    BundleSourceKind, load_bundle_source, persist_signed_output, prompt_approval,
+use crate::{
+    bundle_cli::{
+        acquire_admin_sign_lock, read_admin_high_water_serial, record_admin_high_water_serial,
+    },
+    invite_ui::{BundleSourceKind, load_bundle_source, persist_signed_output, prompt_approval},
 };
 
 #[derive(Clone)]
@@ -41,55 +43,6 @@ pub(crate) struct EnrollContext {
     pub(crate) pending_toml: Arc<Mutex<Option<String>>>,
     pub(crate) latest_payload: Arc<Mutex<BundlePayload>>,
     pub(crate) active_lock: Arc<Mutex<Option<File>>>,
-}
-
-fn enroll_lock_path(bundle_path: &Path) -> PathBuf {
-    let mut name = bundle_path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "bundle".into());
-    name.push(".enroll.lock");
-    bundle_path.with_file_name(name)
-}
-
-fn acquire_enroll_lock_blocking(bundle_path: &Path, admin_key_path: &Path) -> anyhow::Result<File> {
-    let primary = enroll_lock_path(bundle_path);
-    let open = |p: &Path| {
-        OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(p)
-    };
-    let (file, lock_path) = match open(&primary) {
-        Ok(f) => (f, primary),
-        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-            let fallback = admin_key_path
-                .parent()
-                .unwrap_or_else(|| Path::new("."))
-                .join("irohnet-enroll.lock");
-            let f = open(&fallback).with_context(|| {
-                format!(
-                    "failed to open enrollment lock {} (fallback after {} failed: {err})",
-                    fallback.display(),
-                    primary.display()
-                )
-            })?;
-            (f, fallback)
-        }
-        Err(err) => {
-            return Err(err)
-                .with_context(|| format!("failed to open enrollment lock {}", primary.display()));
-        }
-    };
-    file.lock().with_context(|| {
-        format!(
-            "failed to acquire exclusive lock on {}",
-            lock_path.display()
-        )
-    })?;
-    Ok(file)
 }
 
 pub(crate) fn release_enroll_lock(ctx: &EnrollContext) {
@@ -177,22 +130,24 @@ pub(crate) async fn approve_joiner(
         }
     }
 
-    // Acquire exclusive cross-process lock BEFORE the authoritative read-modify-write
-    // so parallel `irohnet invite` processes never race on serial numbers or auto-IPs.
-    let bundle_path = ctx.bundle_path.clone();
+    // Acquire the shared admin signing lock BEFORE the authoritative read-modify-write
+    // so parallel `irohnet invite` and `irohnet bundle sign` processes never race on serials.
     let admin_key_path = ctx.admin_key_path.clone();
-    let lock_file = tokio::task::spawn_blocking(move || {
-        acquire_enroll_lock_blocking(&bundle_path, &admin_key_path)
-    })
-    .await
-    .context("enrollment lock task panicked")??;
+    let lock_file = tokio::task::spawn_blocking(move || acquire_admin_sign_lock(&admin_key_path))
+        .await
+        .context("admin sign lock task panicked")??;
     *ctx.active_lock.lock().unwrap_or_else(|e| e.into_inner()) = Some(lock_file);
 
     let current_payload = load_latest_payload(ctx)?;
 
     if let Some(existing) = current_payload.device_by_id(&pending.endpoint_id) {
-        let admin_key = load_and_lock(&ctx.admin_key_path)?;
-        let signed = SignedBundle::sign(&current_payload, admin_key.secret_key())?;
+        // Re-deliver an already-signed bundle verbatim whenever possible so no fresh
+        // signing occurs at an existing serial.
+        let signed = load_existing_signed_bundle(ctx, current_payload.serial, &pending.endpoint_id)
+            .unwrap_or_else(|| {
+                let admin_key = load_and_lock(&ctx.admin_key_path)?;
+                SignedBundle::sign(&current_payload, admin_key.secret_key())
+            })?;
         return Ok(ApprovalDecision::Approve {
             signed_bundle: Box::new(signed),
             assigned_name: existing.name.clone(),
@@ -229,7 +184,11 @@ pub(crate) async fn approve_joiner(
         }
         None => next_available_ipv4(&current_payload)?,
     };
-    let next_serial = current_payload.serial.saturating_add(1);
+    let admin_high_water = read_admin_high_water_serial(&ctx.admin_key_path)?;
+    let base_serial = current_payload.serial.max(admin_high_water);
+    let next_serial = base_serial
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("bundle serial reached u64::MAX; rotate admin key or mesh"))?;
 
     let mut updated = current_payload;
     updated.serial = next_serial;
@@ -295,6 +254,10 @@ fn commit_enrolled_device_inner(
         ctx.in_place_signed,
         fallback_path.as_deref(),
     )?;
+    let prev_high_water = read_admin_high_water_serial(&ctx.admin_key_path)?;
+    if enrolled.serial > prev_high_water {
+        record_admin_high_water_serial(&ctx.admin_key_path, enrolled.serial)?;
+    }
 
     println!();
     println!("Enrolled device successfully!");
@@ -317,6 +280,26 @@ fn commit_enrolled_device_inner(
         );
     }
     Ok(())
+}
+
+fn load_existing_signed_bundle(
+    ctx: &EnrollContext,
+    expected_serial: u64,
+    endpoint_id: &iroh::EndpointId,
+) -> Option<anyhow::Result<SignedBundle>> {
+    let candidates = [ctx.bundle_path.as_path(), ctx.bundle_out_path.as_path()];
+    for path in candidates {
+        let Ok(raw) = read_bounded_file(path, MAX_BUNDLE_BYTES) else {
+            continue;
+        };
+        if let Ok(verified) = SignedBundle::verify_bytes(&raw, &ctx.admin_pubkey)
+            && verified.serial() == expected_serial
+            && verified.payload().device_by_id(endpoint_id).is_some()
+        {
+            return Some(Ok(verified));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

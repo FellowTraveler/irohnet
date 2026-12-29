@@ -124,6 +124,10 @@ pub struct HostedIdentityStatus {
     pub guard: Option<GuardStatsSnapshot>,
 }
 
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+
 /// Full operational status returned by the running `irohnet` daemon.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StatusSnapshot {
@@ -134,6 +138,8 @@ pub struct StatusSnapshot {
     pub virtual_ipv4: String,
     pub uptime_secs: u64,
     pub bundle_serial: Option<u64>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bundle_equivocations: u64,
     pub policy_rules: usize,
     pub dns_listen: Option<String>,
     pub dns_tld: String,

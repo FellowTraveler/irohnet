@@ -341,7 +341,7 @@ impl MglruPeerPool {
         if elapsed < self.config.gen_interval {
             return;
         }
-        let steps = (elapsed.as_nanos() / self.config.gen_interval.as_nanos()).max(1) as u64;
+        let steps = (elapsed.as_nanos() / self.config.gen_interval.as_nanos().max(1)).max(1) as u64;
         self.max_seq = self.max_seq.saturating_add(steps);
         self.last_gen_advance = now;
 

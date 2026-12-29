@@ -142,13 +142,15 @@ impl InviteToken {
         let encoded_raw = trimmed
             .strip_prefix(INVITE_URI_PREFIX)
             .ok_or_else(|| anyhow!("invalid invite link: expected prefix {INVITE_URI_PREFIX:?}"))?;
+        let max_encoded_len = MAX_INVITE_BYTES.div_ceil(3) * 4;
         let encoded: String = encoded_raw
             .chars()
             .filter(|c| !c.is_ascii_whitespace())
+            .take(max_encoded_len + 1)
             .collect();
         ensure!(!encoded.is_empty(), "empty invite payload");
         ensure!(
-            encoded.len() <= MAX_INVITE_BYTES.div_ceil(3) * 4,
+            encoded.len() <= max_encoded_len,
             "invite link exceeds maximum allowed length"
         );
 

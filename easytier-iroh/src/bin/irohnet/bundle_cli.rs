@@ -1,8 +1,12 @@
 //! Admin bundle subcommands (`irohnet bundle {keygen,sign,verify,show}`).
 
-use std::path::PathBuf;
+use std::{
+    fs::{File, OpenOptions},
+    io,
+    path::{Path, PathBuf},
+};
 
-use anyhow::Context as _;
+use anyhow::{Context as _, ensure};
 use clap::Subcommand;
 use easytier_iroh::{
     bundle::{BundlePayload, MAX_BUNDLE_BYTES, SignedBundle},
@@ -10,6 +14,67 @@ use easytier_iroh::{
     key_store::{init_key, load_and_lock},
 };
 use iroh::PublicKey;
+
+/// Sibling lock file serializing all admin signing operations (`bundle sign` and `invite`).
+pub(crate) fn admin_sign_lock_path(admin_key_path: &Path) -> PathBuf {
+    let mut os = admin_key_path.as_os_str().to_os_string();
+    os.push(".sign.lock");
+    PathBuf::from(os)
+}
+
+/// Sibling high-water serial file preventing accidental same-serial equivocation
+/// across `irohnet bundle sign` and `irohnet invite`.
+pub(crate) fn admin_serial_path(admin_key_path: &Path) -> PathBuf {
+    let mut os = admin_key_path.as_os_str().to_os_string();
+    os.push(".serial");
+    PathBuf::from(os)
+}
+
+pub(crate) fn acquire_admin_sign_lock(admin_key_path: &Path) -> anyhow::Result<File> {
+    let lock_path = admin_sign_lock_path(admin_key_path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("failed to open admin sign lock {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("failed to acquire admin sign lock {}", lock_path.display()))?;
+    Ok(file)
+}
+
+pub(crate) fn read_admin_high_water_serial(admin_key_path: &Path) -> anyhow::Result<u64> {
+    let path = admin_serial_path(admin_key_path);
+    match read_bounded_file(&path, 64) {
+        Ok(bytes) => {
+            let text = String::from_utf8(bytes)
+                .with_context(|| format!("invalid UTF-8 in {}", path.display()))?;
+            let serial: u64 = text
+                .trim()
+                .parse()
+                .with_context(|| format!("corrupt serial in {}", path.display()))?;
+            Ok(serial)
+        }
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(0)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn record_admin_high_water_serial(
+    admin_key_path: &Path,
+    serial: u64,
+) -> anyhow::Result<()> {
+    let path = admin_serial_path(admin_key_path);
+    atomic_write(&path, format!("{serial}\n").as_bytes())
+        .with_context(|| format!("failed to update admin serial state {}", path.display()))
+}
 
 #[derive(Subcommand, Debug)]
 pub enum BundleCommand {
@@ -66,14 +131,24 @@ pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
             input,
             out,
         } => {
+            let _sign_lock = acquire_admin_sign_lock(&admin_key)?;
             let key = load_and_lock(&admin_key)?;
             let raw_bytes = read_bounded_file(&input, MAX_BUNDLE_BYTES)?;
             let raw = String::from_utf8(raw_bytes)
                 .with_context(|| format!("{} is not valid UTF-8", input.display()))?;
             let payload = BundlePayload::from_toml_str(&raw)?;
+            let last_serial = read_admin_high_water_serial(&admin_key)?;
+            ensure!(
+                payload.serial > last_serial,
+                "refusing to sign bundle at serial {} <= previously signed serial {last_serial} for {}; increment serial to {} to prevent equivocation",
+                payload.serial,
+                admin_key.display(),
+                last_serial.saturating_add(1)
+            );
             let signed = SignedBundle::sign(&payload, key.secret_key())?;
             atomic_write(&out, signed.raw_bytes())
                 .with_context(|| format!("failed to write {}", out.display()))?;
+            record_admin_high_water_serial(&admin_key, payload.serial)?;
             println!("signed:       {}", out.display());
             println!("admin_pubkey: {}", key.endpoint_id());
             println!("serial:       {}", payload.serial);

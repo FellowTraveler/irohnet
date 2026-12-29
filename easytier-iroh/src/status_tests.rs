@@ -21,6 +21,7 @@ async fn status_server_round_trips_snapshot_and_cleans_up_socket() {
         virtual_ipv4: "10.77.0.1/16".to_owned(),
         uptime_secs: 42,
         bundle_serial: Some(7),
+        bundle_equivocations: 0,
         policy_rules: 3,
         dns_listen: Some("127.0.0.1:10053".to_owned()),
         dns_tld: "mesh".to_owned(),

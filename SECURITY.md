@@ -40,8 +40,10 @@ hardening controls, and known limitations.
     `iroh::PublicKey::verify`).
   - Both envelope and payload TOML reject unknown fields (`deny_unknown_fields`).
   - **Anti-rollback:** Each bundle carries a strictly positive monotonic
-    `serial`. The highest verified serial is persisted atomically to
-    `<bundle_path>.serial` before updating the bundle file. Replaying an older
+    `serial`. When a newer bundle is accepted, the bundle file is atomically
+    written and fsynced first, and then `<bundle_path>.serial` is atomically
+    updated and fsynced so a crash or `ENOSPC` mid-update can never leave
+    `.serial` ahead of `bundle.signed` and brick startup. Replaying an older
     valid bundle over the network or across a daemon restart is refused.
 - **No third-party discovery (D7):** `IrohEndpoint` uses `presets::Minimal`
   (n0 DNS/pkarr and default n0 relays are never enabled).

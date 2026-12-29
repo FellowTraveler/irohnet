@@ -263,6 +263,10 @@ impl BundleRuntime {
         self.iroh
             .allowlist()
             .set_peer_allowed(dial_peers.iter().copied());
+        self.peer_backoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|id, _| allowed.contains(id));
         self.iroh.sync_peers_with_registry(
             &payload.relay_urls,
             &peer_hints,

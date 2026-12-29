@@ -266,6 +266,13 @@ impl BundleRuntime {
                 }
             },
             Ok(ApplyOutcome::AlreadyCurrent { .. }) => {}
+            Ok(ApplyOutcome::RejectedEquivocation { serial }) => {
+                tracing::error!(
+                    remote = %remote.fmt_short(),
+                    serial,
+                    "rejected equivocating bundle with same serial but different signature from peer"
+                );
+            }
             Ok(ApplyOutcome::RejectedRollback { current, offered }) => {
                 tracing::warn!(
                     remote = %remote.fmt_short(),

@@ -247,11 +247,20 @@ pub(crate) fn print_invite_banner(
         print!("{qr}");
         println!();
     }
-    let psk_flag = if has_psk { " --psk '<PSK>'" } else { "" };
-    println!("Run this on the new device:");
+    let psk_flag = if has_psk {
+        " --psk-file /path/to/psk.txt"
+    } else {
+        ""
+    };
+    println!("Invite URI:");
+    println!("  {uri}");
+    println!();
+    println!(
+        "Run this on the new device (paste the URI on stdin to keep secrets out of shell history/ps):"
+    );
+    println!("  sudo irohnet join{psk_flag} -");
+    println!("  # or pass directly if your shell history is disabled:");
     println!("  sudo irohnet join{psk_flag} '{uri}'");
-    println!("  # or via stdin (keeps invite secret out of shell history/ps):");
-    println!("  printf '%s\\n' '{uri}' | sudo irohnet join{psk_flag} -");
     println!();
     println!("Waiting for device(s) to connect (Ctrl-C to stop)...");
     Ok(())

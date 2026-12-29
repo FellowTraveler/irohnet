@@ -249,3 +249,85 @@ async fn invite_rejects_joiner_hostname_inside_delegated_dns_zone() {
     release_enroll_lock(&ctx);
     assert!(matches!(ok, ApprovalDecision::Approve { .. }));
 }
+
+#[tokio::test]
+async fn invite_and_bundle_sign_share_admin_high_water_serial_and_reject_u64_max() {
+    use crate::bundle_cli::{BundleCommand, run_bundle_command};
+
+    let dir = tempfile::tempdir().unwrap();
+    let admin_key_path = dir.path().join("admin.key");
+    let admin = load_or_create_and_lock(&admin_key_path).unwrap();
+    let admin_pub = admin.endpoint_id();
+    drop(admin);
+
+    let initial = BundlePayload {
+        version: BUNDLE_FORMAT_VERSION,
+        serial: 5,
+        network_name: "mesh".to_owned(),
+        subnet: "10.77.0.0/16".parse().unwrap(),
+        relay_urls: Vec::new(),
+        devices: vec![BundleDevice {
+            name: "seed".to_owned(),
+            endpoint_id: SecretKey::generate().public(),
+            ipv4: "10.77.0.1".parse().unwrap(),
+            tags: Vec::new(),
+            direct_addrs: Vec::new(),
+            advertise_routes: Vec::new(),
+            exit_node: false,
+        }],
+        policy: PolicySpec::default(),
+        dns: Default::default(),
+        expires_at: None,
+    };
+    let bundle_toml = dir.path().join("bundle.toml");
+    let bundle_out = dir.path().join("bundle.signed");
+    std::fs::write(&bundle_toml, toml::to_string_pretty(&initial).unwrap()).unwrap();
+
+    run_bundle_command(BundleCommand::Sign {
+        admin_key: admin_key_path.clone(),
+        input: bundle_toml.clone(),
+        out: bundle_out.clone(),
+    })
+    .unwrap();
+
+    // Re-signing at the same serial 5 with the same admin key must be refused.
+    let dup = run_bundle_command(BundleCommand::Sign {
+        admin_key: admin_key_path.clone(),
+        input: bundle_toml.clone(),
+        out: bundle_out.clone(),
+    });
+    assert!(dup.is_err(), "same-serial bundle sign must be rejected");
+
+    // Serial u64::MAX must fail closed instead of saturating and equivocating.
+    let mut max_payload = initial;
+    max_payload.serial = u64::MAX;
+    std::fs::write(&bundle_toml, toml::to_string_pretty(&max_payload).unwrap()).unwrap();
+    let ctx = EnrollContext {
+        admin_key_path,
+        admin_pubkey: admin_pub,
+        bundle_path: bundle_toml,
+        bundle_out_path: bundle_out,
+        push_bundle: None,
+        source_kind: BundleSourceKind::UnsignedToml,
+        in_place_signed: false,
+        auto_approve: true,
+        fixed_name: None,
+        fixed_ip: None,
+        tags: Vec::new(),
+        dns_tld: "mesh".to_owned(),
+        pending_toml: Arc::new(Mutex::new(None)),
+        latest_payload: Arc::new(Mutex::new(max_payload)),
+        active_lock: Arc::new(Mutex::new(None)),
+    };
+    let overflow = approve_joiner(
+        &ctx,
+        PendingJoin {
+            endpoint_id: SecretKey::generate().public(),
+            requested_hostname: "overflow-node".to_owned(),
+            psk_matched: true,
+        },
+    )
+    .await;
+    release_enroll_lock(&ctx);
+    assert!(overflow.is_err(), "u64::MAX serial increment must error");
+}

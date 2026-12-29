@@ -5,7 +5,10 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context as _, bail, ensure};
@@ -21,6 +24,8 @@ pub enum ApplyOutcome {
     Applied(Arc<SignedBundle>),
     /// Valid signature, same serial as already active (no-op).
     AlreadyCurrent { serial: u64 },
+    /// Valid signature, same serial as active, but different signature/payload (admin equivocation).
+    RejectedEquivocation { serial: u64 },
     /// Valid signature, but serial is older than the highest serial seen (anti-rollback).
     RejectedRollback { current: u64, offered: u64 },
 }
@@ -32,6 +37,7 @@ pub struct BundleStore {
     bundle_path: PathBuf,
     serial_state_path: PathBuf,
     current: RwLock<Arc<SignedBundle>>,
+    equivocations: AtomicU64,
 }
 
 impl BundleStore {
@@ -97,16 +103,30 @@ impl BundleStore {
             );
         }
 
-        if persisted_serial.is_none_or(|prev| bundle.serial() > prev) {
-            write_serial_state(&serial_state_path, bundle.serial())?;
+        if persisted_serial.is_none() && bundle.serial() > 1 {
+            tracing::warn!(
+                serial = bundle.serial(),
+                serial_path = %serial_state_path.display(),
+                "serial state file missing for bundle with serial > 1; recreating rollback floor"
+            );
         }
+        // Always write/preflight the serial state file on startup so a read-only
+        // or misconfigured serial directory fails loudly instead of silently
+        // disabling rollback persistence later.
+        write_serial_state(&serial_state_path, bundle.serial())?;
 
         Ok(Self {
             admin_pubkey,
             bundle_path,
             serial_state_path,
             current: RwLock::new(Arc::new(bundle)),
+            equivocations: AtomicU64::new(0),
         })
+    }
+
+    /// Number of valid-signature same-serial equivocating bundles rejected since startup.
+    pub fn equivocation_count(&self) -> u64 {
+        self.equivocations.load(Ordering::Relaxed)
     }
 
     /// Returns a snapshot of the currently active verified bundle.
@@ -150,10 +170,14 @@ impl BundleStore {
         }
         if offered_serial == current_serial {
             if candidate.signature() != guard.signature() {
-                tracing::warn!(
+                self.equivocations.fetch_add(1, Ordering::Relaxed);
+                tracing::error!(
                     serial = current_serial,
-                    "ignoring equivocating signed bundle with same serial but different signature"
+                    "rejected equivocating signed bundle with same serial but different signature"
                 );
+                return Ok(ApplyOutcome::RejectedEquivocation {
+                    serial: current_serial,
+                });
             }
             return Ok(ApplyOutcome::AlreadyCurrent {
                 serial: current_serial,
@@ -309,7 +333,19 @@ pub fn atomic_write_with_mode(path: &Path, content: &[u8], mode: u32) -> anyhow:
         });
     }
 
-    // Best-effort parent directory fsync for crash durability.
+    // Directory fsync for crash durability; surface Unix failures as warnings.
+    #[cfg(unix)]
+    match File::open(parent) {
+        Ok(dir) => {
+            if let Err(err) = dir.sync_all() {
+                tracing::warn!(dir = %parent.display(), %err, "failed to fsync parent directory after atomic write");
+            }
+        }
+        Err(err) => {
+            tracing::warn!(dir = %parent.display(), %err, "failed to open parent directory for fsync");
+        }
+    }
+    #[cfg(not(unix))]
     if let Ok(dir) = File::open(parent) {
         let _ = dir.sync_all();
     }

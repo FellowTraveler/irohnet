@@ -15,7 +15,8 @@ use easytier_iroh::{
     endpoint::validate_relay_auth_token,
     invite::{
         DEFAULT_INVITE_TTL_SECS, DEFAULT_PSK_INVITE_TTL_SECS, InviteServer, InviteServerConfig,
-        next_available_ipv4, parse_timeout_secs, validate_explicit_device_name,
+        MIN_INVITE_PSK_BYTES, next_available_ipv4, parse_timeout_secs,
+        validate_explicit_device_name,
     },
     key_store::read_endpoint_id,
 };
@@ -148,6 +149,21 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
         .unwrap_or_else(|| admin_dir.join("bundle.toml"));
 
     let psk = read_secret_arg(args.psk.as_deref(), args.psk_file.as_deref(), "invite PSK")?;
+    if let Some(ref secret) = psk {
+        ensure!(
+            secret.len() >= MIN_INVITE_PSK_BYTES,
+            "invite PSK must be at least {MIN_INVITE_PSK_BYTES} bytes long"
+        );
+    }
+    if args.auto_approve && psk.is_none() {
+        ensure!(
+            args.max_uses != 0,
+            "--auto-approve with --max-uses 0 (unlimited) requires --psk / --psk-file"
+        );
+        eprintln!(
+            "warning: --auto-approve without --psk trusts anyone possessing the invite URI; prefer --psk for unattended enrollment."
+        );
+    }
     let relay_auth_token = read_secret_arg(
         args.relay_auth_token.as_deref(),
         args.relay_auth_token_file.as_deref(),

@@ -393,3 +393,37 @@ fn dns_delegations_reject_devices_in_zone_overlaps_and_invalid_targets() {
         assert!(p.validate().is_err(), "{bad_zone:?} should be rejected");
     }
 }
+
+#[test]
+fn bundle_store_detects_same_serial_equivocation_and_counts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = SecretKey::generate();
+    let id_a = SecretKey::generate().public();
+    let id_b = SecretKey::generate().public();
+
+    let p1 = sample_payload(2, id_a, id_b);
+    let mut p2 = sample_payload(2, id_a, id_b);
+    p2.network_name = "different-mesh".to_owned();
+    let s1 = SignedBundle::sign(&p1, &admin).unwrap();
+    let s2 = SignedBundle::sign(&p2, &admin).unwrap();
+    assert_ne!(s1.signature(), s2.signature());
+
+    let bundle_path = dir.path().join("bundle.signed");
+    fs::write(&bundle_path, s1.raw_bytes()).unwrap();
+    let store = BundleStore::load(admin.public(), bundle_path, None).unwrap();
+    assert_eq!(store.equivocation_count(), 0);
+
+    // Same bytes -> AlreadyCurrent, not equivocation.
+    assert!(matches!(
+        store.apply_network_bundle(s1.raw_bytes()).unwrap(),
+        ApplyOutcome::AlreadyCurrent { serial: 2 }
+    ));
+    assert_eq!(store.equivocation_count(), 0);
+
+    // Different valid admin signature at same serial -> RejectedEquivocation.
+    assert!(matches!(
+        store.apply_network_bundle(s2.raw_bytes()).unwrap(),
+        ApplyOutcome::RejectedEquivocation { serial: 2 }
+    ));
+    assert_eq!(store.equivocation_count(), 1);
+}

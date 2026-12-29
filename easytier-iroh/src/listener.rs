@@ -218,23 +218,23 @@ async fn accept_loop(
         let bundle_handler = bundle_handler.clone();
         let cancel = cancel.clone();
         tokio::spawn(async move {
-            let conn = {
-                let _permit = permit;
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return,
-                    timed = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => match timed {
-                        Ok(Ok(conn)) => conn,
-                        Ok(Err(err)) => {
-                            tracing::debug!(%err, "ignoring failed or rejected incoming iroh connection");
-                            return;
-                        }
-                        Err(_) => {
-                            tracing::debug!("timed out waiting for incoming iroh handshake");
-                            return;
-                        }
-                    },
-                }
+            // Keep the handshake permit alive through both the QUIC handshake AND
+            // accept-queue reservation so a slow consumer cannot park unbounded tasks.
+            let _permit = permit;
+            let conn = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return,
+                timed = tokio::time::timeout(HANDSHAKE_TIMEOUT, incoming) => match timed {
+                    Ok(Ok(conn)) => conn,
+                    Ok(Err(err)) => {
+                        tracing::debug!(%err, "ignoring failed or rejected incoming iroh connection");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::debug!("timed out waiting for incoming iroh handshake");
+                        return;
+                    }
+                },
             };
 
             if conn.alpn() == BUNDLE_ALPN {

@@ -11,10 +11,14 @@
 //! - Invites expire automatically and accept at most one approved device.
 
 mod client;
+mod guard;
 mod provisioning;
 mod server;
 mod token;
 mod wire;
+
+/// Minimum recommended/enforced length for out-of-band `--psk` secrets.
+pub const MIN_INVITE_PSK_BYTES: usize = 12;
 
 /// Default interactive invite lifetime (10 minutes).
 pub const DEFAULT_INVITE_TTL_SECS: u64 = 600;

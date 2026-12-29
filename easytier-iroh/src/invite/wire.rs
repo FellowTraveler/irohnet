@@ -1,13 +1,13 @@
 //! Length-prefixed JSON wire framing and direct-address collection for live enrollment.
 
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{Ipv4Addr, SocketAddr},
     time::Duration,
 };
 
 use anyhow::{Context as _, anyhow, bail, ensure};
 use hmac::{Hmac, Mac as _};
-use iroh::{Endpoint, EndpointId, PublicKey, RelayUrl};
+use iroh::{EndpointId, PublicKey, RelayUrl};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use subtle::ConstantTimeEq as _;
@@ -164,13 +164,32 @@ pub(super) const MAX_INVALID_TOKEN_ATTEMPTS: usize = 5;
 pub(super) const CODE_ENROLL_OK: u32 = 0;
 pub(super) const CODE_ENROLL_ERROR: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct EnrollRequest {
     pub(super) token_hex: String,
     pub(super) hostname: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) psk_proof_hex: Option<String>,
+}
+
+impl std::fmt::Debug for EnrollRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnrollRequest")
+            .field("token_hex", &"<redacted>")
+            .field("hostname", &self.hostname)
+            .field(
+                "psk_proof_hex",
+                &self.psk_proof_hex.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthFailure {
+    InvalidToken,
+    InvalidPsk,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,49 +204,6 @@ pub(super) enum EnrollResponse {
     Rejected {
         reason: String,
     },
-}
-
-pub(super) fn collect_direct_addrs(endpoint: &Endpoint, explicit_bind: bool) -> Vec<SocketAddr> {
-    if explicit_bind {
-        let bound: Vec<SocketAddr> = endpoint
-            .bound_sockets()
-            .into_iter()
-            .filter(|a| !a.ip().is_unspecified())
-            .collect();
-        if !bound.is_empty() {
-            return bound;
-        }
-    }
-    let mut addrs: Vec<SocketAddr> = endpoint
-        .addr()
-        .ip_addrs()
-        .copied()
-        .filter(|a| is_usable_direct_ip(a.ip()))
-        .collect();
-    addrs.sort();
-    addrs.dedup();
-    addrs.truncate(8);
-    addrs
-}
-
-fn is_usable_direct_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
-            let is_cgnat = a == 100 && (64..=127).contains(&b);
-            !(v4.is_unspecified()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_multicast()
-                || is_cgnat)
-        }
-        IpAddr::V6(v6) => {
-            !v6.is_unspecified()
-                && !v6.is_loopback()
-                && !v6.is_multicast()
-                && !v6.is_unicast_link_local()
-        }
-    }
 }
 
 pub(super) async fn send_rejection(
@@ -282,10 +258,11 @@ pub(super) async fn deliver_approved_bundle(
         iroh::endpoint::ConnectionError::ApplicationClosed(ref frame)
             if frame.error_code == iroh::endpoint::VarInt::from_u32(CODE_ENROLL_OK) => {}
         iroh::endpoint::ConnectionError::ApplicationClosed(ref frame) => {
+            let reason =
+                super::guard::sanitize_remote_text(&String::from_utf8_lossy(&frame.reason), 128);
             bail!(
-                "joiner rejected delivered bundle (code {}): {}",
-                frame.error_code,
-                String::from_utf8_lossy(&frame.reason)
+                "joiner rejected delivered bundle (code {}): {reason}",
+                frame.error_code
             );
         }
         other => {
@@ -348,21 +325,25 @@ pub(super) async fn read_framed_json<T: for<'de> Deserialize<'de>>(
 }
 
 /// Validates constant-time token and optional out-of-band PSK proof on an
-/// incoming enrollment request. Returns `Ok(psk_matched)` or `Err((msg, tag))`.
+/// incoming enrollment request. Returns `Ok(psk_matched)` or `Err((kind, msg, tag))`.
 pub(super) fn verify_enroll_auth(
     req: &EnrollRequest,
     expected_secret: &[u8; 16],
     expected_psk: Option<&str>,
     inviter_id: EndpointId,
     remote_id: EndpointId,
-) -> Result<bool, (&'static str, &'static [u8])> {
+) -> Result<bool, (AuthFailure, &'static str, &'static [u8])> {
     use subtle::ConstantTimeEq as _;
 
     let token_valid = crate::hex::decode_fixed::<16>(&req.token_hex)
         .map(|offered| bool::from(offered.ct_eq(expected_secret)))
         .unwrap_or(false);
     if !token_valid {
-        return Err(("invalid invite token", b"invalid token"));
+        return Err((
+            AuthFailure::InvalidToken,
+            "invalid invite token",
+            b"invalid token",
+        ));
     }
     let Some(psk) = expected_psk else {
         return Ok(false);
@@ -371,7 +352,11 @@ pub(super) fn verify_enroll_auth(
         verify_psk_proof(psk, inviter_id, remote_id, expected_secret, offered)
     });
     if !ok {
-        return Err(("invalid or missing invite PSK", b"invalid psk"));
+        return Err((
+            AuthFailure::InvalidPsk,
+            "invalid or missing invite PSK",
+            b"invalid psk",
+        ));
     }
     Ok(true)
 }

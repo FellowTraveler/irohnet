@@ -1,6 +1,6 @@
 //! Ephemeral inviter QUIC server (`InviteServer`) handling one device enrollment.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, anyhow, ensure};
 use iroh::{
@@ -9,27 +9,21 @@ use iroh::{
 };
 use rand::RngCore as _;
 
-use crate::{
-    ENROLL_ALPN,
-    admission::{CODE_PQ_REQUIRED, is_pq_hybrid_handshake},
-    endpoint::validate_relay_auth_token,
-};
+use crate::{ENROLL_ALPN, endpoint::validate_relay_auth_token};
 
 pub use super::wire::{ApprovalDecision, EnrolledDevice, InviteServerConfig, PendingJoin};
 use super::{
+    guard::{AuthConnOutcome, InviteSessionState, accept_and_auth_joiner, collect_direct_addrs},
     provisioning::now_unix_secs,
     token::InviteToken,
-    wire::{
-        CODE_ENROLL_ERROR, ENROLL_HANDSHAKE_TIMEOUT, ENROLL_STEP_TIMEOUT, EnrollRequest,
-        MAX_ENROLL_REQ_BYTES, MAX_INVALID_TOKEN_ATTEMPTS, collect_direct_addrs,
-        deliver_approved_bundle, read_framed_json, send_rejection, verify_enroll_auth,
-    },
+    wire::{deliver_approved_bundle, send_rejection},
 };
 
 /// Ephemeral iroh endpoint listening for one or more joining devices.
 pub struct InviteServer {
     endpoint: Endpoint,
     invite: InviteToken,
+    deadline: Instant,
     psk: Option<String>,
     relay_online: bool,
 }
@@ -105,7 +99,9 @@ impl InviteServer {
             "invite has neither relay_urls nor reachable direct_addrs; pass --relay or --direct-addr"
         );
 
-        let expires_at = now_unix_secs().saturating_add(config.ttl.as_secs().max(1));
+        let ttl = Duration::from_secs(config.ttl.as_secs().max(1));
+        let expires_at = now_unix_secs().saturating_add(ttl.as_secs());
+        let deadline = Instant::now() + ttl;
         let invite = InviteToken {
             inviter: endpoint.id(),
             admin_pubkey: config.admin_pubkey,
@@ -121,6 +117,7 @@ impl InviteServer {
         Ok(Self {
             endpoint,
             invite,
+            deadline,
             psk: config.psk,
             relay_online,
         })
@@ -199,147 +196,103 @@ impl InviteServer {
         Gut: std::future::Future<Output = anyhow::Result<()>>,
         H: FnMut(),
     {
-        let expires_at = self.invite.expires_at;
+        let deadline = self.deadline;
         let expected_secret = self.invite.secret;
         let inviter_id = self.invite.inviter;
-        let mut invalid_token_attempts = 0usize;
-        let mut enrolled_list = Vec::new();
+        let mut state = InviteSessionState::default();
 
         let result = loop {
             if let Some(limit) = max_uses
-                && enrolled_list.len() >= limit
+                && state.enrolled_len() >= limit
             {
-                break Ok(enrolled_list);
+                break Ok(state.into_enrolled());
             }
-            let now = now_unix_secs();
-            if now >= expires_at {
-                if !enrolled_list.is_empty() || max_uses.is_none() {
-                    break Ok(enrolled_list);
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if state.has_enrollments() || max_uses.is_none() {
+                    break Ok(state.into_enrolled());
                 }
                 break Err(anyhow!("invite expired before a device joined"));
             }
-            let remaining = Duration::from_secs(expires_at - now);
             let incoming = match tokio::time::timeout(remaining, self.endpoint.accept()).await {
                 Ok(Some(inc)) => inc,
                 Ok(None) => break Err(anyhow!("invite endpoint closed unexpectedly")),
                 Err(_) => {
-                    if !enrolled_list.is_empty() || max_uses.is_none() {
-                        break Ok(enrolled_list);
+                    if state.has_enrollments() || max_uses.is_none() {
+                        break Ok(state.into_enrolled());
                     }
                     break Err(anyhow!("invite expired before a device joined"));
                 }
             };
 
-            let hs_timeout = Duration::from_secs(expires_at.saturating_sub(now_unix_secs()).max(1))
-                .min(ENROLL_HANDSHAKE_TIMEOUT);
-            let conn = match tokio::time::timeout(hs_timeout, incoming).await {
-                Ok(Ok(conn)) => conn,
-                Ok(Err(err)) => {
-                    tracing::warn!(error = %err, "incoming invite QUIC handshake failed (continuing)");
-                    continue;
-                }
-                Err(_) => {
-                    tracing::warn!("timed out incoming invite QUIC handshake (continuing)");
-                    continue;
-                }
-            };
-
-            let remote_id = conn.remote_id();
-            if !is_pq_hybrid_handshake(&conn) {
-                tracing::warn!(peer = %remote_id.fmt_short(), "rejecting invite peer without X25519MLKEM768 key exchange");
-                conn.close(CODE_PQ_REQUIRED, b"post-quantum key exchange required");
-                continue;
-            }
-            tracing::info!(peer = %remote_id.fmt_short(), "joining device connected");
-            let step_timeout =
-                Duration::from_secs(expires_at.saturating_sub(now_unix_secs()).max(1))
-                    .min(ENROLL_STEP_TIMEOUT);
-
-            let (mut send, mut recv) = match tokio::time::timeout(step_timeout, conn.accept_bi())
+            let (conn, mut send, remote_id, requested_hostname, psk_matched) =
+                match accept_and_auth_joiner(
+                    incoming,
+                    deadline,
+                    &expected_secret,
+                    self.psk.as_deref(),
+                    inviter_id,
+                    &mut state,
+                )
                 .await
-            {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => {
-                    tracing::warn!(peer = %remote_id.fmt_short(), error = %err, "failed to accept enroll stream");
-                    conn.close(CODE_ENROLL_ERROR.into(), b"stream error");
-                    continue;
-                }
-                Err(_) => {
-                    tracing::warn!(peer = %remote_id.fmt_short(), "timed out waiting for enroll stream");
-                    conn.close(CODE_ENROLL_ERROR.into(), b"stream timeout");
-                    continue;
-                }
-            };
+                {
+                    AuthConnOutcome::Authenticated {
+                        conn,
+                        send,
+                        remote_id,
+                        requested_hostname,
+                        psk_matched,
+                    } => (conn, send, remote_id, requested_hostname, psk_matched),
+                    AuthConnOutcome::Continue => continue,
+                    AuthConnOutcome::Abort(err) => break Err(err),
+                };
 
-            let req: EnrollRequest = match tokio::time::timeout(
-                step_timeout,
-                read_framed_json(&mut recv, MAX_ENROLL_REQ_BYTES),
-            )
-            .await
-            {
-                Ok(Ok(req)) => req,
-                Ok(Err(err)) => {
-                    tracing::warn!(peer = %remote_id.fmt_short(), error = %err, "malformed enroll request");
-                    send_rejection(
-                        &mut send,
-                        &conn,
-                        "malformed enrollment request",
-                        b"malformed",
-                    )
-                    .await;
-                    invalid_token_attempts += 1;
-                    if invalid_token_attempts >= MAX_INVALID_TOKEN_ATTEMPTS {
-                        break Err(anyhow!(
-                            "aborting invite after {MAX_INVALID_TOKEN_ATTEMPTS} invalid enrollment attempts"
-                        ));
-                    }
-                    continue;
-                }
-                Err(_) => {
-                    tracing::warn!(peer = %remote_id.fmt_short(), "timed out reading enroll request");
-                    conn.close(CODE_ENROLL_ERROR.into(), b"read timeout");
-                    continue;
-                }
-            };
-
-            let psk_matched = match verify_enroll_auth(
-                &req,
-                &expected_secret,
-                self.psk.as_deref(),
-                inviter_id,
-                remote_id,
-            ) {
-                Ok(matched) => matched,
-                Err((reason, tag)) => {
-                    tracing::warn!(peer = %remote_id.fmt_short(), reason, "rejected enroll request");
-                    send_rejection(&mut send, &conn, reason, tag).await;
-                    invalid_token_attempts += 1;
-                    if invalid_token_attempts >= MAX_INVALID_TOKEN_ATTEMPTS {
-                        break Err(anyhow!(
-                            "aborting invite after {MAX_INVALID_TOKEN_ATTEMPTS} invalid auth attempts"
-                        ));
-                    }
-                    continue;
-                }
-            };
-
-            if now_unix_secs() >= expires_at {
+            if Instant::now() >= deadline {
                 send_rejection(&mut send, &conn, "invite has expired", b"expired").await;
-                if !enrolled_list.is_empty() || max_uses.is_none() {
-                    break Ok(enrolled_list);
+                if state.has_enrollments() || max_uses.is_none() {
+                    break Ok(state.into_enrolled());
                 }
                 break Err(anyhow!("invite expired"));
             }
 
+            // Re-deliver an already-committed enrollment verbatim without consuming max_uses.
+            if let Some((prev, prev_tld)) = state.committed_for(&remote_id).cloned() {
+                if let Err(err) = deliver_approved_bundle(
+                    &mut send,
+                    &conn,
+                    remote_id,
+                    prev.signed_bundle,
+                    prev.name,
+                    prev.ipv4,
+                    prev_tld,
+                )
+                .await
+                {
+                    tracing::warn!(peer = %remote_id.fmt_short(), %err, "bundle re-delivery failed");
+                }
+                continue;
+            }
+            if state.is_rejected(&remote_id) {
+                send_rejection(
+                    &mut send,
+                    &conn,
+                    "enrollment previously declined for this device",
+                    b"rejected",
+                )
+                .await;
+                continue;
+            }
+
             let pending = PendingJoin {
                 endpoint_id: remote_id,
-                requested_hostname: req.hostname,
+                requested_hostname,
                 psk_matched,
             };
 
-            let decision = match approve_fn(pending).await {
-                Ok(decision) => decision,
-                Err(err) => {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let decision = match tokio::time::timeout(remaining, approve_fn(pending)).await {
+                Ok(Ok(decision)) => decision,
+                Ok(Err(err)) => {
                     on_finalize();
                     send_rejection(&mut send, &conn, &err.to_string(), b"approval error").await;
                     if max_uses == Some(1) {
@@ -348,7 +301,24 @@ impl InviteServer {
                     tracing::warn!(peer = %remote_id.fmt_short(), %err, "enrollment approval error (continuing batch)");
                     continue;
                 }
+                Err(_) => {
+                    on_finalize();
+                    send_rejection(&mut send, &conn, "invite has expired", b"expired").await;
+                    if state.has_enrollments() || max_uses.is_none() {
+                        break Ok(state.into_enrolled());
+                    }
+                    break Err(anyhow!("invite expired waiting for approval"));
+                }
             };
+
+            if Instant::now() >= deadline {
+                on_finalize();
+                send_rejection(&mut send, &conn, "invite has expired", b"expired").await;
+                if state.has_enrollments() || max_uses.is_none() {
+                    break Ok(state.into_enrolled());
+                }
+                break Err(anyhow!("invite expired before delivery"));
+            }
 
             match decision {
                 ApprovalDecision::Approve {
@@ -357,6 +327,29 @@ impl InviteServer {
                     assigned_ipv4,
                     dns_tld,
                 } => {
+                    let device = EnrolledDevice {
+                        endpoint_id: remote_id,
+                        name: assigned_name.clone(),
+                        ipv4: assigned_ipv4,
+                        serial: signed_bundle.serial(),
+                        signed_bundle: (*signed_bundle).clone(),
+                    };
+                    // Commit serial + bundle to disk BEFORE sending the signed bundle on the wire
+                    // so a joiner that drops before ACK cannot cause serial reuse or bypass max_uses.
+                    let commit_res = on_enrolled(&device).await;
+                    on_finalize();
+                    if let Err(err) = commit_res {
+                        send_rejection(
+                            &mut send,
+                            &conn,
+                            "failed to persist enrollment",
+                            b"commit error",
+                        )
+                        .await;
+                        break Err(err);
+                    }
+                    state.record_committed(device, dns_tld.clone());
+
                     let delivered = deliver_approved_bundle(
                         &mut send,
                         &conn,
@@ -367,24 +360,20 @@ impl InviteServer {
                         dns_tld,
                     )
                     .await;
-                    match delivered {
-                        Ok(device) => {
-                            let commit_res = on_enrolled(&device).await;
-                            on_finalize();
-                            commit_res?;
-                            enrolled_list.push(device);
+                    if let Err(err) = delivered {
+                        if max_uses == Some(1) {
+                            break Err(err);
                         }
-                        Err(err) => {
-                            on_finalize();
-                            if max_uses == Some(1) {
-                                break Err(err);
-                            }
-                            tracing::warn!(peer = %remote_id.fmt_short(), %err, "bundle delivery failed (continuing batch)");
-                        }
+                        tracing::warn!(
+                            peer = %remote_id.fmt_short(),
+                            %err,
+                            "bundle committed but delivery ACK failed (device may retry within invite window)"
+                        );
                     }
                 }
                 ApprovalDecision::Reject { reason } => {
                     on_finalize();
+                    state.mark_rejected(remote_id);
                     send_rejection(&mut send, &conn, &reason, b"rejected").await;
                     if max_uses == Some(1) {
                         break Err(anyhow!("enrollment rejected by admin: {reason}"));

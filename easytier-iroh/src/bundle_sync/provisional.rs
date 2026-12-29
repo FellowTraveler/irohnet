@@ -13,16 +13,17 @@
 
 use std::{
     collections::{HashMap, HashSet},
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
-use iroh::{EndpointId, endpoint::Connection};
+use iroh::{EndpointId, TransportAddr, endpoint::Connection};
 use tokio::sync::Semaphore;
 
 use super::{
     BundleRuntime,
-    wire::{CODE_SYNC_BUSY, CODE_SYNC_DONE, recv_bundle_stream, send_bundle_stream},
+    wire::{CODE_SYNC_DONE, recv_bundle_stream, send_bundle_stream},
 };
 use crate::{
     admission::CODE_PEER_NOT_ALLOWED,
@@ -30,22 +31,34 @@ use crate::{
 };
 
 const MAX_CONCURRENT_PROVISIONAL_SYNCS: usize = 4;
-const PROVISIONAL_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
+const PROVISIONAL_SYNC_TIMEOUT: Duration = Duration::from_millis(1500);
 const PROVISIONAL_COOLDOWN: Duration = Duration::from_secs(60);
 const MAX_COOLDOWN_ENTRIES: usize = 256;
+const MAX_IP_BUCKET_ENTRIES: usize = 256;
 const RATE_REFILL_PER_SEC: f64 = 8.0;
 const RATE_MAX_BURST: f64 = 16.0;
+const PER_IP_RATE_REFILL_PER_SEC: f64 = 2.0;
+const PER_IP_RATE_MAX_BURST: f64 = 6.0;
+const UNIFORM_PROVISIONAL_REJECT_REASON: &[u8] = b"peer not allowed";
 
 #[derive(Debug)]
 struct TokenBucket {
     tokens: f64,
+    max_burst: f64,
+    refill_per_sec: f64,
     last_refill: Instant,
 }
 
 impl TokenBucket {
     fn new(now: Instant) -> Self {
+        Self::with_rates(now, RATE_MAX_BURST, RATE_REFILL_PER_SEC)
+    }
+
+    fn with_rates(now: Instant, max_burst: f64, refill_per_sec: f64) -> Self {
         Self {
-            tokens: RATE_MAX_BURST,
+            tokens: max_burst,
+            max_burst,
+            refill_per_sec,
             last_refill: now,
         }
     }
@@ -54,7 +67,7 @@ impl TokenBucket {
         let elapsed = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
-        self.tokens = (self.tokens + elapsed * RATE_REFILL_PER_SEC).min(RATE_MAX_BURST);
+        self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.max_burst);
         self.last_refill = now;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
@@ -70,6 +83,7 @@ pub(super) struct ProvisionalGate {
     sem: Arc<Semaphore>,
     in_flight: Mutex<HashSet<EndpointId>>,
     rate_bucket: Mutex<TokenBucket>,
+    ip_buckets: Mutex<HashMap<IpAddr, TokenBucket>>,
     cooldowns: Mutex<HashMap<EndpointId, Instant>>,
 }
 
@@ -79,6 +93,7 @@ impl Default for ProvisionalGate {
             sem: Arc::new(Semaphore::new(MAX_CONCURRENT_PROVISIONAL_SYNCS)),
             in_flight: Mutex::new(HashSet::new()),
             rate_bucket: Mutex::new(TokenBucket::new(Instant::now())),
+            ip_buckets: Mutex::new(HashMap::new()),
             cooldowns: Mutex::new(HashMap::new()),
         }
     }
@@ -91,7 +106,14 @@ enum ReserveReject {
 }
 
 impl ProvisionalGate {
-    fn check_and_reserve(&self, remote: EndpointId, now: Instant) -> Result<(), ReserveReject> {
+    /// Enforces cooldown -> in-flight dedup -> semaphore -> per-IP rate -> global rate
+    /// so repeat probes or saturated slots never burn global tokens.
+    fn check_and_reserve(
+        &self,
+        remote: EndpointId,
+        remote_ip: Option<IpAddr>,
+        now: Instant,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, ReserveReject> {
         {
             let mut map = self.cooldowns.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(&until) = map.get(&remote) {
@@ -99,12 +121,6 @@ impl ProvisionalGate {
                     return Err(ReserveReject::Cooldown);
                 }
                 map.remove(&remote);
-            }
-        }
-        {
-            let mut bucket = self.rate_bucket.lock().unwrap_or_else(|e| e.into_inner());
-            if !bucket.take(now) {
-                return Err(ReserveReject::Busy);
             }
         }
         let inserted = self
@@ -115,7 +131,46 @@ impl ProvisionalGate {
         if !inserted {
             return Err(ReserveReject::Busy);
         }
-        Ok(())
+        let Ok(permit) = self.sem.clone().try_acquire_owned() else {
+            self.release(&remote);
+            return Err(ReserveReject::Busy);
+        };
+        if let Some(ip) = remote_ip
+            && !self.take_ip_token(ip, now)
+        {
+            self.release(&remote);
+            return Err(ReserveReject::Busy);
+        }
+        let rate_ok = self
+            .rate_bucket
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take(now);
+        if !rate_ok {
+            self.release(&remote);
+            return Err(ReserveReject::Busy);
+        }
+        Ok(permit)
+    }
+
+    fn take_ip_token(&self, ip: IpAddr, now: Instant) -> bool {
+        let mut map = self.ip_buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= MAX_IP_BUCKET_ENTRIES && !map.contains_key(&ip) {
+            map.retain(|_, b| now.saturating_duration_since(b.last_refill) < PROVISIONAL_COOLDOWN);
+            if map.len() >= MAX_IP_BUCKET_ENTRIES
+                && let Some(oldest) = map
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(&k, _)| k)
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.entry(ip)
+            .or_insert_with(|| {
+                TokenBucket::with_rates(now, PER_IP_RATE_MAX_BURST, PER_IP_RATE_REFILL_PER_SEC)
+            })
+            .take(now)
     }
 
     fn release(&self, remote: &EndpointId) {
@@ -159,21 +214,18 @@ impl BundleRuntime {
     pub(super) async fn handle_provisional_incoming(self: Arc<Self>, conn: Connection) {
         let remote = conn.remote_id();
         if self.cancel.is_cancelled() || !self.iroh.allowlist().allows_provisional_bundle() {
-            conn.close(CODE_PEER_NOT_ALLOWED, b"peer not allowed");
+            conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
             return;
         }
+        let remote_ip = remote_ip_of(&conn);
         let now = Instant::now();
-        match self.provisional.check_and_reserve(remote, now) {
-            Ok(()) => {}
-            Err(ReserveReject::Cooldown) => {
-                conn.close(CODE_PEER_NOT_ALLOWED, b"provisional peer in cooldown");
+        let _permit = match self.provisional.check_and_reserve(remote, remote_ip, now) {
+            Ok(permit) => permit,
+            Err(ReserveReject::Cooldown) | Err(ReserveReject::Busy) => {
+                conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
                 return;
             }
-            Err(ReserveReject::Busy) => {
-                conn.close(CODE_SYNC_BUSY, b"provisional sync busy");
-                return;
-            }
-        }
+        };
         struct ProvisionalGuard {
             rt: Arc<BundleRuntime>,
             remote: EndpointId,
@@ -188,17 +240,12 @@ impl BundleRuntime {
             remote,
         };
 
-        let Ok(_permit) = self.provisional.sem.clone().try_acquire_owned() else {
-            conn.close(CODE_SYNC_BUSY, b"provisional sync busy");
-            return;
-        };
-
         // Zero information leak: read and verify the caller's signed bundle BEFORE
-        // sending anything or admitting the peer.
+        // sending anything or admitting the peer. All rejections use a uniform close code/reason.
         let recv_res = tokio::select! {
             biased;
             () = self.cancel.cancelled() => {
-                conn.close(CODE_SYNC_BUSY, b"shutting down");
+                conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
                 return;
             }
             timed = tokio::time::timeout(PROVISIONAL_SYNC_TIMEOUT, recv_bundle_stream(&conn)) => timed,
@@ -208,13 +255,13 @@ impl BundleRuntime {
             Ok(Err(err)) => {
                 tracing::debug!(remote = %remote.fmt_short(), %err, "provisional peer failed to send signed bundle");
                 self.provisional.record_failure(remote, Instant::now());
-                conn.close(CODE_PEER_NOT_ALLOWED, b"invalid provisional bundle");
+                conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
                 return;
             }
             Err(_) => {
                 tracing::debug!(remote = %remote.fmt_short(), "timed out waiting for provisional signed bundle");
                 self.provisional.record_failure(remote, Instant::now());
-                conn.close(CODE_PEER_NOT_ALLOWED, b"provisional bundle timeout");
+                conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
                 return;
             }
         };
@@ -247,20 +294,27 @@ impl BundleRuntime {
                 }
                 Err(err) => {
                     tracing::error!(remote = %remote.fmt_short(), serial, %err, "failed to apply verified provisional bundle");
-                    conn.close(CODE_SYNC_BUSY, b"failed to apply bundle");
+                    conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
                 }
             },
             Ok(ProvisionalOutcome::Rejected(reason)) => {
                 tracing::warn!(remote = %remote.fmt_short(), reason, "rejected provisional peer bundle");
                 self.provisional.record_failure(remote, Instant::now());
-                conn.close(CODE_PEER_NOT_ALLOWED, reason.as_bytes());
+                conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
             }
             Err(err) => {
                 tracing::error!(remote = %remote.fmt_short(), %err, "provisional verify task panicked");
-                conn.close(CODE_SYNC_BUSY, b"internal error");
+                conn.close(CODE_PEER_NOT_ALLOWED, UNIFORM_PROVISIONAL_REJECT_REASON);
             }
         }
     }
+}
+
+fn remote_ip_of(conn: &Connection) -> Option<IpAddr> {
+    conn.paths().iter().find_map(|p| match p.remote_addr() {
+        TransportAddr::Ip(sock) => Some(sock.ip()),
+        _ => None,
+    })
 }
 
 fn verify_and_apply_provisional(
@@ -281,7 +335,9 @@ fn verify_and_apply_provisional(
     }
     match store.apply_network_bundle(peer_bytes) {
         Ok(ApplyOutcome::Applied(b)) => ProvisionalOutcome::Accepted(b.serial()),
-        Ok(ApplyOutcome::AlreadyCurrent { .. }) | Ok(ApplyOutcome::RejectedRollback { .. }) => {
+        Ok(ApplyOutcome::AlreadyCurrent { .. })
+        | Ok(ApplyOutcome::RejectedEquivocation { .. })
+        | Ok(ApplyOutcome::RejectedRollback { .. }) => {
             ProvisionalOutcome::Rejected("bundle serial is not newer")
         }
         Err(_) => ProvisionalOutcome::Rejected("bundle store rejected offered bundle"),
@@ -289,58 +345,5 @@ fn verify_and_apply_provisional(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use iroh::SecretKey;
-
-    #[test]
-    fn provisional_gate_enforces_in_flight_dedup_and_cooldown_expiry() {
-        let gate = ProvisionalGate::default();
-        let peer = SecretKey::generate().public();
-        let t0 = Instant::now();
-
-        assert_eq!(gate.check_and_reserve(peer, t0), Ok(()));
-        assert_eq!(gate.check_and_reserve(peer, t0), Err(ReserveReject::Busy));
-        gate.release(&peer);
-
-        gate.record_failure(peer, t0);
-        assert!(gate.is_in_cooldown(&peer, t0 + Duration::from_secs(1)));
-        assert_eq!(
-            gate.check_and_reserve(peer, t0 + Duration::from_secs(10)),
-            Err(ReserveReject::Cooldown)
-        );
-
-        let after = t0 + PROVISIONAL_COOLDOWN + Duration::from_secs(1);
-        assert!(!gate.is_in_cooldown(&peer, after));
-        assert_eq!(gate.check_and_reserve(peer, after), Ok(()));
-        gate.release(&peer);
-    }
-
-    #[test]
-    fn provisional_gate_bounds_cooldown_map_and_rate_limits_bursts() {
-        let gate = ProvisionalGate::default();
-        let t0 = Instant::now();
-
-        for i in 0..(MAX_COOLDOWN_ENTRIES + 32) {
-            let peer = SecretKey::generate().public();
-            gate.record_failure(peer, t0 + Duration::from_millis(i as u64));
-        }
-        assert!(
-            gate.cooldowns.lock().unwrap().len() <= MAX_COOLDOWN_ENTRIES,
-            "cooldown map exceeded hard bound"
-        );
-
-        let mut bucket = TokenBucket::new(t0);
-        for _ in 0..(RATE_MAX_BURST as usize) {
-            assert!(bucket.take(t0));
-        }
-        assert!(
-            !bucket.take(t0),
-            "burst above RATE_MAX_BURST must be rejected"
-        );
-        assert!(
-            bucket.take(t0 + Duration::from_secs(1)),
-            "bucket should refill after 1 second"
-        );
-    }
-}
+#[path = "provisional_tests.rs"]
+mod tests;

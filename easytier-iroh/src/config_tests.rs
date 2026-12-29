@@ -622,4 +622,11 @@ fn resolve_with_bundle_scopes_easytier_dial_peers_to_policy_while_keeping_full_g
         admin.public()
     );
     assert!(NodeConfig::from_toml_str(&bad_idle).is_err());
+
+    // NodeConfig Debug must redact relay_auth_token.
+    let mut secret_cfg = cfg;
+    secret_cfg.relay_auth_token = Some("super-secret-bearer-token-value".to_owned());
+    let dbg = format!("{secret_cfg:?}");
+    assert!(dbg.contains("<redacted>"));
+    assert!(!dbg.contains("super-secret-bearer-token-value"));
 }
