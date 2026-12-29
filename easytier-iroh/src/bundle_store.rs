@@ -189,7 +189,7 @@ impl BundleStore {
         // and brick subsequent daemon startups. On crash between the two writes,
         // `BundleStore::load` observes the newer `bundle.signed` and cleanly advances `.serial`.
         if persist_bundle_file {
-            atomic_write(&self.bundle_path, candidate.raw_bytes())?;
+            atomic_write_with_mode(&self.bundle_path, candidate.raw_bytes(), 0o640)?;
         }
         write_serial_state(&self.serial_state_path, offered_serial)?;
 
@@ -288,7 +288,7 @@ fn read_serial_state(path: &Path) -> anyhow::Result<Option<u64>> {
 }
 
 fn write_serial_state(path: &Path, serial: u64) -> anyhow::Result<()> {
-    atomic_write(path, format!("{serial}\n").as_bytes())
+    atomic_write_with_mode(path, format!("{serial}\n").as_bytes(), 0o640)
 }
 
 /// Atomically writes `content` to `path` with mode `0644` (Unix) using a random

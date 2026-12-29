@@ -31,6 +31,11 @@ ProtectKernelLogs=yes
 RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+ProtectProc=invisible
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 DevicePolicy=closed
@@ -38,7 +43,7 @@ DeviceAllow=/dev/net/tun rw
 StateDirectory=irohnet/%i
 StateDirectoryMode=0750
 RuntimeDirectory=irohnet/%i
-RuntimeDirectoryMode=0755
+RuntimeDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

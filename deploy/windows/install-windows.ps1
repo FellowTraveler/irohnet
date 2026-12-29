@@ -64,8 +64,24 @@ if ($null -ne $running) {
     Start-Sleep -Milliseconds 500
 }
 
+foreach ($dir in @($InstallDir, $DataDir)) {
+    if (Test-Path -LiteralPath $dir) {
+        $item = Get-Item -LiteralPath $dir -Force
+        if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw "Refusing to install into symlink/junction reparse point: $dir"
+        }
+    }
+}
+
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+
+foreach ($dir in @($InstallDir, $DataDir)) {
+    $item = Get-Item -LiteralPath $dir -Force
+    if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to use symlink/junction reparse point: $dir"
+    }
+}
 
 Copy-Item -Force $BinaryPath $installedExe
 Unblock-File -Path $installedExe -ErrorAction SilentlyContinue
@@ -77,8 +93,13 @@ if ($WintunDll -ne "") {
     throw "wintun.dll not found beside irohnet.exe or in $InstallDir (pass -WintunDll <path-to-amd64-wintun.dll>)"
 }
 
-# Restrict C:\ProgramData\irohnet to SYSTEM and Administrators only.
-& icacls $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" | Out-Null
+# Take ownership and recursively restrict C:\ProgramData\irohnet (without following
+# symlinks/junctions via /L) so pre-created files cannot hijack the SYSTEM service.
+& icacls $DataDir /setowner "*S-1-5-32-544" /T /L /C | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "icacls failed to set ownership on $DataDir (exit $LASTEXITCODE)"
+}
+& icacls $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)(F)" "*S-1-5-32-544:(OI)(CI)(F)" /T /L | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "icacls failed to set ACLs on $DataDir (exit $LASTEXITCODE)"
 }
@@ -120,7 +141,15 @@ if ($shouldRegisterTask) {
 }
 
 Write-Host "Installed irohnet.exe and wintun.dll to $InstallDir (config dir: $DataDir)."
-if ($shouldRegisterTask -and (Test-Path $cfg)) {
+if ($shouldRegisterTask -and (Test-Path -LiteralPath $cfg)) {
+    $cfgItem = Get-Item -LiteralPath $cfg -Force
+    if (($cfgItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+        throw "Refusing to start SYSTEM task with reparse-point config: $cfg"
+    }
+    $cfgOwnerSid = (Get-Acl -LiteralPath $cfg).GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+    if ($cfgOwnerSid -notin @("S-1-5-18", "S-1-5-32-544")) {
+        throw "Refusing to start SYSTEM task with untrusted config owner SID '$cfgOwnerSid' on $cfg"
+    }
     Start-ScheduledTask -TaskName "irohnet"
     Write-Host "Started Scheduled Task 'irohnet'. Check status with: & `"$installedExe`" status"
 } else {

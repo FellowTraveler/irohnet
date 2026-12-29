@@ -41,6 +41,11 @@ const PUBLIC_ID_MODE: u32 = 0o644;
 /// Number of lowercase hex characters encoding a 32-byte Ed25519 secret key.
 const SECRET_HEX_LEN: usize = 64;
 
+#[cfg(windows)]
+pub(crate) fn current_windows_user_sid() -> anyhow::Result<String> {
+    platform::current_process_user_sid()
+}
+
 /// A loaded device key paired with the open exclusive lock on its key file.
 ///
 /// Dropping this handle releases the lock so a restarted daemon can bind the

@@ -37,8 +37,8 @@ if [[ -z "$SRC_BIN" || ! -f "$SRC_BIN" || ! -x "$SRC_BIN" ]]; then
 fi
 
 install -d -m 0755 /usr/local/bin
-install -d -m 0755 -o root -g wheel "$CONFIG_DIR"
-install -d -m 0755 -o root -g wheel "$LOG_DIR"
+install -d -m 0750 -o root -g admin "$CONFIG_DIR"
+install -d -m 0750 -o root -g admin "$LOG_DIR"
 install -m 0755 -o root -g wheel "$SRC_BIN" "$INSTALL_BIN"
 ln -sfn "$INSTALL_BIN" "$MESHCTL_LINK"
 

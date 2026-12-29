@@ -167,6 +167,92 @@ pub(crate) fn ensure_system_account(username: &str) -> anyhow::Result<SystemAcco
     anyhow::bail!("--system is only supported on Linux (omit --system on this OS)")
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn reject_symlink_ancestors(base: &Path, target: &Path) -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    ensure!(
+        !std::fs::symlink_metadata(base)
+            .with_context(|| format!("failed to inspect {}", base.display()))?
+            .file_type()
+            .is_symlink(),
+        "refusing symlink at {}",
+        base.display()
+    );
+    if let Ok(rel) = target.strip_prefix(base) {
+        let mut cur = base.to_path_buf();
+        for comp in rel.components() {
+            cur.push(comp);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "refusing symlink component at {}",
+                    cur.display()
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Opens `path` with `O_NOFOLLOW | O_CLOEXEC` and applies `fchown` + `fchmod`
+/// directly on the open descriptor to prevent symlink-following privilege escalation.
+#[cfg(any(target_os = "linux", all(unix, test)))]
+fn set_owner_mode_nofollow(
+    path: &Path,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    expect_dir: bool,
+) -> anyhow::Result<()> {
+    use std::{
+        fs::OpenOptions,
+        os::unix::{fs::OpenOptionsExt as _, io::AsRawFd as _},
+    };
+
+    use anyhow::Context as _;
+
+    let mut flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if expect_dir {
+        flags |= libc::O_DIRECTORY;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to open {} without following symlinks",
+                path.display()
+            )
+        })?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to stat {}", path.display()))?;
+    if expect_dir {
+        ensure!(meta.is_dir(), "{} is not a directory", path.display());
+    } else {
+        ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    }
+    let fd = file.as_raw_fd();
+    // SAFETY: `fd` is a valid open descriptor owned by `file`.
+    let rc_chown = unsafe { libc::fchown(fd, uid as libc::uid_t, gid as libc::gid_t) };
+    ensure!(
+        rc_chown == 0,
+        "fchown {} to {uid}:{gid} failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: `fd` is a valid open descriptor owned by `file`.
+    let rc_chmod = unsafe { libc::fchmod(fd, mode as libc::mode_t) };
+    ensure!(
+        rc_chmod == 0,
+        "fchmod {} to {mode:04o} failed: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+    Ok(())
+}
+
 /// Sets ownership and permissions on all config/state directories and files in
 /// `--system` mode so `/etc` remains read-only (`root:<group> 0750`, key `0440`,
 /// `node.toml` `0640`) while the service home holds writable bundle state (`0640`).
@@ -176,18 +262,11 @@ pub(crate) fn apply_system_permissions(
     paths: &JoinPaths,
     serial_path: &Path,
 ) -> anyhow::Result<()> {
-    use std::{fs, os::unix::fs::PermissionsExt as _};
-
-    use anyhow::Context as _;
     use easytier_iroh::key_store::public_id_path;
 
-    let set_owner_mode = |path: &Path, uid: u32, gid: u32, mode: u32| -> anyhow::Result<()> {
-        std::os::unix::fs::chown(path, Some(uid), Some(gid))
-            .with_context(|| format!("failed to chown {} to {uid}:{gid}", path.display()))?;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))
-            .with_context(|| format!("failed to chmod {} to {mode:04o}", path.display()))?;
-        Ok(())
-    };
+    reject_symlink_ancestors(&account.home_dir, &paths.state_dir)?;
+    reject_symlink_ancestors(&paths.state_dir, &paths.bundle_path)?;
+    reject_symlink_ancestors(&paths.state_dir, serial_path)?;
 
     if let Some(parent) = paths.config_dir.parent()
         && parent == Path::new(DEFAULT_CONFIG_DIR)
@@ -195,23 +274,23 @@ pub(crate) fn apply_system_permissions(
     {
         // Keep the shared `/etc/irohnet` parent traversable across multiple
         // `--multi` instances that may run under distinct service accounts.
-        set_owner_mode(parent, 0, 0, 0o755)?;
+        set_owner_mode_nofollow(parent, 0, 0, 0o755, true)?;
     }
-    set_owner_mode(&paths.config_dir, 0, account.gid, 0o750)?;
-    set_owner_mode(&paths.key_path, 0, account.gid, 0o440)?;
+    set_owner_mode_nofollow(&paths.config_dir, 0, account.gid, 0o750, true)?;
+    set_owner_mode_nofollow(&paths.key_path, 0, account.gid, 0o440, false)?;
     let pub_path = public_id_path(&paths.key_path);
     if pub_path.exists() {
-        set_owner_mode(&pub_path, 0, account.gid, 0o644)?;
+        set_owner_mode_nofollow(&pub_path, 0, account.gid, 0o644, false)?;
     }
-    set_owner_mode(&paths.node_toml_path, 0, account.gid, 0o640)?;
+    set_owner_mode_nofollow(&paths.node_toml_path, 0, account.gid, 0o640, false)?;
 
     if paths.state_dir != account.home_dir && account.home_dir.exists() {
-        set_owner_mode(&account.home_dir, account.uid, account.gid, 0o750)?;
+        set_owner_mode_nofollow(&account.home_dir, account.uid, account.gid, 0o750, true)?;
     }
-    set_owner_mode(&paths.state_dir, account.uid, account.gid, 0o750)?;
-    set_owner_mode(&paths.bundle_path, account.uid, account.gid, 0o640)?;
-    if serial_path.exists() {
-        set_owner_mode(serial_path, account.uid, account.gid, 0o640)?;
+    set_owner_mode_nofollow(&paths.state_dir, account.uid, account.gid, 0o750, true)?;
+    set_owner_mode_nofollow(&paths.bundle_path, account.uid, account.gid, 0o640, false)?;
+    if std::fs::symlink_metadata(serial_path).is_ok() {
+        set_owner_mode_nofollow(serial_path, account.uid, account.gid, 0o640, false)?;
     }
     Ok(())
 }
@@ -274,74 +353,5 @@ fn lookup_passwd(username: &str) -> anyhow::Result<Option<SystemAccount>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn validates_system_usernames_and_multi_names() {
-        assert!(validate_system_username("irohnet").is_ok());
-        assert!(validate_system_username("_svc-agent_1").is_ok());
-        assert!(validate_system_username("").is_err());
-        assert!(validate_system_username("Root").is_err());
-        assert!(validate_system_username("../evil").is_err());
-        assert!(validate_system_username("bad user").is_err());
-
-        assert!(validate_multi_name("corp").is_ok());
-        assert!(validate_multi_name("net-1_prod").is_ok());
-        assert!(validate_multi_name("").is_err());
-        assert!(validate_multi_name("a/b").is_err());
-        assert!(validate_multi_name("..").is_err());
-        assert!(validate_multi_name("-leading-dash").is_err());
-    }
-
-    #[test]
-    fn plans_single_and_multi_system_paths_correctly() {
-        let single =
-            plan_join_paths(None, Some(Path::new("/var/lib/irohnet")), None, None).unwrap();
-        assert_eq!(single.config_dir, PathBuf::from(DEFAULT_CONFIG_DIR));
-        assert_eq!(single.state_dir, PathBuf::from("/var/lib/irohnet"));
-        assert_eq!(
-            single.bundle_path,
-            PathBuf::from("/var/lib/irohnet/bundle.signed")
-        );
-        assert_eq!(
-            single.status_socket,
-            PathBuf::from("/run/irohnet/status.sock")
-        );
-
-        let multi = plan_join_paths(
-            None,
-            Some(Path::new("/var/lib/meshsvc")),
-            Some("corp"),
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            multi.config_dir,
-            PathBuf::from(DEFAULT_CONFIG_DIR).join("corp")
-        );
-        assert_eq!(multi.state_dir, PathBuf::from("/var/lib/meshsvc/corp"));
-        assert_eq!(
-            multi.bundle_path,
-            PathBuf::from("/var/lib/meshsvc/corp/bundle.signed")
-        );
-        assert_eq!(
-            multi.status_socket,
-            PathBuf::from("/run/irohnet/corp/status.sock")
-        );
-    }
-
-    #[test]
-    fn normalizes_placeholder_system_home_dirs_to_var_lib() {
-        for bad in ["", "/", "/nonexistent", "/dev/null", "/var/empty"] {
-            assert_eq!(
-                normalize_system_home("irohnet", PathBuf::from(bad)),
-                PathBuf::from("/var/lib/irohnet")
-            );
-        }
-        assert_eq!(
-            normalize_system_home("svc", PathBuf::from("/var/lib/custom-svc")),
-            PathBuf::from("/var/lib/custom-svc")
-        );
-    }
-}
+#[path = "system_install_tests.rs"]
+mod tests;

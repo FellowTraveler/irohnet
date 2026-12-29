@@ -1,7 +1,11 @@
 //! Windows Named Pipe implementation for [`super::StatusServer`] and [`super::query_status`].
 
 use std::{
+    ffi::OsStr,
+    io,
+    os::windows::ffi::OsStrExt as _,
     path::{Path, PathBuf},
+    ptr,
     sync::{Arc, Mutex},
 };
 
@@ -13,6 +17,13 @@ use tokio::{
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
+use windows_sys::Win32::{
+    Foundation::LocalFree,
+    Security::{
+        Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+        PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+    },
+};
 
 use super::{
     ACCEPT_ERROR_BACKOFF, IO_TIMEOUT, MAX_CONCURRENT_CLIENTS, MAX_STATUS_BYTES, SnapshotCache,
@@ -27,8 +38,8 @@ pub struct StatusServer {
 }
 
 impl StatusServer {
-    /// Creates the exclusive first instance of a Windows Named Pipe at `pipe_path`.
-    /// Fails if another running `irohnet` daemon already owns the same pipe name.
+    /// Creates the exclusive first instance of a Windows Named Pipe at `pipe_path`
+    /// (outbound-only, restricted to SYSTEM, Administrators, and the process owner).
     pub fn bind(pipe_path: PathBuf, provider: StatusProvider) -> anyhow::Result<Self> {
         let pipe_str = pipe_path.to_str().ok_or_else(|| {
             anyhow::anyhow!("invalid UTF-8 status pipe path {}", pipe_path.display())
@@ -38,16 +49,12 @@ impl StatusServer {
             "Windows status_socket_path must be a named pipe (e.g. \\\\.\\pipe\\irohnet-status), got {}",
             pipe_path.display()
         );
-        let first_instance = ServerOptions::new()
-            .first_pipe_instance(true)
-            .reject_remote_clients(true)
-            .create(&pipe_path)
-            .with_context(|| {
-                format!(
-                    "failed to create status named pipe {} (is another daemon running?)",
-                    pipe_path.display()
-                )
-            })?;
+        let first_instance = create_hardened_pipe(&pipe_path, true).with_context(|| {
+            format!(
+                "failed to create status named pipe {} (is another daemon running?)",
+                pipe_path.display()
+            )
+        })?;
         Ok(Self {
             first_instance,
             pipe_path,
@@ -81,10 +88,7 @@ impl StatusServer {
                     continue;
                 }
                 let client_pipe = server;
-                match ServerOptions::new()
-                    .reject_remote_clients(true)
-                    .create(&self.pipe_path)
-                {
+                match create_hardened_pipe(&self.pipe_path, false) {
                     Ok(next) => server = next,
                     Err(err) => {
                         tracing::warn!(%err, "failed to create next status pipe instance");
@@ -112,12 +116,70 @@ impl StatusServer {
     }
 }
 
+fn create_hardened_pipe(pipe_path: &Path, first: bool) -> anyhow::Result<NamedPipeServer> {
+    let sddl = match crate::key_store::current_windows_user_sid() {
+        Ok(sid) if sid != "S-1-5-18" && sid != "S-1-5-32-544" => {
+            format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;{sid})")
+        }
+        _ => "D:(A;;GA;;;SY)(A;;GA;;;BA)".to_owned(),
+    };
+    let wide: Vec<u16> = OsStr::new(&sddl)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated UTF-16; `ConvertStringSecurityDescriptorToSecurityDescriptorW`
+    // allocates `sd` which we free via `LocalFree` after `create_with_security_attributes_raw`.
+    let ok = unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide.as_ptr(),
+            SDDL_REVISION_1,
+            &mut sd,
+            ptr::null_mut(),
+        )
+    };
+    ensure!(
+        ok != 0 && !sd.is_null(),
+        "failed to build Windows named pipe security descriptor: {}",
+        io::Error::last_os_error()
+    );
+    struct SdGuard(PSECURITY_DESCRIPTOR);
+    impl Drop for SdGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`.
+            unsafe {
+                LocalFree(self.0);
+            }
+        }
+    }
+    let _guard = SdGuard(sd);
+
+    let mut sa = SECURITY_ATTRIBUTES {
+        nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd,
+        bInheritHandle: 0,
+    };
+    let mut opts = ServerOptions::new();
+    opts.access_inbound(false)
+        .access_outbound(true)
+        .first_pipe_instance(first)
+        .reject_remote_clients(true);
+    // SAFETY: `sa` and its `lpSecurityDescriptor` remain valid for the duration of this call.
+    let server = unsafe {
+        opts.create_with_security_attributes_raw(
+            pipe_path,
+            (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
+        )
+    }?;
+    Ok(server)
+}
+
 /// Connects to a running daemon's Windows Named Pipe and reads its [`StatusSnapshot`].
 pub async fn query_status(pipe_path: &Path) -> anyhow::Result<StatusSnapshot> {
     const ERROR_PIPE_BUSY: i32 = 231;
     let client = tokio::time::timeout(IO_TIMEOUT, async {
         loop {
-            match ClientOptions::new().open(pipe_path) {
+            match ClientOptions::new().read(true).write(false).open(pipe_path) {
                 Ok(c) => return Ok(c),
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
                     tokio::time::sleep(std::time::Duration::from_millis(25)).await;

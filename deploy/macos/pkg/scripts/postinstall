@@ -9,8 +9,8 @@ PLIST="/Library/LaunchDaemons/com.irohnet.daemon.plist"
 SHARE_DIR="/usr/local/share/irohnet"
 LEGACY_NEWSYSLOG="/etc/newsyslog.d/irohnet.conf"
 
-install -d -m 0755 -o root -g wheel "$CONFIG_DIR"
-install -d -m 0755 -o root -g wheel "$LOG_DIR"
+install -d -m 0750 -o root -g admin "$CONFIG_DIR"
+install -d -m 0750 -o root -g admin "$LOG_DIR"
 if [[ -f "$SHARE_DIR/node.toml.example" ]]; then
   install -m 0644 -o root -g wheel "$SHARE_DIR/node.toml.example" "$CONFIG_DIR/node.toml.example"
 fi

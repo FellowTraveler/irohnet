@@ -28,6 +28,12 @@
   <key>ThrottleInterval</key>
   <integer>5</integer>
 
+  <key>WorkingDirectory</key>
+  <string>/var/empty</string>
+
+  <key>Umask</key>
+  <integer>23</integer>
+
   <key>SoftResourceLimits</key>
   <dict>
     <key>NumberOfFiles</key>

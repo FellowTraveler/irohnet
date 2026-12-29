@@ -50,8 +50,15 @@ impl StatusServer {
         let euid = unsafe { libc::geteuid() };
         if euid == 0 {
             ensure!(
-                parent_meta.uid() == 0 && (parent_mode & 0o002 == 0),
-                "refusing to bind root status socket {} in untrusted/world-writable directory {}",
+                parent_meta.uid() == 0 && (parent_mode & 0o022 == 0),
+                "refusing to bind root status socket {} in untrusted/group-or-world-writable directory {}",
+                socket_path.display(),
+                parent.display()
+            );
+        } else {
+            ensure!(
+                parent_meta.uid() == euid && (parent_mode & 0o002 == 0),
+                "refusing to bind status socket {} in directory {} not owned by uid {euid} or world-writable",
                 socket_path.display(),
                 parent.display()
             );
@@ -113,7 +120,13 @@ impl StatusServer {
             "status socket path {} changed unexpectedly after bind",
             socket_path.display()
         );
-        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666)).with_context(
+        #[cfg(target_os = "macos")]
+        if euid == 0
+            && let Some(admin_gid) = lookup_admin_gid()
+        {
+            let _ = std::os::unix::fs::lchown(&socket_path, None, Some(admin_gid));
+        }
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o660)).with_context(
             || {
                 format!(
                     "failed to set permissions on status socket {}",
@@ -206,4 +219,28 @@ pub async fn query_status(socket_path: &Path) -> anyhow::Result<StatusSnapshot> 
         "status response exceeded {MAX_STATUS_BYTES} bytes"
     );
     serde_json::from_slice(&buf).context("failed to decode status JSON")
+}
+
+#[cfg(target_os = "macos")]
+fn lookup_admin_gid() -> Option<u32> {
+    let cname = std::ffi::CString::new("admin").ok()?;
+    let mut buf = vec![0u8; 4096];
+    let mut grp = std::mem::MaybeUninit::<libc::group>::uninit();
+    let mut result: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: `getgrnam_r` populates our owned `grp` and `buf` and sets `result`.
+    let rc = unsafe {
+        libc::getgrnam_r(
+            cname.as_ptr(),
+            grp.as_mut_ptr(),
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() {
+        // SAFETY: `result` is non-null and `rc == 0`.
+        Some(unsafe { grp.assume_init().gr_gid })
+    } else {
+        None
+    }
 }
