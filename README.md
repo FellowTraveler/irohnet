@@ -194,13 +194,13 @@ with `wintun.dll`, `SHA256SUMS.txt`, and SLSA build provenance attestations).
 and the `irohnet` system account via `sysusers.d`):
 
 ```sh
-sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.5/irohnet-0.1.5-1.$(uname -m).rpm"
+sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.6/irohnet-0.1.6-1.$(uname -m).rpm"
 ```
 
 Bootstrap a new Linux server in 3 commands (with a PSK batch invite):
 
 ```sh
-sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.5/irohnet-0.1.5-1.$(uname -m).rpm"
+sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.6/irohnet-0.1.6-1.$(uname -m).rpm"
 printf '%s\n' "$INVITE_URI" | sudo irohnet join --system irohnet --psk-file "$PSK_FILE" -
 sudo systemctl enable --now irohnet
 ```
@@ -210,11 +210,11 @@ sudo systemctl enable --now irohnet
 
 ```sh
 ARCH=$(uname -m | sed 's/arm64/aarch64/')
-curl -fsSLO "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.5/irohnet-0.1.5-${ARCH}-apple-darwin.pkg"
-sudo installer -pkg "irohnet-0.1.5-${ARCH}-apple-darwin.pkg" -target /
+curl -fsSLO "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.6/irohnet-0.1.6-${ARCH}-apple-darwin.pkg"
+sudo installer -pkg "irohnet-0.1.6-${ARCH}-apple-darwin.pkg" -target /
 ```
 
-**Windows** — download `irohnet-0.1.5-x86_64-pc-windows-msvc.zip` (includes Authenticode-signed
+**Windows** — download `irohnet-0.1.6-x86_64-pc-windows-msvc.zip` (includes Authenticode-signed
 `irohnet.exe` and PowerShell scripts, WHQL-signed `wintun.dll`, `deploy\windows\trust-signing-cert.ps1`,
 and `deploy\windows\install-windows.ps1` with a boot-time `SYSTEM` Scheduled Task); see
 [docs/WINDOWS.md](docs/WINDOWS.md).
