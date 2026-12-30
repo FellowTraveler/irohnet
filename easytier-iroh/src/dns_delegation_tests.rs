@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::net::{TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
 use super::{
@@ -44,9 +44,9 @@ async fn spawn_mock_upstream(
     payload_tag: Vec<u8>,
     cancel: CancellationToken,
 ) -> SocketAddr {
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let addr = udp.local_addr().unwrap();
-    let tcp = TcpListener::bind(addr).await.unwrap();
+    let (udp, tcp, addr) = bind_udp_and_tcp("127.0.0.1:0".parse().unwrap())
+        .await
+        .unwrap();
 
     let tag_udp = payload_tag.clone();
     let cancel_udp = cancel.clone();

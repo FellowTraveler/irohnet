@@ -126,26 +126,36 @@ impl MeshDnsServer {
     }
 }
 
-async fn bind_udp_and_tcp(
+pub(crate) async fn bind_udp_and_tcp(
     listen_addr: SocketAddr,
 ) -> anyhow::Result<(UdpSocket, TcpListener, SocketAddr)> {
-    let attempts = if listen_addr.port() == 0 { 8 } else { 1 };
+    let attempts = if listen_addr.port() == 0 { 16 } else { 1 };
     let mut last_err: Option<anyhow::Error> = None;
     for _ in 0..attempts {
-        let udp = UdpSocket::bind(listen_addr)
+        // Bind TCP first when asking for an ephemeral port: on Windows, Hyper-V /
+        // WinNAT excludes TCP port ranges that UDP port 0 can still allocate,
+        // causing a follow-up TcpListener::bind on the same port to fail with
+        // WSAEACCES (PermissionDenied).
+        let tcp = TcpListener::bind(listen_addr)
             .await
-            .with_context(|| format!("failed to bind mesh DNS UDP socket on {listen_addr}"))?;
-        let local_addr = udp
+            .with_context(|| format!("failed to bind mesh DNS TCP listener on {listen_addr}"))?;
+        let local_addr = tcp
             .local_addr()
             .context("failed to read bound mesh DNS address")?;
-        match TcpListener::bind(local_addr).await {
-            Ok(tcp) => return Ok((udp, tcp, local_addr)),
-            Err(err) if listen_addr.port() == 0 && err.kind() == io::ErrorKind::AddrInUse => {
+        match UdpSocket::bind(local_addr).await {
+            Ok(udp) => return Ok((udp, tcp, local_addr)),
+            Err(err)
+                if listen_addr.port() == 0
+                    && matches!(
+                        err.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
                 last_err = Some(err.into());
             }
             Err(err) => {
                 return Err(err).with_context(|| {
-                    format!("failed to bind mesh DNS TCP listener on {local_addr}")
+                    format!("failed to bind mesh DNS UDP socket on {local_addr}")
                 });
             }
         }
