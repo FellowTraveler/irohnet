@@ -27,6 +27,8 @@ pub async fn cmd_status(
         let primary = PathBuf::from(DEFAULT_STATUS_SOCKET);
         if primary.exists() {
             primary
+        } else if cfg!(target_os = "linux") && PathBuf::from("/run/irohnet/status.sock").exists() {
+            PathBuf::from("/run/irohnet/status.sock")
         } else if cfg!(target_os = "linux") && PathBuf::from("/var/run/irohnet.sock").exists() {
             PathBuf::from("/var/run/irohnet.sock")
         } else {
