@@ -119,7 +119,7 @@ pub fn encrypt_secret_key_with_params(
 
     let kek = derive_kek(passphrase, &salt, m_cost_kib, t_cost, p_cost)?;
     let pubkey = secret.public();
-    let aad = build_aad(&pubkey);
+    let aad = build_aad(&pubkey, m_cost_kib, t_cost, p_cost, &salt);
     let seed = Zeroizing::new(secret.to_bytes());
 
     let cipher = XChaCha20Poly1305::new_from_slice(&*kek)
@@ -168,7 +168,7 @@ pub fn decrypt_secret_key(raw: &str, passphrase: &str) -> anyhow::Result<SecretK
         .context("invalid ciphertext_hex in encrypted key")?;
 
     let kek = derive_kek(passphrase, &salt, env.m_cost_kib, env.t_cost, env.p_cost)?;
-    let aad = build_aad(&env.pubkey);
+    let aad = build_aad(&env.pubkey, env.m_cost_kib, env.t_cost, env.p_cost, &salt);
     let cipher = XChaCha20Poly1305::new_from_slice(&*kek)
         .map_err(|_| anyhow!("failed to initialize XChaCha20-Poly1305 cipher"))?;
     let nonce = XNonce::from_slice(&nonce_bytes);
@@ -232,10 +232,23 @@ fn derive_kek(
     Ok(kek)
 }
 
-fn build_aad(pubkey: &EndpointId) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(ENCRYPTED_KEY_FORMAT.len() + 1 + 32);
+fn build_aad(
+    pubkey: &EndpointId,
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+    salt: &[u8; SALT_BYTES],
+) -> Vec<u8> {
+    let mut aad =
+        Vec::with_capacity(ENCRYPTED_KEY_FORMAT.len() + KDF_NAME.len() + 2 + 12 + SALT_BYTES + 32);
     aad.extend_from_slice(ENCRYPTED_KEY_FORMAT.as_bytes());
     aad.push(b'|');
+    aad.extend_from_slice(KDF_NAME.as_bytes());
+    aad.push(b'|');
+    aad.extend_from_slice(&m_cost_kib.to_be_bytes());
+    aad.extend_from_slice(&t_cost.to_be_bytes());
+    aad.extend_from_slice(&p_cost.to_be_bytes());
+    aad.extend_from_slice(salt);
     aad.extend_from_slice(pubkey.as_bytes());
     aad
 }

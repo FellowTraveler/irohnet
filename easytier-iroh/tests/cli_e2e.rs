@@ -228,9 +228,9 @@ dns_listen_addr = "127.0.0.1:10053"
 fn cli_encrypted_admin_key_keygen_migrate_and_sign_e2e() {
     let dir = tempfile::tempdir().unwrap();
     let pass_file = dir.path().join("pass.txt");
-    let wrong_pass_file = dir.path().join("wrong.txt");
+    let wrong_file = dir.path().join("wrong.txt");
     fs::write(&pass_file, "super-secret-admin-passphrase\n").unwrap();
-    fs::write(&wrong_pass_file, "wrong-admin-passphrase-1234\n").unwrap();
+    fs::write(&wrong_file, "wrong-admin-passphrase-1234\n").unwrap();
 
     let run = |args: &[&str]| {
         Command::new(irohnet_bin())
@@ -239,17 +239,16 @@ fn cli_encrypted_admin_key_keygen_migrate_and_sign_e2e() {
             .output()
             .unwrap()
     };
+    let (pass_s, wrong_s) = (pass_file.to_str().unwrap(), wrong_file.to_str().unwrap());
 
     // 1. Fresh encrypted keygen + bundle sign/verify.
     let enc_key = dir.path().join("admin-enc.key");
-    let enc_key_s = enc_key.to_str().unwrap();
-    let pass_s = pass_file.to_str().unwrap();
-    let wrong_s = wrong_pass_file.to_str().unwrap();
+    let enc_s = enc_key.to_str().unwrap();
     let out = run(&[
         "bundle",
         "keygen",
         "--out",
-        enc_key_s,
+        enc_s,
         "--encrypt",
         "--passphrase-file",
         pass_s,
@@ -277,7 +276,7 @@ fn cli_encrypted_admin_key_keygen_migrate_and_sign_e2e() {
         .to_owned();
 
     let bundle_toml = dir.path().join("bundle.toml");
-    let bundle_toml_s = bundle_toml.to_str().unwrap();
+    let toml_s = bundle_toml.to_str().unwrap();
     fs::write(
         &bundle_toml,
         format!(
@@ -287,20 +286,20 @@ fn cli_encrypted_admin_key_keygen_migrate_and_sign_e2e() {
         ),
     )
     .unwrap();
-    let bundle_signed = dir.path().join("bundle.signed");
-    let bundle_signed_s = bundle_signed.to_str().unwrap();
+    let signed1 = dir.path().join("bundle.signed");
+    let s1 = signed1.to_str().unwrap();
 
-    // Missing or wrong passphrase must fail closed.
+    // Missing or wrong passphrase must fail closed; correct passphrase succeeds.
     assert!(
         !run(&[
             "bundle",
             "sign",
             "--admin-key",
-            enc_key_s,
+            enc_s,
             "--in",
-            bundle_toml_s,
+            toml_s,
             "--out",
-            bundle_signed_s
+            s1
         ])
         .status
         .success()
@@ -310,103 +309,95 @@ fn cli_encrypted_admin_key_keygen_migrate_and_sign_e2e() {
             "bundle",
             "sign",
             "--admin-key",
-            enc_key_s,
+            enc_s,
             "--passphrase-file",
             wrong_s,
             "--in",
-            bundle_toml_s,
+            toml_s,
             "--out",
-            bundle_signed_s
+            s1
         ])
         .status
         .success()
     );
-
-    // Correct passphrase signs & verifies cleanly.
-    let sign_ok = run(&[
+    let ok = run(&[
         "bundle",
         "sign",
         "--admin-key",
-        enc_key_s,
+        enc_s,
         "--passphrase-file",
         pass_s,
         "--in",
-        bundle_toml_s,
+        toml_s,
         "--out",
-        bundle_signed_s,
+        s1,
     ]);
     assert!(
-        sign_ok.status.success(),
+        ok.status.success(),
         "{}",
-        String::from_utf8_lossy(&sign_ok.stderr)
+        String::from_utf8_lossy(&ok.stderr)
     );
     assert!(
-        run(&[
-            "bundle",
-            "verify",
-            "--admin-pubkey",
-            &enc_pub,
-            "--in",
-            bundle_signed_s
-        ])
-        .status
-        .success()
+        run(&["bundle", "verify", "--admin-pubkey", &enc_pub, "--in", s1])
+            .status
+            .success()
     );
 
     // 2. Migrate an existing raw admin.key in place via `bundle encrypt-key`.
     let raw_key = dir.path().join("admin-raw.key");
-    let raw_key_s = raw_key.to_str().unwrap();
-    assert!(
-        run(&["bundle", "keygen", "--out", raw_key_s])
-            .status
-            .success()
-    );
+    let raw_s = raw_key.to_str().unwrap();
+    assert!(run(&["bundle", "keygen", "--out", raw_s]).status.success());
     let raw_pub = fs::read_to_string(dir.path().join("admin-raw.pub"))
         .unwrap()
         .trim()
         .to_owned();
-    let migrate = run(&[
+    let mig = run(&[
         "bundle",
         "encrypt-key",
         "--admin-key",
-        raw_key_s,
+        raw_s,
         "--passphrase-file",
         pass_s,
     ]);
     assert!(
-        migrate.status.success(),
+        mig.status.success(),
         "{}",
-        String::from_utf8_lossy(&migrate.stderr)
+        String::from_utf8_lossy(&mig.stderr)
+    );
+    assert!(
+        !run(&[
+            "bundle",
+            "encrypt-key",
+            "--admin-key",
+            raw_s,
+            "--passphrase-file",
+            pass_s
+        ])
+        .status
+        .success()
     );
     let signed2 = dir.path().join("bundle2.signed");
-    let signed2_s = signed2.to_str().unwrap();
+    let s2 = signed2.to_str().unwrap();
     assert!(
         run(&[
             "bundle",
             "sign",
             "--admin-key",
-            raw_key_s,
+            raw_s,
             "--passphrase-file",
             pass_s,
             "--in",
-            bundle_toml_s,
+            toml_s,
             "--out",
-            signed2_s
+            s2
         ])
         .status
         .success()
     );
     assert!(
-        run(&[
-            "bundle",
-            "verify",
-            "--admin-pubkey",
-            &raw_pub,
-            "--in",
-            signed2_s
-        ])
-        .status
-        .success()
+        run(&["bundle", "verify", "--admin-pubkey", &raw_pub, "--in", s2])
+            .status
+            .success()
     );
 }
 

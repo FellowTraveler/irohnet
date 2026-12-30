@@ -326,7 +326,7 @@ fn write_new_restricted_key_file(
         }
     };
     if installed {
-        platform::finalize_created_key(key_path)?;
+        platform::finalize_created_key(key_path, !replace_existing)?;
         let pub_path = public_id_path(key_path);
         if pub_path != key_path {
             write_public_id_file(&pub_path, pubkey)?;

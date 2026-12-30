@@ -11,10 +11,15 @@ use easytier_iroh::{
     key_encrypt::MIN_KEY_PASSPHRASE_BYTES,
     key_store::{DeviceKey, is_encrypted_key_file, load_and_lock, load_and_lock_with_passphrase},
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 pub(crate) const ADMIN_KEY_PASSPHRASE_ENV: &str = "IROHNET_ADMIN_KEY_PASSPHRASE";
 const MAX_PASSPHRASE_FILE_BYTES: usize = 4096;
+
+fn trim_trailing_newlines(buf: &mut Zeroizing<String>) {
+    let trimmed_len = buf.trim_end_matches(['\r', '\n']).len();
+    buf.truncate(trimmed_len);
+}
 
 /// Loads an admin signing key, prompting for a passphrase only when the key
 /// file is encrypted (unencrypted legacy raw keys load with zero prompts).
@@ -37,8 +42,9 @@ pub(crate) fn read_new_key_passphrase(
     let pass = if let Some(path) = passphrase_file {
         read_passphrase_file(path)?
     } else if let Ok(env_val) = std::env::var(ADMIN_KEY_PASSPHRASE_ENV) {
-        let trimmed = env_val.trim_end_matches(['\r', '\n']).to_owned();
-        Zeroizing::new(trimmed)
+        let mut pass = Zeroizing::new(env_val);
+        trim_trailing_newlines(&mut pass);
+        pass
     } else {
         let first = read_passphrase_tty("Enter passphrase for admin key: ")?;
         let confirm = read_passphrase_tty("Confirm passphrase: ")?;
@@ -63,12 +69,13 @@ fn resolve_unlock_passphrase(
         return read_passphrase_file(path);
     }
     if let Ok(env_val) = std::env::var(ADMIN_KEY_PASSPHRASE_ENV) {
-        let trimmed = env_val.trim_end_matches(['\r', '\n']).to_owned();
+        let mut pass = Zeroizing::new(env_val);
+        trim_trailing_newlines(&mut pass);
         ensure!(
-            !trimmed.is_empty(),
+            !pass.is_empty(),
             "{ADMIN_KEY_PASSPHRASE_ENV} is set but empty"
         );
-        return Ok(Zeroizing::new(trimmed));
+        return Ok(pass);
     }
     if !stdin_is_tty() {
         bail!(
@@ -81,21 +88,23 @@ fn resolve_unlock_passphrase(
 }
 
 fn read_passphrase_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
-    let bytes = Zeroizing::new(
-        read_bounded_file(path, MAX_PASSPHRASE_FILE_BYTES)
-            .with_context(|| format!("failed to read passphrase file {}", path.display()))?,
-    );
-    let text = Zeroizing::new(
-        String::from_utf8(bytes.to_vec())
-            .with_context(|| format!("passphrase file {} is not valid UTF-8", path.display()))?,
-    );
-    let trimmed = text.trim_end_matches(['\r', '\n']).to_owned();
+    let bytes = read_bounded_file(path, MAX_PASSPHRASE_FILE_BYTES)
+        .with_context(|| format!("failed to read passphrase file {}", path.display()))?;
+    let mut text = match String::from_utf8(bytes) {
+        Ok(s) => Zeroizing::new(s),
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            raw.zeroize();
+            bail!("passphrase file {} is not valid UTF-8", path.display());
+        }
+    };
+    trim_trailing_newlines(&mut text);
     ensure!(
-        !trimmed.is_empty(),
+        !text.is_empty(),
         "passphrase file {} is empty",
         path.display()
     );
-    Ok(Zeroizing::new(trimmed))
+    Ok(text)
 }
 
 #[cfg(unix)]
@@ -151,8 +160,8 @@ fn read_passphrase_tty(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
         .read_line(&mut line)
         .context("failed to read passphrase from terminal")?;
     let _ = writeln!(err_out);
-    let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-    Ok(Zeroizing::new(trimmed))
+    trim_trailing_newlines(&mut line);
+    Ok(line)
 }
 
 #[cfg(windows)]
@@ -215,6 +224,6 @@ fn read_passphrase_tty(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
         .read_line(&mut line)
         .context("failed to read passphrase from console")?;
     let _ = writeln!(err_out);
-    let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
-    Ok(Zeroizing::new(trimmed))
+    trim_trailing_newlines(&mut line);
+    Ok(line)
 }

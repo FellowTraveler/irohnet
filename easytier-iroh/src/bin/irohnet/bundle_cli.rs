@@ -1,7 +1,7 @@
 //! Admin bundle subcommands (`irohnet bundle {keygen,sign,verify,show}`).
 
 use std::{
-    fs::{File, OpenOptions},
+    fs::{self, File, OpenOptions},
     io,
     path::{Path, PathBuf},
 };
@@ -11,7 +11,9 @@ use clap::Subcommand;
 use easytier_iroh::{
     bundle::{BundlePayload, MAX_BUNDLE_BYTES, SignedBundle},
     bundle_store::{atomic_write, read_bounded_file},
-    key_store::{create_encrypted_key_file, encrypt_existing_key_file, init_key},
+    key_store::{
+        create_encrypted_key_file, encrypt_existing_key_file, init_key, is_encrypted_key_file,
+    },
 };
 use iroh::PublicKey;
 
@@ -145,6 +147,16 @@ pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
         } => {
             let encrypted = encrypt || passphrase_file.is_some();
             let pubkey = if encrypted {
+                ensure!(
+                    out.extension().and_then(|ext| ext.to_str()) != Some("pub"),
+                    "refusing to use a .pub path ({}) as a secret key file",
+                    out.display()
+                );
+                ensure!(
+                    fs::symlink_metadata(&out).is_err(),
+                    "refusing to overwrite existing key file {}",
+                    out.display()
+                );
                 let pass = read_new_key_passphrase(passphrase_file.as_deref())?;
                 create_encrypted_key_file(&out, &pass)?
             } else {
@@ -164,6 +176,11 @@ pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
             passphrase_file,
         } => {
             let _sign_lock = acquire_admin_sign_lock(&admin_key)?;
+            ensure!(
+                !is_encrypted_key_file(&admin_key)?,
+                "key file {} is already encrypted",
+                admin_key.display()
+            );
             let pass = read_new_key_passphrase(passphrase_file.as_deref())?;
             let pubkey = encrypt_existing_key_file(&admin_key, &pass)?;
             println!("encrypted:    {}", admin_key.display());

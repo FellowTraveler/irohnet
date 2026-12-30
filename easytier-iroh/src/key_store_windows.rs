@@ -65,9 +65,11 @@ pub(super) fn create_restricted_temp_key(tmp_path: &Path) -> anyhow::Result<File
     Ok(file)
 }
 
-pub(super) fn finalize_created_key(key_path: &Path) -> anyhow::Result<()> {
+pub(super) fn finalize_created_key(key_path: &Path, remove_on_error: bool) -> anyhow::Result<()> {
     if let Err(err) = apply_restricted_acl(key_path) {
-        let _ = fs::remove_file(key_path);
+        if remove_on_error {
+            let _ = fs::remove_file(key_path);
+        }
         return Err(err);
     }
     Ok(())

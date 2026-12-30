@@ -35,7 +35,7 @@ pub(super) fn create_restricted_temp_key(tmp_path: &Path) -> anyhow::Result<File
     Ok(file)
 }
 
-pub(super) fn finalize_created_key(key_path: &Path) -> anyhow::Result<()> {
+pub(super) fn finalize_created_key(key_path: &Path, _remove_on_error: bool) -> anyhow::Result<()> {
     if let Some(parent) = key_path.parent().filter(|p| !p.as_os_str().is_empty())
         && let Ok(dir) = File::open(parent)
     {

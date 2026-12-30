@@ -27,7 +27,8 @@ hardening controls, and known limitations.
     by unauthorized users.
   - Admin keys can be stored passphrase-encrypted (`irohnet bundle keygen
     --encrypt` or `irohnet bundle encrypt-key`), using Argon2id (64 MiB, t=3,
-    p=1) + XChaCha20-Poly1305 with AAD binding the format header and `pubkey`.
+    p=1) + XChaCha20-Poly1305 with AAD binding the envelope header, KDF
+    parameters, salt, and `pubkey`.
   - Secret key material is held in `zeroize::Zeroizing` buffers during loading
     and never printed in logs, CLI output, or `Debug` formatting.
   - Exclusive file locking (`File::try_lock`) prevents two local daemons from
