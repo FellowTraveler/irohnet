@@ -7,6 +7,7 @@ mod invite_enroll;
 mod invite_ui;
 mod join_cmd;
 mod log_rotator;
+mod passphrase;
 mod status_cli;
 mod system_install;
 mod up_cmd;

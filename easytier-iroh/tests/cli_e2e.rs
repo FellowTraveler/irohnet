@@ -225,6 +225,192 @@ dns_listen_addr = "127.0.0.1:10053"
 }
 
 #[test]
+fn cli_encrypted_admin_key_keygen_migrate_and_sign_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass_file = dir.path().join("pass.txt");
+    let wrong_pass_file = dir.path().join("wrong.txt");
+    fs::write(&pass_file, "super-secret-admin-passphrase\n").unwrap();
+    fs::write(&wrong_pass_file, "wrong-admin-passphrase-1234\n").unwrap();
+
+    let run = |args: &[&str]| {
+        Command::new(irohnet_bin())
+            .args(args)
+            .env_remove("IROHNET_ADMIN_KEY_PASSPHRASE")
+            .output()
+            .unwrap()
+    };
+
+    // 1. Fresh encrypted keygen + bundle sign/verify.
+    let enc_key = dir.path().join("admin-enc.key");
+    let enc_key_s = enc_key.to_str().unwrap();
+    let pass_s = pass_file.to_str().unwrap();
+    let wrong_s = wrong_pass_file.to_str().unwrap();
+    let out = run(&[
+        "bundle",
+        "keygen",
+        "--out",
+        enc_key_s,
+        "--encrypt",
+        "--passphrase-file",
+        pass_s,
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("encrypted:    yes"));
+    let enc_pub = fs::read_to_string(dir.path().join("admin-enc.pub"))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let dev_key = dir.path().join("dev.key");
+    assert!(
+        run(&["init", "--key", dev_key.to_str().unwrap()])
+            .status
+            .success()
+    );
+    let dev_id = fs::read_to_string(dir.path().join("dev.pub"))
+        .unwrap()
+        .trim()
+        .to_owned();
+
+    let bundle_toml = dir.path().join("bundle.toml");
+    let bundle_toml_s = bundle_toml.to_str().unwrap();
+    fs::write(
+        &bundle_toml,
+        format!(
+            "version = 1\nserial = 1\nnetwork_name = \"enctest\"\nsubnet = \"10.88.0.0/16\"\nrelay_urls = []\n\n\
+             [[devices]]\nname = \"dev1\"\nendpoint_id = \"{dev_id}\"\nipv4 = \"10.88.0.1\"\ntags = [\"member\"]\n\n\
+             [[policy.rules]]\nsrc = [\"tag:member\"]\ndst = [\"tag:member\"]\nproto = \"any\"\nports = [\"*\"]\n"
+        ),
+    )
+    .unwrap();
+    let bundle_signed = dir.path().join("bundle.signed");
+    let bundle_signed_s = bundle_signed.to_str().unwrap();
+
+    // Missing or wrong passphrase must fail closed.
+    assert!(
+        !run(&[
+            "bundle",
+            "sign",
+            "--admin-key",
+            enc_key_s,
+            "--in",
+            bundle_toml_s,
+            "--out",
+            bundle_signed_s
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        !run(&[
+            "bundle",
+            "sign",
+            "--admin-key",
+            enc_key_s,
+            "--passphrase-file",
+            wrong_s,
+            "--in",
+            bundle_toml_s,
+            "--out",
+            bundle_signed_s
+        ])
+        .status
+        .success()
+    );
+
+    // Correct passphrase signs & verifies cleanly.
+    let sign_ok = run(&[
+        "bundle",
+        "sign",
+        "--admin-key",
+        enc_key_s,
+        "--passphrase-file",
+        pass_s,
+        "--in",
+        bundle_toml_s,
+        "--out",
+        bundle_signed_s,
+    ]);
+    assert!(
+        sign_ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sign_ok.stderr)
+    );
+    assert!(
+        run(&[
+            "bundle",
+            "verify",
+            "--admin-pubkey",
+            &enc_pub,
+            "--in",
+            bundle_signed_s
+        ])
+        .status
+        .success()
+    );
+
+    // 2. Migrate an existing raw admin.key in place via `bundle encrypt-key`.
+    let raw_key = dir.path().join("admin-raw.key");
+    let raw_key_s = raw_key.to_str().unwrap();
+    assert!(
+        run(&["bundle", "keygen", "--out", raw_key_s])
+            .status
+            .success()
+    );
+    let raw_pub = fs::read_to_string(dir.path().join("admin-raw.pub"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let migrate = run(&[
+        "bundle",
+        "encrypt-key",
+        "--admin-key",
+        raw_key_s,
+        "--passphrase-file",
+        pass_s,
+    ]);
+    assert!(
+        migrate.status.success(),
+        "{}",
+        String::from_utf8_lossy(&migrate.stderr)
+    );
+    let signed2 = dir.path().join("bundle2.signed");
+    let signed2_s = signed2.to_str().unwrap();
+    assert!(
+        run(&[
+            "bundle",
+            "sign",
+            "--admin-key",
+            raw_key_s,
+            "--passphrase-file",
+            pass_s,
+            "--in",
+            bundle_toml_s,
+            "--out",
+            signed2_s
+        ])
+        .status
+        .success()
+    );
+    assert!(
+        run(&[
+            "bundle",
+            "verify",
+            "--admin-pubkey",
+            &raw_pub,
+            "--in",
+            signed2_s
+        ])
+        .status
+        .success()
+    );
+}
+
+#[test]
 fn adversarial_parsers_never_panic_under_5000_mutated_inputs() {
     let admin = SecretKey::generate().public();
     let catalog = DnsCatalog::from_entries([("mac-arm".to_owned(), "10.77.0.1".parse().unwrap())]);

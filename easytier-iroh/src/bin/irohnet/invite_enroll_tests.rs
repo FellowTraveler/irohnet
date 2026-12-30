@@ -41,6 +41,7 @@ async fn concurrent_enrollments_serialize_serials_and_ips_with_file_lock() {
     let mk_ctx = |tag: &str| EnrollContext {
         admin_key_path: admin_key_path.clone(),
         admin_pubkey: admin_pub,
+        unlocked_admin_seed: None,
         bundle_path: bundle_path.clone(),
         bundle_out_path: bundle_out.clone(),
         push_bundle: None,
@@ -195,6 +196,7 @@ async fn invite_rejects_joiner_hostname_inside_delegated_dns_zone() {
     let ctx = EnrollContext {
         admin_key_path,
         admin_pubkey: admin_pub,
+        unlocked_admin_seed: None,
         bundle_path,
         bundle_out_path: bundle_out,
         push_bundle: None,
@@ -285,6 +287,7 @@ async fn invite_and_bundle_sign_share_admin_high_water_serial_and_reject_u64_max
 
     run_bundle_command(BundleCommand::Sign {
         admin_key: admin_key_path.clone(),
+        passphrase_file: None,
         input: bundle_toml.clone(),
         out: bundle_out.clone(),
     })
@@ -293,6 +296,7 @@ async fn invite_and_bundle_sign_share_admin_high_water_serial_and_reject_u64_max
     // Re-signing at the same serial 5 with the same admin key must be refused.
     let dup = run_bundle_command(BundleCommand::Sign {
         admin_key: admin_key_path.clone(),
+        passphrase_file: None,
         input: bundle_toml.clone(),
         out: bundle_out.clone(),
     });
@@ -305,6 +309,7 @@ async fn invite_and_bundle_sign_share_admin_high_water_serial_and_reject_u64_max
     let ctx = EnrollContext {
         admin_key_path,
         admin_pubkey: admin_pub,
+        unlocked_admin_seed: None,
         bundle_path: bundle_toml,
         bundle_out_path: bundle_out,
         push_bundle: None,

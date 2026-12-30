@@ -11,9 +11,11 @@ use clap::Subcommand;
 use easytier_iroh::{
     bundle::{BundlePayload, MAX_BUNDLE_BYTES, SignedBundle},
     bundle_store::{atomic_write, read_bounded_file},
-    key_store::{init_key, load_and_lock},
+    key_store::{create_encrypted_key_file, encrypt_existing_key_file, init_key},
 };
 use iroh::PublicKey;
+
+use crate::passphrase::{load_admin_key_interactive, read_new_key_passphrase};
 
 /// Sibling lock file serializing all admin signing operations (`bundle sign` and `invite`).
 pub(crate) fn admin_sign_lock_path(admin_key_path: &Path) -> PathBuf {
@@ -83,12 +85,30 @@ pub enum BundleCommand {
         /// Output path for the 0600 admin secret key (sibling .pub file also written).
         #[arg(long, short = 'o')]
         out: PathBuf,
+        /// Encrypt the generated admin key at rest with Argon2id + XChaCha20-Poly1305.
+        #[arg(long)]
+        encrypt: bool,
+        /// File containing the passphrase for --encrypt (implies --encrypt; avoids TTY prompt).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+    },
+    /// Encrypt an existing unencrypted 0600 admin.key in place with a passphrase.
+    EncryptKey {
+        /// Path to the existing unencrypted admin secret key.
+        #[arg(long)]
+        admin_key: PathBuf,
+        /// Optional file containing the new passphrase (or set IROHNET_ADMIN_KEY_PASSPHRASE / prompt).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
     },
     /// Sign a bundle payload TOML with the offline admin secret key.
     Sign {
-        /// Path to the 0600 admin secret key.
+        /// Path to the 0600 admin secret key (raw or passphrase-encrypted).
         #[arg(long)]
         admin_key: PathBuf,
+        /// Optional passphrase file when admin_key is encrypted (or IROHNET_ADMIN_KEY_PASSPHRASE / prompt).
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
         /// Input unsigned bundle payload TOML file.
         #[arg(long = "in", short = 'i')]
         input: PathBuf,
@@ -118,21 +138,46 @@ pub enum BundleCommand {
 
 pub fn run_bundle_command(cmd: BundleCommand) -> anyhow::Result<()> {
     match cmd {
-        BundleCommand::Keygen { out } => {
-            let pubkey = init_key(&out)?;
+        BundleCommand::Keygen {
+            out,
+            encrypt,
+            passphrase_file,
+        } => {
+            let encrypted = encrypt || passphrase_file.is_some();
+            let pubkey = if encrypted {
+                let pass = read_new_key_passphrase(passphrase_file.as_deref())?;
+                create_encrypted_key_file(&out, &pass)?
+            } else {
+                init_key(&out)?
+            };
             let pub_path = easytier_iroh::key_store::public_id_path(&out);
             println!("admin_pubkey: {pubkey}");
             println!("key_path:     {}", out.display());
             println!("pub_path:     {}", pub_path.display());
+            if encrypted {
+                println!("encrypted:    yes (argon2id + xchacha20poly1305)");
+            }
+            Ok(())
+        }
+        BundleCommand::EncryptKey {
+            admin_key,
+            passphrase_file,
+        } => {
+            let _sign_lock = acquire_admin_sign_lock(&admin_key)?;
+            let pass = read_new_key_passphrase(passphrase_file.as_deref())?;
+            let pubkey = encrypt_existing_key_file(&admin_key, &pass)?;
+            println!("encrypted:    {}", admin_key.display());
+            println!("admin_pubkey: {pubkey}");
             Ok(())
         }
         BundleCommand::Sign {
             admin_key,
+            passphrase_file,
             input,
             out,
         } => {
             let _sign_lock = acquire_admin_sign_lock(&admin_key)?;
-            let key = load_and_lock(&admin_key)?;
+            let key = load_admin_key_interactive(&admin_key, passphrase_file.as_deref())?;
             let raw_bytes = read_bounded_file(&input, MAX_BUNDLE_BYTES)?;
             let raw = String::from_utf8(raw_bytes)
                 .with_context(|| format!("{} is not valid UTF-8", input.display()))?;

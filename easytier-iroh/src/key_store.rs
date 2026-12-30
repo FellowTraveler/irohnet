@@ -29,7 +29,12 @@ use iroh::{EndpointId, SecretKey};
 use rand::RngCore as _;
 use zeroize::Zeroizing;
 
-use crate::bundle_store::{atomic_write_with_mode, read_bounded_file};
+use crate::{
+    bundle_store::{atomic_write_with_mode, read_bounded_file},
+    key_encrypt::{
+        decrypt_secret_key, encrypt_secret_key, is_encrypted_key_text, parse_encrypted_envelope,
+    },
+};
 
 /// Exact Unix mode for newly created device secret key files (`rw-------`).
 #[cfg(unix)]
@@ -40,6 +45,9 @@ const PUBLIC_ID_MODE: u32 = 0o644;
 
 /// Number of lowercase hex characters encoding a 32-byte Ed25519 secret key.
 const SECRET_HEX_LEN: usize = 64;
+
+/// Maximum on-disk byte size accepted for raw or encrypted key files.
+const MAX_KEY_FILE_BYTES: usize = 4096;
 
 #[cfg(windows)]
 pub(crate) fn current_windows_user_sid() -> anyhow::Result<String> {
@@ -133,8 +141,17 @@ pub fn load_or_create_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
 
 /// Loads an existing `key_path` read-only, verifies ownership and permissions,
 /// and acquires an exclusive non-blocking lock without writing to the key's
-/// directory.
+/// directory. Fails if the key is passphrase-encrypted (use
+/// [`load_and_lock_with_passphrase`] for encrypted admin keys).
 pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
+    load_and_lock_with_passphrase(key_path, None)
+}
+
+/// Loads and locks an existing raw or passphrase-encrypted key file.
+pub fn load_and_lock_with_passphrase(
+    key_path: &Path,
+    passphrase: Option<&str>,
+) -> anyhow::Result<DeviceKey> {
     let mut file = platform::open_and_check_permissions(key_path)?;
     match file.try_lock() {
         Ok(()) => {}
@@ -150,26 +167,73 @@ pub fn load_and_lock(key_path: &Path) -> anyhow::Result<DeviceKey> {
         }
     }
 
-    let secret_key = read_secret_from_file(&mut file, key_path)?;
+    let secret_key = read_secret_from_file(&mut file, key_path, passphrase)?;
     Ok(DeviceKey {
         secret_key,
         _lock: file,
     })
 }
 
-/// Reads the device's public [`EndpointId`] without taking the daemon lock and
-/// without binding an iroh endpoint.
-///
-/// If `key_path` is readable, verifies its permissions and derives the ID
-/// directly. If `key_path` returns permission denied (or a mandatory lock
-/// violation on Windows while the daemon is running), falls back to the sibling
-/// `.pub` file.
+/// Returns `true` if `key_path` contains an encrypted key envelope.
+pub fn is_encrypted_key_file(key_path: &Path) -> anyhow::Result<bool> {
+    let mut file = platform::open_and_check_permissions(key_path)?;
+    let raw = read_key_text(&mut file, key_path)?;
+    Ok(is_encrypted_key_text(&raw))
+}
+
+/// Creates a brand-new passphrase-encrypted signing key at `key_path` (refusing
+/// to overwrite an existing file) and writes its sibling `.pub` file.
+pub fn create_encrypted_key_file(key_path: &Path, passphrase: &str) -> anyhow::Result<EndpointId> {
+    ensure!(
+        key_path.extension().and_then(|ext| ext.to_str()) != Some("pub"),
+        "refusing to use a .pub path ({}) as a secret key file",
+        key_path.display()
+    );
+    ensure!(
+        fs::symlink_metadata(key_path).is_err(),
+        "refusing to overwrite existing key file {}",
+        key_path.display()
+    );
+    let secret = SecretKey::generate();
+    let encoded = encrypt_secret_key(&secret, passphrase)?;
+    write_new_restricted_key_file(key_path, encoded.as_bytes(), secret.public(), false)?;
+    Ok(secret.public())
+}
+
+/// Encrypts an existing unencrypted signing key at `key_path` in place using
+/// `passphrase`, refusing if it is already encrypted.
+pub fn encrypt_existing_key_file(key_path: &Path, passphrase: &str) -> anyhow::Result<EndpointId> {
+    ensure!(
+        !is_encrypted_key_file(key_path)?,
+        "key file {} is already encrypted",
+        key_path.display()
+    );
+    let existing = load_and_lock(key_path)?;
+    let pubkey = existing.endpoint_id();
+    let encoded = encrypt_secret_key(existing.secret_key(), passphrase)?;
+    // Round-trip verify before touching disk so a bug can never corrupt admin.key.
+    let verified = decrypt_secret_key(&encoded, passphrase)?;
+    ensure!(
+        verified.to_bytes() == existing.secret_key().to_bytes(),
+        "encrypted key self-check failed"
+    );
+    // Release exclusive lock before atomic rename (required on Windows).
+    drop(existing);
+    write_new_restricted_key_file(key_path, encoded.as_bytes(), pubkey, true)?;
+    Ok(pubkey)
+}
+
+/// Reads the device's public [`EndpointId`] without taking the daemon lock.
+/// Falls back to the sibling `.pub` file on permission denied or Windows lock violation.
 pub fn read_endpoint_id(key_path: &Path) -> anyhow::Result<EndpointId> {
     match platform::open_readonly_no_follow(key_path) {
         Ok(mut file) => {
             platform::verify_file_permissions(&file, key_path)?;
-            match read_secret_from_file(&mut file, key_path) {
-                Ok(secret) => Ok(secret.public()),
+            match read_key_text(&mut file, key_path) {
+                Ok(raw) if is_encrypted_key_text(&raw) => {
+                    Ok(parse_encrypted_envelope(&raw)?.pubkey)
+                }
+                Ok(raw) => parse_raw_secret(&raw, key_path).map(|s| s.public()),
                 Err(err) if platform::is_lock_violation_error(&err) => {
                     read_fallback_public_id(key_path)
                 }
@@ -200,6 +264,18 @@ fn read_fallback_public_id(key_path: &Path) -> anyhow::Result<EndpointId> {
 }
 
 fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
+    let secret = SecretKey::generate();
+    let mut encoded = encode_secret_hex(&secret);
+    encoded.push('\n');
+    write_new_restricted_key_file(key_path, encoded.as_bytes(), secret.public(), false)
+}
+
+fn write_new_restricted_key_file(
+    key_path: &Path,
+    contents: &[u8],
+    pubkey: EndpointId,
+    replace_existing: bool,
+) -> anyhow::Result<()> {
     if let Some(parent) = key_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -207,9 +283,6 @@ fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
             format!("failed to create key parent directory {}", parent.display())
         })?;
     }
-
-    let secret = SecretKey::generate();
-    let encoded = encode_secret_hex(&secret);
 
     let mut nonce = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut nonce);
@@ -220,8 +293,7 @@ fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
 
     let mut file = platform::create_restricted_temp_key(&tmp_path)?;
     let write_res = (|| -> std::io::Result<()> {
-        file.write_all(encoded.as_bytes())?;
-        file.write_all(b"\n")?;
+        file.write_all(contents)?;
         file.sync_all()?;
         Ok(())
     })();
@@ -233,29 +305,68 @@ fn create_new_key_file(key_path: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("failed to write device key {}", key_path.display()));
     }
 
-    let link_res = fs::hard_link(&tmp_path, key_path);
-    let _ = fs::remove_file(&tmp_path);
-    match link_res {
-        Ok(()) => {
-            platform::finalize_created_key(key_path)?;
-            let pub_path = public_id_path(key_path);
-            if pub_path != key_path {
-                write_public_id_file(&pub_path, secret.public())?;
-            }
-            Ok(())
+    let installed = if replace_existing {
+        if let Err(err) = fs::rename(&tmp_path, key_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err)
+                .with_context(|| format!("failed to replace key file {}", key_path.display()));
         }
-        Err(err) if err.kind() == ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => {
-            Err(err).with_context(|| format!("failed to install device key {}", key_path.display()))
+        true
+    } else {
+        let link_res = fs::hard_link(&tmp_path, key_path);
+        let _ = fs::remove_file(&tmp_path);
+        match link_res {
+            Ok(()) => true,
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => false,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("failed to install device key {}", key_path.display())
+                });
+            }
+        }
+    };
+    if installed {
+        platform::finalize_created_key(key_path)?;
+        let pub_path = public_id_path(key_path);
+        if pub_path != key_path {
+            write_public_id_file(&pub_path, pubkey)?;
         }
     }
+    Ok(())
 }
 
-fn read_secret_from_file(file: &mut File, key_path: &Path) -> anyhow::Result<SecretKey> {
+fn read_key_text(file: &mut File, key_path: &Path) -> anyhow::Result<Zeroizing<String>> {
     let mut raw = Zeroizing::new(String::new());
-    file.take(257)
+    file.take((MAX_KEY_FILE_BYTES as u64) + 1)
         .read_to_string(&mut raw)
         .with_context(|| format!("failed to read device key {}", key_path.display()))?;
+    ensure!(
+        raw.len() <= MAX_KEY_FILE_BYTES,
+        "malformed key in {}: file exceeds {MAX_KEY_FILE_BYTES} bytes",
+        key_path.display()
+    );
+    Ok(raw)
+}
+
+fn read_secret_from_file(
+    file: &mut File,
+    key_path: &Path,
+    passphrase: Option<&str>,
+) -> anyhow::Result<SecretKey> {
+    let raw = read_key_text(file, key_path)?;
+    if is_encrypted_key_text(&raw) {
+        let pass = passphrase.ok_or_else(|| {
+            anyhow::anyhow!(
+                "key {} is passphrase-encrypted; pass --passphrase-file, set IROHNET_ADMIN_KEY_PASSPHRASE, or run interactively",
+                key_path.display()
+            )
+        })?;
+        return decrypt_secret_key(&raw, pass);
+    }
+    parse_raw_secret(&raw, key_path)
+}
+
+fn parse_raw_secret(raw: &str, key_path: &Path) -> anyhow::Result<SecretKey> {
     ensure!(
         raw.len() <= 256,
         "malformed device key in {}: file exceeds 256 bytes",

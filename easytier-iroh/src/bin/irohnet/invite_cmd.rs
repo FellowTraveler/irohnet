@@ -18,9 +18,10 @@ use easytier_iroh::{
         MIN_INVITE_PSK_BYTES, next_available_ipv4, parse_timeout_secs,
         validate_explicit_device_name,
     },
-    key_store::read_endpoint_id,
+    key_store::{is_encrypted_key_file, read_endpoint_id},
 };
 use iroh::RelayUrl;
+use zeroize::Zeroizing;
 
 use crate::{
     invite_enroll::{EnrollContext, approve_joiner, commit_enrolled_device, release_enroll_lock},
@@ -28,6 +29,7 @@ use crate::{
         BundleSourceKind, default_admin_dir, load_bundle_source, preflight_tags,
         print_invite_banner, read_secret_arg, validate_requested_ip, warn_if_unwritable,
     },
+    passphrase::load_admin_key_interactive,
 };
 
 #[derive(Args)]
@@ -35,6 +37,10 @@ pub struct InviteArgs {
     /// Path to the offline 0600 admin secret key (default: ~/.config/irohnet-admin/admin.key).
     #[arg(long)]
     pub admin_key: Option<PathBuf>,
+
+    /// Passphrase file for unlocking an encrypted admin_key (or IROHNET_ADMIN_KEY_PASSPHRASE / prompt).
+    #[arg(long)]
+    pub passphrase_file: Option<PathBuf>,
 
     /// Path to unsigned bundle.toml OR an already-signed bundle file (updated in-place when signed).
     #[arg(long, alias = "bundle")]
@@ -192,6 +198,18 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
             admin_key_path.display()
         )
     })?;
+    // Unlock encrypted admin keys once up front so bad passphrases fail before
+    // printing the invite URI and batch sessions never re-prompt mid-enrollment.
+    let unlocked_admin_seed = if is_encrypted_key_file(&admin_key_path)? {
+        let key = load_admin_key_interactive(&admin_key_path, args.passphrase_file.as_deref())?;
+        ensure!(
+            key.endpoint_id() == admin_pubkey,
+            "unlocked admin key public key mismatch"
+        );
+        Some(Arc::new(Zeroizing::new(key.secret_key().to_bytes())))
+    } else {
+        None
+    };
     let (source_kind, initial_payload) = load_bundle_source(&bundle_path, admin_pubkey)?;
 
     let bundle_out_path = match (&args.bundle_out, source_kind) {
@@ -281,6 +299,7 @@ pub async fn cmd_invite(args: InviteArgs) -> anyhow::Result<()> {
     let ctx = EnrollContext {
         admin_key_path,
         admin_pubkey,
+        unlocked_admin_seed,
         bundle_path,
         bundle_out_path,
         push_bundle: args.push_bundle,

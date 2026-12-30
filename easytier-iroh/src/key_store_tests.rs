@@ -156,3 +156,35 @@ fn load_and_lock_does_not_write_to_key_directory() {
         "load_and_lock should not write sibling .pub file"
     );
 }
+
+#[test]
+fn encrypted_key_create_migrate_unlock_and_read_pubkey_without_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass = "strong-test-passphrase-1234";
+
+    // 1. Fresh encrypted key creation.
+    let enc_path = dir.path().join("admin-enc.key");
+    let enc_id = create_encrypted_key_file(&enc_path, pass).unwrap();
+    assert!(is_encrypted_key_file(&enc_path).unwrap());
+    assert_eq!(read_endpoint_id(&enc_path).unwrap(), enc_id);
+    assert!(load_and_lock(&enc_path).is_err());
+    assert!(load_and_lock_with_passphrase(&enc_path, Some("wrong-passphrase-999")).is_err());
+    let unlocked = load_and_lock_with_passphrase(&enc_path, Some(pass)).unwrap();
+    assert_eq!(unlocked.endpoint_id(), enc_id);
+    drop(unlocked);
+
+    // 2. Migrate an existing unencrypted raw key in place, preserving its identity.
+    let raw_path = dir.path().join("admin-raw.key");
+    let raw_id = init_key(&raw_path).unwrap();
+    assert!(!is_encrypted_key_file(&raw_path).unwrap());
+    let migrated_id = encrypt_existing_key_file(&raw_path, pass).unwrap();
+    assert_eq!(migrated_id, raw_id);
+    assert!(is_encrypted_key_file(&raw_path).unwrap());
+    assert_eq!(read_endpoint_id(&raw_path).unwrap(), raw_id);
+    assert!(
+        encrypt_existing_key_file(&raw_path, pass).is_err(),
+        "must refuse double-encrypting an already-encrypted key"
+    );
+    let unlocked = load_and_lock_with_passphrase(&raw_path, Some(pass)).unwrap();
+    assert_eq!(unlocked.endpoint_id(), raw_id);
+}

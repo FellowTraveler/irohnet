@@ -17,7 +17,8 @@ use easytier_iroh::{
     },
     key_store::load_and_lock,
 };
-use iroh::PublicKey;
+use iroh::{PublicKey, SecretKey};
+use zeroize::Zeroizing;
 
 use crate::{
     bundle_cli::{
@@ -30,6 +31,7 @@ use crate::{
 pub(crate) struct EnrollContext {
     pub(crate) admin_key_path: PathBuf,
     pub(crate) admin_pubkey: PublicKey,
+    pub(crate) unlocked_admin_seed: Option<Arc<Zeroizing<[u8; 32]>>>,
     pub(crate) bundle_path: PathBuf,
     pub(crate) bundle_out_path: PathBuf,
     pub(crate) push_bundle: Option<PathBuf>,
@@ -51,6 +53,18 @@ pub(crate) fn release_enroll_lock(ctx: &EnrollContext) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .take();
+}
+
+fn sign_with_admin_key(
+    ctx: &EnrollContext,
+    payload: &BundlePayload,
+) -> anyhow::Result<SignedBundle> {
+    if let Some(ref seed) = ctx.unlocked_admin_seed {
+        let secret = SecretKey::from_bytes(seed);
+        return SignedBundle::sign(payload, &secret);
+    }
+    let admin_key = load_and_lock(&ctx.admin_key_path)?;
+    SignedBundle::sign(payload, admin_key.secret_key())
 }
 
 fn load_latest_payload(ctx: &EnrollContext) -> anyhow::Result<BundlePayload> {
@@ -144,10 +158,7 @@ pub(crate) async fn approve_joiner(
         // Re-deliver an already-signed bundle verbatim whenever possible so no fresh
         // signing occurs at an existing serial.
         let signed = load_existing_signed_bundle(ctx, current_payload.serial, &pending.endpoint_id)
-            .unwrap_or_else(|| {
-                let admin_key = load_and_lock(&ctx.admin_key_path)?;
-                SignedBundle::sign(&current_payload, admin_key.secret_key())
-            })?;
+            .unwrap_or_else(|| sign_with_admin_key(ctx, &current_payload))?;
         return Ok(ApprovalDecision::Approve {
             signed_bundle: Box::new(signed),
             assigned_name: existing.name.clone(),
@@ -208,8 +219,7 @@ pub(crate) async fn approve_joiner(
             toml::to_string_pretty(&updated).context("failed to serialize updated bundle.toml")?;
         *ctx.pending_toml.lock().unwrap_or_else(|e| e.into_inner()) = Some(updated_toml);
     }
-    let admin_key = load_and_lock(&ctx.admin_key_path)?;
-    let signed = SignedBundle::sign(&updated, admin_key.secret_key())?;
+    let signed = sign_with_admin_key(ctx, &updated)?;
 
     Ok(ApprovalDecision::Approve {
         signed_bundle: Box::new(signed),
