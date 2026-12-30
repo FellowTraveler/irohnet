@@ -102,9 +102,9 @@ enum Command {
         json: bool,
     },
     /// Generate a one-time invite link + QR code to enroll a new device into the mesh.
-    Invite(InviteArgs),
+    Invite(Box<InviteArgs>),
     /// Join a mesh using a one-time `irohnet://invite/...` link (writes key, bundle, node.toml).
-    Join(JoinArgs),
+    Join(Box<JoinArgs>),
 }
 
 #[tokio::main(flavor = "multi_thread")]
@@ -142,8 +142,8 @@ async fn main() -> anyhow::Result<()> {
             socket,
             json,
         } => cmd_status(config, socket, json).await,
-        Command::Invite(args) => cmd_invite(args).await,
-        Command::Join(args) => cmd_join(args).await,
+        Command::Invite(args) => cmd_invite(*args).await,
+        Command::Join(args) => cmd_join(*args).await,
     }
 }
 
