@@ -50,7 +50,7 @@ impl StatusServer {
         let euid = unsafe { libc::geteuid() };
         if euid == 0 {
             ensure!(
-                parent_meta.uid() == 0 && (parent_mode & 0o022 == 0),
+                root_parent_dir_is_safe(parent_meta.uid(), parent_meta.gid(), parent_mode),
                 "refusing to bind root status socket {} in untrusted/group-or-world-writable directory {}",
                 socket_path.display(),
                 parent.display()
@@ -221,6 +221,28 @@ pub async fn query_status(socket_path: &Path) -> anyhow::Result<StatusSnapshot> 
     serde_json::from_slice(&buf).context("failed to decode status JSON")
 }
 
+/// Returns `true` when a root-owned status socket parent directory cannot be
+/// written by unprivileged users. On macOS, `/var/run` (`/private/var/run`) is
+/// mode `0775 root:daemon` (gid 1, membership `root` only), so group-write for
+/// privileged system groups (`wheel` / `daemon`) is allowed while world-write
+/// or non-system group-write is still rejected.
+fn root_parent_dir_is_safe(uid: u32, gid: u32, mode: u32) -> bool {
+    if uid != 0 || (mode & 0o002 != 0) {
+        return false;
+    }
+    if mode & 0o020 == 0 {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        matches!(gid, 0 | 1)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        gid == 0
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn lookup_admin_gid() -> Option<u32> {
     let cname = std::ffi::CString::new("admin").ok()?;
@@ -242,5 +264,29 @@ fn lookup_admin_gid() -> Option<u32> {
         Some(unsafe { grp.assume_init().gr_gid })
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root_parent_dir_is_safe;
+
+    #[test]
+    fn root_parent_dir_policy_accepts_system_run_and_rejects_untrusted_writers() {
+        assert!(root_parent_dir_is_safe(0, 0, 0o755));
+        assert!(root_parent_dir_is_safe(0, 0, 0o750));
+        assert!(root_parent_dir_is_safe(0, 0, 0o775));
+        // Non-root owner or world-writable (/tmp) must always fail closed.
+        assert!(!root_parent_dir_is_safe(501, 0, 0o755));
+        assert!(!root_parent_dir_is_safe(0, 0, 0o1777));
+        assert!(!root_parent_dir_is_safe(0, 0, 0o757));
+        // Group-writable by non-system group (e.g. staff=20, admin=80) must fail closed.
+        assert!(!root_parent_dir_is_safe(0, 20, 0o775));
+        assert!(!root_parent_dir_is_safe(0, 80, 0o775));
+        // macOS `/var/run` is `0775 root:daemon` (gid 1).
+        #[cfg(target_os = "macos")]
+        assert!(root_parent_dir_is_safe(0, 1, 0o775));
+        #[cfg(not(target_os = "macos"))]
+        assert!(!root_parent_dir_is_safe(0, 1, 0o775));
     }
 }
