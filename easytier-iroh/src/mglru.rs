@@ -56,11 +56,9 @@ impl TunnelPoolMode {
 /// Tunable parameters for [`MglruPeerPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MglruConfig {
-    /// Maximum number of inactive standby tunnels retained (`0` closes tunnels
-    /// as soon as they go inactive). Active tunnels are never evicted.
+    /// Max inactive standby tunnels kept open (`0` closes as soon as inactive).
     pub max_inactive: usize,
-    /// Peers with real `Data` traffic within this window are considered active
-    /// and exempt from capacity eviction.
+    /// Real `Data` recency window; peers within this window are never evicted.
     pub active_window: Duration,
     /// Idle teardown timeout for warm/hot standby tunnels (tier >= 1).
     pub idle_timeout: Duration,
@@ -122,6 +120,13 @@ pub struct TouchOutcome {
     pub evicted: Vec<EndpointId>,
 }
 
+impl TouchOutcome {
+    const NOOP: Self = Self {
+        should_dial: false,
+        evicted: Vec::new(),
+    };
+}
+
 /// Deterministic Multi-Generational LRU standby pool for data-plane peers.
 ///
 /// Actively communicating peers (real `Data` traffic within `active_window`)
@@ -165,10 +170,6 @@ impl MglruPeerPool {
         self.entries.contains_key(peer)
     }
 
-    pub fn active_peers(&self) -> HashSet<EndpointId> {
-        self.entries.keys().copied().collect()
-    }
-
     /// Number of peers currently considered active at `now`.
     pub fn active_count(&self, now: Instant) -> usize {
         self.entries
@@ -207,12 +208,71 @@ impl MglruPeerPool {
     }
 
     /// Records real `Data` activity for `peer` at `now`.
-    ///
-    /// Never evicts an active peer; if inactive standby tunnels exceed
-    /// `max_inactive`, evicts the coldest inactive peer(s).
     pub fn touch(&mut self, peer: EndpointId, now: Instant, outbound: bool) -> TouchOutcome {
-        self.maybe_advance_generation(now);
+        self.touch_inner(peer, now, outbound, true)
+    }
 
+    /// Records throttled passive activity without evicting (used in eager mode).
+    pub fn record_activity_no_evict(
+        &mut self,
+        peer: EndpointId,
+        now: Instant,
+        min_interval: Duration,
+    ) {
+        if !self.is_recently_active(&peer, now, false, min_interval) {
+            let _ = self.touch_inner(peer, now, false, false);
+        }
+    }
+
+    /// Records throttled passive data activity (ingress/egress `Data` packets).
+    pub fn touch_throttled(
+        &mut self,
+        peer: EndpointId,
+        now: Instant,
+        min_interval: Duration,
+    ) -> TouchOutcome {
+        if self.is_recently_active(&peer, now, false, min_interval) {
+            return TouchOutcome::NOOP;
+        }
+        self.touch_inner(peer, now, false, true)
+    }
+
+    /// Records throttled outbound TUN activity with an O(1) fast path when
+    /// `peer` is already outbound-dialed and active within `min_interval`.
+    pub fn touch_outbound_throttled(
+        &mut self,
+        peer: EndpointId,
+        now: Instant,
+        min_interval: Duration,
+    ) -> TouchOutcome {
+        if self.is_recently_active(&peer, now, true, min_interval) {
+            return TouchOutcome::NOOP;
+        }
+        self.touch_inner(peer, now, true, true)
+    }
+
+    fn is_recently_active(
+        &self,
+        peer: &EndpointId,
+        now: Instant,
+        outbound: bool,
+        min_interval: Duration,
+    ) -> bool {
+        self.entries.get(peer).is_some_and(|slot| {
+            slot.has_data_activity
+                && (!outbound || slot.outbound_dialed)
+                && now.saturating_duration_since(slot.last_active) < min_interval
+        })
+    }
+
+    fn touch_inner(
+        &mut self,
+        peer: EndpointId,
+        now: Instant,
+        outbound: bool,
+        evict_inactive: bool,
+    ) -> TouchOutcome {
+        self.maybe_advance_generation(now);
         if let Some(slot) = self.entries.get_mut(&peer) {
             let was_dialed = slot.outbound_dialed;
             slot.last_active = now;
@@ -222,14 +282,16 @@ impl MglruPeerPool {
             if outbound {
                 slot.outbound_dialed = true;
             }
-            let evicted = self.trim_inactive(now);
             return TouchOutcome {
                 should_dial: outbound && !was_dialed,
-                evicted,
+                evicted: Vec::new(),
             };
         }
-
-        let evicted = self.trim_inactive(now);
+        let evicted = if evict_inactive {
+            self.trim_inactive(now)
+        } else {
+            Vec::new()
+        };
         self.entries.insert(
             peer,
             PeerSlot {
@@ -244,65 +306,6 @@ impl MglruPeerPool {
             should_dial: outbound,
             evicted,
         }
-    }
-
-    /// Records real `Data` activity for `peer` at `now` without evicting any
-    /// peers (used in eager mode so activity timestamps stay accurate across
-    /// future Eager -> Lazy bundle transitions).
-    pub fn record_activity_no_evict(
-        &mut self,
-        peer: EndpointId,
-        now: Instant,
-        min_interval: Duration,
-    ) {
-        if let Some(slot) = self.entries.get(&peer)
-            && slot.has_data_activity
-            && now.saturating_duration_since(slot.last_active) < min_interval
-        {
-            return;
-        }
-        self.maybe_advance_generation(now);
-        self.entries
-            .entry(peer)
-            .and_modify(|slot| {
-                slot.last_active = now;
-                slot.has_data_activity = true;
-                slot.refs = slot.refs.saturating_add(1);
-                slot.gen_seq = self.max_seq;
-            })
-            .or_insert(PeerSlot {
-                gen_seq: self.max_seq,
-                refs: 1,
-                last_active: now,
-                has_data_activity: true,
-                outbound_dialed: false,
-            });
-    }
-
-    /// Records throttled passive data activity (ingress/egress `Data` packets),
-    /// ignoring updates within `min_interval` of `last_active` for active peers
-    /// to avoid per-packet counter saturation.
-    pub fn touch_throttled(
-        &mut self,
-        peer: EndpointId,
-        now: Instant,
-        min_interval: Duration,
-    ) -> TouchOutcome {
-        if let Some(slot) = self.entries.get(&peer)
-            && slot.has_data_activity
-            && now.saturating_duration_since(slot.last_active) < min_interval
-        {
-            return TouchOutcome {
-                should_dial: false,
-                evicted: Vec::new(),
-            };
-        }
-        self.touch(peer, now, false)
-    }
-
-    /// Removes a specific peer (for example on policy removal or revocation).
-    pub fn remove(&mut self, peer: &EndpointId) -> bool {
-        self.entries.remove(peer).is_some()
     }
 
     /// Retains only peers present in `allowed`, returning all removed peers.
@@ -349,6 +352,9 @@ impl MglruPeerPool {
     /// Evicts the coldest *inactive* peers until `inactive_count <= max_inactive`.
     /// Active peers (recent real `Data` traffic) are never evicted.
     pub fn trim_inactive(&mut self, now: Instant) -> Vec<EndpointId> {
+        if self.entries.len() <= self.config.max_inactive {
+            return Vec::new();
+        }
         let mut evicted = Vec::new();
         while self.inactive_count(now) > self.config.max_inactive {
             let Some(victim) = self.select_inactive_victim(now) else {

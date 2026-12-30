@@ -321,7 +321,7 @@ impl NicPacketFilter for LazyTunnelController {
             .pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .touch(target, now, true);
+            .touch_outbound_throttled(target, now, PASSIVE_ACTIVITY_MIN_INTERVAL);
         if !outcome.evicted.is_empty() {
             self.evict_peers(&outcome.evicted);
         }
