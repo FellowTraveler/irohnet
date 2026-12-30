@@ -76,10 +76,10 @@ impl LazyTunnelController {
         let mut pool = MglruPeerPool::new(options.mglru, now);
         if !options
             .mode
-            .is_lazy_for(initial_policy_peers.len(), options.mglru.initial_active)
+            .is_lazy_for(initial_policy_peers.len(), options.mglru.max_inactive)
         {
             for &peer in &initial_policy_peers {
-                pool.touch(peer, now, true);
+                pool.seed_inactive(peer, now, true);
             }
         }
 
@@ -133,21 +133,21 @@ impl LazyTunnelController {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .config()
-            .initial_active;
+            .max_inactive;
         self.mode.is_lazy_for(policy_count, threshold)
     }
 
-    /// Returns the number of peers currently tracked in the MGLRU pool.
+    /// Returns the number of peers currently tracked in the tunnel pool.
     pub fn active_pool_len(&self) -> usize {
         self.pool.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
-    /// Returns the current adaptive MGLRU target capacity.
-    pub fn pool_target_active(&self) -> usize {
+    /// Returns the configured maximum inactive standby tunnel count.
+    pub fn max_inactive_tunnels(&self) -> usize {
         self.pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .target_active()
+            .max_inactive()
     }
 
     /// Runs one idle-reap cycle immediately at `now` (used by the background
@@ -170,12 +170,19 @@ impl LazyTunnelController {
 
     fn on_data_activity(&self, peer: EndpointId) {
         let now = Instant::now();
+        if !self.is_lazy_active() {
+            self.pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_activity_no_evict(peer, now, PASSIVE_ACTIVITY_MIN_INTERVAL);
+            return;
+        }
         let evicted = {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             pool.touch_throttled(peer, now, PASSIVE_ACTIVITY_MIN_INTERVAL)
                 .evicted
         };
-        if !evicted.is_empty() && self.is_lazy_active() {
+        if !evicted.is_empty() {
             self.evict_peers(&evicted);
         }
     }
@@ -194,7 +201,7 @@ impl LazyTunnelController {
                 let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                 pool.retain_allowed(new_policy_peers);
                 for &peer in new_policy_peers {
-                    pool.touch(peer, now, true);
+                    pool.seed_inactive(peer, now, true);
                 }
             }
             if let Some(inst) = self.instance.upgrade() {
@@ -208,7 +215,7 @@ impl LazyTunnelController {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             let mut removed = pool.retain_allowed(new_policy_peers);
             if !was_lazy {
-                removed.extend(pool.trim_to_capacity(now));
+                removed.extend(pool.trim_inactive(now));
             }
             removed
         };
@@ -265,13 +272,13 @@ impl LazyTunnelController {
     }
 
     fn spawn_idle_reaper(self: &Arc<Self>, cancel: CancellationToken) {
-        let cold = self
+        let active_window = self
             .pool
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .config()
-            .cold_idle_timeout;
-        let tick_every = (cold / 4).clamp(Duration::from_secs(1), Duration::from_secs(10));
+            .active_window;
+        let tick_every = (active_window / 2).clamp(Duration::from_secs(1), Duration::from_secs(10));
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(tick_every);

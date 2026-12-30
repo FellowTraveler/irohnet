@@ -68,7 +68,7 @@ pub(crate) async fn attach_bundle_tunnel_controller(
     let options = LazyTunnelOptions {
         mode: node_cfg.tunnel_mode,
         mglru: MglruConfig::from_limits(
-            node_cfg.max_active_tunnels,
+            node_cfg.max_inactive_tunnels,
             Duration::from_secs(node_cfg.idle_tunnel_timeout_secs),
         ),
         exit_node_ip: resolved.exit_node_ip,

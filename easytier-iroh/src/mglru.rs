@@ -1,5 +1,6 @@
-//! Multi-Generational LRU (MGLRU) active peer tunnel pool with refault-driven
-//! adaptive sizing (4 generations × 4 frequency tiers + bounded ghost history).
+//! Multi-Generational LRU (MGLRU) standby tunnel pool (4 generations × 4
+//! frequency tiers) that never evicts actively communicating peers and caps
+//! only inactive (control-overhead-only / idle) tunnels.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -12,13 +13,14 @@ use serde::{Deserialize, Serialize};
 /// Number of MGLRU aging generations (mirrors Linux MGLRU's 4-generation ring).
 pub const NR_GENS: u64 = 4;
 
-/// Default baseline active tunnel target (and `auto` mode threshold).
-pub const DEFAULT_MAX_ACTIVE_TUNNELS: usize = 32;
+/// Default maximum number of inactive standby tunnels kept open (and `auto`
+/// mode eager threshold). Active tunnels carrying real data are never capped.
+pub const DEFAULT_MAX_INACTIVE_TUNNELS: usize = 32;
 
-/// Hard upper bound on adaptive MGLRU pool expansion.
-pub const MAX_ADAPTIVE_TUNNEL_CEILING: usize = 1024;
+/// Upper cap on the active-data recency window (seconds).
+pub const MAX_ACTIVE_WINDOW_SECS: u64 = 30;
 
-/// Default idle teardown timeout (seconds) for warm/hot data-plane tunnels.
+/// Default idle teardown timeout (seconds) for warm/hot standby tunnels.
 pub const DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS: u64 = 300;
 
 /// Minimum allowed idle teardown timeout (seconds) to avoid thrashing handshakes.
@@ -28,25 +30,25 @@ pub const MIN_IDLE_TUNNEL_TIMEOUT_SECS: u64 = 10;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TunnelPoolMode {
-    /// Stay eager while `policy_peers.len() <= max_active_tunnels`, and switch
-    /// automatically to on-demand lazy dialing + MGLRU eviction above that cap.
+    /// Stay eager while `policy_peers.len() <= max_inactive_tunnels`, and switch
+    /// automatically to on-demand lazy dialing above that threshold.
     #[default]
     Auto,
     /// Always dial all policy-permitted peers eagerly at startup.
     Eager,
-    /// Always dial policy-permitted peers on demand (first packet) and tear
-    /// down idle/evicted tunnels via MGLRU.
+    /// Always dial policy-permitted peers on demand (first packet) and bound
+    /// inactive tunnels to `max_inactive_tunnels` + `idle_tunnel_timeout_secs`.
     Lazy,
 }
 
 impl TunnelPoolMode {
-    /// Returns whether on-demand lazy dialing + MGLRU eviction should be active
-    /// for the given permitted peer count and baseline tunnel threshold.
-    pub fn is_lazy_for(self, policy_peer_count: usize, threshold: usize) -> bool {
+    /// Returns whether on-demand lazy dialing + inactive-tunnel eviction should
+    /// be active for the given permitted peer count and inactive-tunnel limit.
+    pub fn is_lazy_for(self, policy_peer_count: usize, max_inactive: usize) -> bool {
         match self {
             Self::Eager => false,
             Self::Lazy => true,
-            Self::Auto => policy_peer_count > threshold,
+            Self::Auto => policy_peer_count > max_inactive,
         }
     }
 }
@@ -54,32 +56,38 @@ impl TunnelPoolMode {
 /// Tunable parameters for [`MglruPeerPool`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MglruConfig {
-    pub min_active: usize,
-    pub initial_active: usize,
-    pub max_active: usize,
+    /// Maximum number of inactive standby tunnels retained (`0` closes tunnels
+    /// as soon as they go inactive). Active tunnels are never evicted.
+    pub max_inactive: usize,
+    /// Peers with real `Data` traffic within this window are considered active
+    /// and exempt from capacity eviction.
+    pub active_window: Duration,
+    /// Idle teardown timeout for warm/hot standby tunnels (tier >= 1).
     pub idle_timeout: Duration,
+    /// Faster idle teardown timeout for one-shot cold standby tunnels (tier 0).
     pub cold_idle_timeout: Duration,
+    /// Aging interval for MGLRU generation advances.
     pub gen_interval: Duration,
-    pub refault_window: Duration,
 }
 
 impl MglruConfig {
-    /// Builds an adaptive [`MglruConfig`] around `base_active` and `idle_timeout`.
-    pub fn from_limits(base_active: usize, idle_timeout: Duration) -> Self {
-        let initial_active = base_active.max(1);
-        let min_active = initial_active.min(16);
-        let max_active = initial_active
-            .saturating_mul(8)
-            .clamp(initial_active, MAX_ADAPTIVE_TUNNEL_CEILING);
+    /// Builds an [`MglruConfig`] from `max_inactive` and `idle_timeout`.
+    pub fn from_limits(max_inactive: usize, idle_timeout: Duration) -> Self {
         let idle_timeout = idle_timeout.max(Duration::from_secs(2));
+        let active_window = (idle_timeout / 10)
+            .clamp(
+                Duration::from_secs(2),
+                Duration::from_secs(MAX_ACTIVE_WINDOW_SECS),
+            )
+            .min(idle_timeout / 2)
+            .max(Duration::from_secs(1));
+        let cold_idle_timeout = (idle_timeout / 3).max(active_window);
         Self {
-            min_active,
-            initial_active,
-            max_active,
+            max_inactive,
+            active_window,
             idle_timeout,
-            cold_idle_timeout: (idle_timeout / 3).max(Duration::from_secs(2)),
+            cold_idle_timeout,
             gen_interval: (idle_timeout / (NR_GENS as u32)).max(Duration::from_secs(1)),
-            refault_window: (idle_timeout / 2).max(Duration::from_secs(5)),
         }
     }
 }
@@ -89,6 +97,7 @@ struct PeerSlot {
     gen_seq: u64,
     refs: u8,
     last_active: Instant,
+    has_data_activity: bool,
     outbound_dialed: bool,
 }
 
@@ -103,46 +112,36 @@ impl PeerSlot {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct GhostEntry {
-    evicted_at: Instant,
-    prev_tier: u8,
-}
-
 /// Outcome returned by [`MglruPeerPool::touch`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TouchOutcome {
     /// `true` if the peer was newly inserted OR transitioned from inbound-only
     /// to outbound-dialed (caller should ensure an EasyTier connector exists).
     pub should_dial: bool,
-    /// Any cold peer(s) evicted to stay within `target_active`.
+    /// Any cold *inactive* peer(s) evicted to stay within `max_inactive`.
     pub evicted: Vec<EndpointId>,
 }
 
-/// Deterministic adaptive Multi-Generational LRU pool for active data-plane peers.
+/// Deterministic Multi-Generational LRU standby pool for data-plane peers.
+///
+/// Actively communicating peers (real `Data` traffic within `active_window`)
+/// are never evicted. Only inactive tunnels (carrying no data other than
+/// network overhead) count against `max_inactive` and are evicted coldest-first.
 #[derive(Debug)]
 pub struct MglruPeerPool {
     config: MglruConfig,
-    target_active: usize,
     max_seq: u64,
-    quiet_gens: u32,
     last_gen_advance: Instant,
     entries: HashMap<EndpointId, PeerSlot>,
-    ghosts: HashMap<EndpointId, GhostEntry>,
 }
 
 impl MglruPeerPool {
     pub fn new(config: MglruConfig, now: Instant) -> Self {
         Self {
-            target_active: config
-                .initial_active
-                .clamp(config.min_active, config.max_active),
             config,
             max_seq: 0,
-            quiet_gens: 0,
             last_gen_advance: now,
             entries: HashMap::new(),
-            ghosts: HashMap::new(),
         }
     }
 
@@ -150,8 +149,8 @@ impl MglruPeerPool {
         self.config
     }
 
-    pub fn target_active(&self) -> usize {
-        self.target_active
+    pub fn max_inactive(&self) -> usize {
+        self.config.max_inactive
     }
 
     pub fn len(&self) -> usize {
@@ -170,63 +169,74 @@ impl MglruPeerPool {
         self.entries.keys().copied().collect()
     }
 
+    /// Number of peers currently considered active at `now`.
+    pub fn active_count(&self, now: Instant) -> usize {
+        self.entries
+            .values()
+            .filter(|slot| self.is_slot_active(slot, now))
+            .count()
+    }
+
+    /// Number of peers currently considered inactive (standby) at `now`.
+    pub fn inactive_count(&self, now: Instant) -> usize {
+        self.entries.len().saturating_sub(self.active_count(now))
+    }
+
     /// Returns the tier (`0..=3`) of a tracked peer, if present.
     pub fn tier_of(&self, peer: &EndpointId) -> Option<u8> {
         self.entries.get(peer).map(PeerSlot::tier)
     }
 
-    /// Records data-plane activity for `peer` at `now`.
+    /// Seeds an eagerly dialed peer as inactive standby until real `Data`
+    /// traffic flows on it (does not overwrite an already-tracked peer).
+    pub fn seed_inactive(&mut self, peer: EndpointId, now: Instant, outbound: bool) {
+        self.entries
+            .entry(peer)
+            .and_modify(|slot| {
+                if outbound {
+                    slot.outbound_dialed = true;
+                }
+            })
+            .or_insert(PeerSlot {
+                gen_seq: self.max_seq,
+                refs: 0,
+                last_active: now,
+                has_data_activity: false,
+                outbound_dialed: outbound,
+            });
+    }
+
+    /// Records real `Data` activity for `peer` at `now`.
     ///
-    /// When `outbound` is `true` (triggered by an outbound TUN packet), ensures
-    /// the peer is marked `outbound_dialed` and signals `should_dial = true` if
-    /// it was not already dialed. Expands `target_active` on warm capacity
-    /// refaults and evicts the coldest MGLRU victim if above `target_active`.
+    /// Never evicts an active peer; if inactive standby tunnels exceed
+    /// `max_inactive`, evicts the coldest inactive peer(s).
     pub fn touch(&mut self, peer: EndpointId, now: Instant, outbound: bool) -> TouchOutcome {
         self.maybe_advance_generation(now);
 
         if let Some(slot) = self.entries.get_mut(&peer) {
             let was_dialed = slot.outbound_dialed;
             slot.last_active = now;
+            slot.has_data_activity = true;
             slot.refs = slot.refs.saturating_add(1);
             slot.gen_seq = self.max_seq;
             if outbound {
                 slot.outbound_dialed = true;
             }
+            let evicted = self.trim_inactive(now);
             return TouchOutcome {
                 should_dial: outbound && !was_dialed,
-                evicted: Vec::new(),
+                evicted,
             };
         }
 
-        if let Some(ghost) = self.ghosts.remove(&peer)
-            && ghost.prev_tier >= 1
-            && now.saturating_duration_since(ghost.evicted_at) <= self.config.refault_window
-        {
-            self.quiet_gens = 0;
-            let grow = (self.target_active / 4).max(2);
-            self.target_active = self
-                .target_active
-                .saturating_add(grow)
-                .min(self.config.max_active);
-        }
-
-        let mut evicted = Vec::new();
-        while self.entries.len() >= self.target_active {
-            let Some(victim) = self.select_eviction_victim() else {
-                break;
-            };
-            if let Some(slot) = self.entries.remove(&victim) {
-                self.record_ghost(victim, slot.tier(), now);
-                evicted.push(victim);
-            }
-        }
-
+        let evicted = self.trim_inactive(now);
         self.entries.insert(
             peer,
             PeerSlot {
                 gen_seq: self.max_seq,
                 refs: 1,
                 last_active: now,
+                has_data_activity: true,
                 outbound_dialed: outbound,
             },
         );
@@ -236,9 +246,42 @@ impl MglruPeerPool {
         }
     }
 
-    /// Records throttled passive activity (e.g. steady-state ingress/egress data
-    /// packets): ignores updates within `min_interval` of `last_active` for
-    /// already-tracked peers to avoid per-packet counter saturation.
+    /// Records real `Data` activity for `peer` at `now` without evicting any
+    /// peers (used in eager mode so activity timestamps stay accurate across
+    /// future Eager -> Lazy bundle transitions).
+    pub fn record_activity_no_evict(
+        &mut self,
+        peer: EndpointId,
+        now: Instant,
+        min_interval: Duration,
+    ) {
+        if let Some(slot) = self.entries.get(&peer)
+            && slot.has_data_activity
+            && now.saturating_duration_since(slot.last_active) < min_interval
+        {
+            return;
+        }
+        self.maybe_advance_generation(now);
+        self.entries
+            .entry(peer)
+            .and_modify(|slot| {
+                slot.last_active = now;
+                slot.has_data_activity = true;
+                slot.refs = slot.refs.saturating_add(1);
+                slot.gen_seq = self.max_seq;
+            })
+            .or_insert(PeerSlot {
+                gen_seq: self.max_seq,
+                refs: 1,
+                last_active: now,
+                has_data_activity: true,
+                outbound_dialed: false,
+            });
+    }
+
+    /// Records throttled passive data activity (ingress/egress `Data` packets),
+    /// ignoring updates within `min_interval` of `last_active` for active peers
+    /// to avoid per-packet counter saturation.
     pub fn touch_throttled(
         &mut self,
         peer: EndpointId,
@@ -246,6 +289,7 @@ impl MglruPeerPool {
         min_interval: Duration,
     ) -> TouchOutcome {
         if let Some(slot) = self.entries.get(&peer)
+            && slot.has_data_activity
             && now.saturating_duration_since(slot.last_active) < min_interval
         {
             return TouchOutcome {
@@ -258,13 +302,11 @@ impl MglruPeerPool {
 
     /// Removes a specific peer (for example on policy removal or revocation).
     pub fn remove(&mut self, peer: &EndpointId) -> bool {
-        self.ghosts.remove(peer);
         self.entries.remove(peer).is_some()
     }
 
     /// Retains only peers present in `allowed`, returning all removed peers.
     pub fn retain_allowed(&mut self, allowed: &HashSet<EndpointId>) -> Vec<EndpointId> {
-        self.ghosts.retain(|id, _| allowed.contains(id));
         let removed: Vec<EndpointId> = self
             .entries
             .keys()
@@ -277,13 +319,16 @@ impl MglruPeerPool {
         removed
     }
 
-    /// Advances generations when due, cools idle reference counts, shrinks
-    /// `target_active` on sustained quiet generations, and reaps peers whose
-    /// idle duration exceeds their tier's timeout.
+    /// Advances generations, cools idle reference counts, reaps peers idle past
+    /// their tier's timeout, and trims excess inactive peers down to
+    /// `max_inactive`. Actively communicating peers are never evicted.
     pub fn reap_idle(&mut self, now: Instant) -> Vec<EndpointId> {
         self.maybe_advance_generation(now);
         let mut evicted = Vec::new();
         for (&peer, slot) in &self.entries {
+            if self.is_slot_active(slot, now) {
+                continue;
+            }
             let idle = now.saturating_duration_since(slot.last_active);
             let limit = if slot.tier() == 0 {
                 self.config.cold_idle_timeout
@@ -297,43 +342,27 @@ impl MglruPeerPool {
         for peer in &evicted {
             self.entries.remove(peer);
         }
+        evicted.extend(self.trim_inactive(now));
         evicted
     }
 
-    /// Trims excess peers down to `target_active` (e.g. on Eager -> Lazy transition).
-    pub fn trim_to_capacity(&mut self, now: Instant) -> Vec<EndpointId> {
+    /// Evicts the coldest *inactive* peers until `inactive_count <= max_inactive`.
+    /// Active peers (recent real `Data` traffic) are never evicted.
+    pub fn trim_inactive(&mut self, now: Instant) -> Vec<EndpointId> {
         let mut evicted = Vec::new();
-        while self.entries.len() > self.target_active {
-            let Some(victim) = self.select_eviction_victim() else {
+        while self.inactive_count(now) > self.config.max_inactive {
+            let Some(victim) = self.select_inactive_victim(now) else {
                 break;
             };
-            if let Some(slot) = self.entries.remove(&victim) {
-                self.record_ghost(victim, slot.tier(), now);
-                evicted.push(victim);
-            }
+            self.entries.remove(&victim);
+            evicted.push(victim);
         }
         evicted
     }
 
-    fn record_ghost(&mut self, peer: EndpointId, prev_tier: u8, now: Instant) {
-        let max_ghosts = self.config.max_active.saturating_mul(2).max(32);
-        if self.ghosts.len() >= max_ghosts
-            && !self.ghosts.contains_key(&peer)
-            && let Some(oldest) = self
-                .ghosts
-                .iter()
-                .min_by_key(|(_, g)| g.evicted_at)
-                .map(|(&id, _)| id)
-        {
-            self.ghosts.remove(&oldest);
-        }
-        self.ghosts.insert(
-            peer,
-            GhostEntry {
-                evicted_at: now,
-                prev_tier,
-            },
-        );
+    fn is_slot_active(&self, slot: &PeerSlot, now: Instant) -> bool {
+        slot.has_data_activity
+            && now.saturating_duration_since(slot.last_active) < self.config.active_window
     }
 
     fn maybe_advance_generation(&mut self, now: Instant) {
@@ -345,40 +374,18 @@ impl MglruPeerPool {
         self.max_seq = self.max_seq.saturating_add(steps);
         self.last_gen_advance = now;
 
-        let window = self.config.refault_window;
-        self.ghosts
-            .retain(|_, g| now.saturating_duration_since(g.evicted_at) <= window);
-
         let shift = steps.min(7) as u32;
         for slot in self.entries.values_mut() {
             if now.saturating_duration_since(slot.last_active) >= self.config.gen_interval {
                 slot.refs >>= shift;
             }
         }
-
-        if self.target_active > self.config.min_active
-            && self.entries.len().saturating_mul(2) <= self.target_active
-        {
-            self.quiet_gens = self
-                .quiet_gens
-                .saturating_add(steps.min(u32::MAX as u64) as u32);
-            if self.quiet_gens >= 2 {
-                let shrink = (self.target_active / 4).max(1);
-                self.target_active = self
-                    .target_active
-                    .saturating_sub(shrink)
-                    .max(self.config.min_active)
-                    .max(self.entries.len());
-                self.quiet_gens = 0;
-            }
-        } else {
-            self.quiet_gens = 0;
-        }
     }
 
-    fn select_eviction_victim(&self) -> Option<EndpointId> {
+    fn select_inactive_victim(&self, now: Instant) -> Option<EndpointId> {
         self.entries
             .iter()
+            .filter(|(_, slot)| !self.is_slot_active(slot, now))
             .min_by_key(|(_, slot)| (slot.tier(), slot.gen_seq, slot.last_active))
             .map(|(&peer, _)| peer)
     }

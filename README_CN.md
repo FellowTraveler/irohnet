@@ -37,7 +37,7 @@
 - **Fail-Closed 网格守卫（`MeshGuard`）**：不依赖 EasyTier 节点层作为安全边界。`easytier-iroh` 内的 `MeshGuard` 在每条隧道的入站与出站方向强制执行类 WireGuard 的加密密钥路由（源/目的 IP 严格绑定已验证的远端 Ed25519 公钥）、包类型白名单、分片丢弃、默认拒绝端口策略与有界状态连接跟踪（Conntrack），并在成员吊销时通过 `irohnet/bundle/1` 同步立即断开活跃 QUIC 连接（关闭码 `0x1003`）。
 - **面向大中型网格的可扩展架构**：
   - *按策略范围建链*：仅向签名策略允许互通的邻居拨号，策略变更时实时热更新连接（无策略关系的节点显示为 `policy-isolated`）。
-  - *按需懒拨号与自适应 MGLRU 连接池*：当节点数超过 `max_active_tunnels`（或设为 `tunnel_mode = "lazy"`）时，首包触发建链并重放初始突发数据包；借鉴 Linux MGLRU 4 代 / 4 层淘汰与 ghost-refault 自适应容量调节保留高频热点对端，空闲隧道自动回收（`0x1006`）。
+  - *按需懒拨号与空闲隧道上限*：正在传输真实数据流量的活跃隧道不设上限、绝不驱逐；当策略允许的对端数超过 `max_inactive_tunnels`（或设为 `tunnel_mode = "lazy"`）时，首包触发建链并重放初始突发数据包，通过 4 代 / 4 层 MGLRU 仅限制无真实数据流动（仅控制面开销）的空闲备用隧道数量并自动回收超时隧道（`0x1006`）。
   - *动态二进制前缀树 Kademlia Gossip*：Bundle 同步按已知成员数 $N$ 自动缩放桶宽，以 $O(\log N)$ 连接完成全网扩散，并结合退避故障转移与随机反熵对端。
 - **零手工拷贝入网与自主引导**：支持一次性二维码/链接及免交互 PSK 批量邀请（`irohnet invite` / `irohnet join`），多并发邀请通过跨进程文件锁防 `serial`/IP 冲突。新入网设备启动后直接通过 `irohnet/bundle/1` 临时准入通道向任意在线节点出示管理员签名的新版 Bundle（独立 4 并发池、3 秒超时、令牌桶限流、60 秒负冷却、验签与成员校验前零信息泄露），校验通过后即刻入网并自动向全网扩散。
 - **私有 NAT 穿透、自建中继与局域网 mDNS**：采用 iroh `presets::Minimal` 模式——完全禁用 n0 公共 DNS/pkarr 发现与公共默认中继；支持跨 NAT/CGNAT 的 UDP 直连打洞、局域网 mDNS（默认 `listen`，局域网服务器可设为 `advertise`，也可设为 `off`，`relay_only` 时强制关闭），以及强制 `iroh-relay-v3`、白名单、可选 Bearer Token 鉴权和中继变更自动重连的自托管 `iroh-relay 1.7.0`。

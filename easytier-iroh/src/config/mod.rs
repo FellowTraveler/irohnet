@@ -23,7 +23,7 @@ use crate::{
     bundle::SignedBundle,
     dns::{DEFAULT_DNS_TLD, validate_dns_tld},
     mdns::MdnsMode,
-    mglru::{DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS, DEFAULT_MAX_ACTIVE_TUNNELS, TunnelPoolMode},
+    mglru::{DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS, DEFAULT_MAX_INACTIVE_TUNNELS, TunnelPoolMode},
 };
 
 /// Default virtual interface MTU: sized so full-MTU IPv4 packets plus EasyTier's
@@ -137,9 +137,11 @@ pub struct NodeConfig {
     /// Data-plane tunnel lifecycle mode (`"auto"` default, `"eager"`, or `"lazy"`).
     #[serde(default)]
     pub tunnel_mode: TunnelPoolMode,
-    /// Maximum concurrent active data-plane tunnels in MGLRU / `auto` mode.
-    #[serde(default = "default_max_active_tunnels")]
-    pub max_active_tunnels: usize,
+    /// Maximum number of inactive (idle / control-overhead-only) standby tunnels
+    /// kept open. Actively communicating tunnels carrying real data are never
+    /// capped. Accepts legacy `max_active_tunnels` as a serde alias.
+    #[serde(default = "default_max_inactive_tunnels", alias = "max_active_tunnels")]
+    pub max_inactive_tunnels: usize,
     /// Idle teardown timeout (seconds) for warm/hot data-plane tunnels in lazy mode.
     #[serde(default = "default_idle_tunnel_timeout_secs")]
     pub idle_tunnel_timeout_secs: u64,
@@ -184,8 +186,8 @@ fn default_accept_routes() -> bool {
     true
 }
 
-fn default_max_active_tunnels() -> usize {
-    DEFAULT_MAX_ACTIVE_TUNNELS
+fn default_max_inactive_tunnels() -> usize {
+    DEFAULT_MAX_INACTIVE_TUNNELS
 }
 
 fn default_idle_tunnel_timeout_secs() -> u64 {

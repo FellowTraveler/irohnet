@@ -24,7 +24,7 @@ use easytier_iroh::{
     key_store::load_or_create_and_lock,
     mdns::MdnsMode,
     mglru::{
-        DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS, DEFAULT_MAX_ACTIVE_TUNNELS, MglruConfig, TunnelPoolMode,
+        DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS, DEFAULT_MAX_INACTIVE_TUNNELS, MglruConfig, TunnelPoolMode,
     },
     policy::CompiledPolicy,
     registry::{CODE_PEER_REVOKED, ConnectionRegistry},
@@ -65,7 +65,7 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Auto,
-        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        max_inactive_tunnels: DEFAULT_MAX_INACTIVE_TUNNELS,
         idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: vec![NodePeerConfig {
             name: "node-b".to_owned(),
@@ -108,7 +108,7 @@ async fn instances_peer_over_iroh_with_iroh_only_admission() {
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Auto,
-        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        max_inactive_tunnels: DEFAULT_MAX_INACTIVE_TUNNELS,
         idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: vec![NodePeerConfig {
             name: "node-a".to_owned(),
@@ -329,7 +329,7 @@ async fn bundle_sync_and_live_peer_revocation_over_iroh() {
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Auto,
-        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        max_inactive_tunnels: DEFAULT_MAX_INACTIVE_TUNNELS,
         idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: Vec::new(),
     };
@@ -524,7 +524,7 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Auto,
-        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        max_inactive_tunnels: DEFAULT_MAX_INACTIVE_TUNNELS,
         idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: vec![NodePeerConfig {
             name: "relay-b".to_owned(),
@@ -563,7 +563,7 @@ async fn instances_peer_over_relayed_iroh_when_ip_transports_disabled() {
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Auto,
-        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        max_inactive_tunnels: DEFAULT_MAX_INACTIVE_TUNNELS,
         idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: vec![NodePeerConfig {
             name: "relay-a".to_owned(),
@@ -731,7 +731,7 @@ async fn cohosted_multi_key_identities_share_factory_and_propagate_bundles() {
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Auto,
-        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        max_inactive_tunnels: DEFAULT_MAX_INACTIVE_TUNNELS,
         idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: Vec::new(),
     };
@@ -996,7 +996,7 @@ async fn policy_scoped_peering_and_dynamic_bundle_reload() {
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Auto,
-        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        max_inactive_tunnels: DEFAULT_MAX_INACTIVE_TUNNELS,
         idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: Vec::new(),
     };
@@ -1277,7 +1277,7 @@ async fn lazy_tunnel_dials_on_first_packet_replays_burst_and_reaps_idle() {
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Lazy,
-        max_active_tunnels: 4,
+        max_inactive_tunnels: 4,
         idle_tunnel_timeout_secs: 60,
         peers: Vec::new(),
     };
@@ -1530,7 +1530,7 @@ async fn newly_invited_peer_self_bootstraps_via_provisional_bundle_and_forgers_a
         exit_routes: Vec::new(),
         status_socket_path: None,
         tunnel_mode: TunnelPoolMode::Auto,
-        max_active_tunnels: DEFAULT_MAX_ACTIVE_TUNNELS,
+        max_inactive_tunnels: DEFAULT_MAX_INACTIVE_TUNNELS,
         idle_tunnel_timeout_secs: DEFAULT_IDLE_TUNNEL_TIMEOUT_SECS,
         peers: Vec::new(),
     };

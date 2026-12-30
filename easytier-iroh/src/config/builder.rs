@@ -279,7 +279,7 @@ impl NodeConfig {
             .collect();
         let lazy_active = self
             .tunnel_mode
-            .is_lazy_for(policy_peers.len(), self.max_active_tunnels);
+            .is_lazy_for(policy_peers.len(), self.max_inactive_tunnels);
         let dial_peers = if lazy_active {
             Vec::new()
         } else {

@@ -611,12 +611,28 @@ fn resolve_with_bundle_scopes_easytier_dial_peers_to_policy_while_keeping_full_g
         .unwrap();
     assert!(et_lazy.get_peers().is_empty());
 
-    // Validation rejects max_active_tunnels = 0 or idle_tunnel_timeout_secs < 10.
-    let bad_cap = format!(
-        "key_path = \"/tmp/a.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/b.signed\"\nmax_active_tunnels = 0\n",
+    // max_inactive_tunnels = 0 is valid (close idle tunnels promptly), legacy alias
+    // `max_active_tunnels` still parses, and idle_tunnel_timeout_secs < 10 is rejected.
+    let zero_inactive = format!(
+        "key_path = \"/tmp/a.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/b.signed\"\nmax_inactive_tunnels = 0\n",
         admin.public()
     );
-    assert!(NodeConfig::from_toml_str(&bad_cap).is_err());
+    assert_eq!(
+        NodeConfig::from_toml_str(&zero_inactive)
+            .unwrap()
+            .max_inactive_tunnels,
+        0
+    );
+    let legacy_alias = format!(
+        "key_path = \"/tmp/a.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/b.signed\"\nmax_active_tunnels = 16\n",
+        admin.public()
+    );
+    assert_eq!(
+        NodeConfig::from_toml_str(&legacy_alias)
+            .unwrap()
+            .max_inactive_tunnels,
+        16
+    );
     let bad_idle = format!(
         "key_path = \"/tmp/a.key\"\nadmin_pubkey = \"{}\"\nbundle_path = \"/tmp/b.signed\"\nidle_tunnel_timeout_secs = 5\n",
         admin.public()

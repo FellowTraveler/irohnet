@@ -70,11 +70,12 @@ and self-hosted NAT traversal.*
   - *Policy-scoped peering:* Nodes only maintain data-plane tunnels to peers
     permitted by the active policy (hot-reloaded live on bundle updates;
     unrelated nodes stay `policy-isolated`).
-  - *On-demand lazy dialing + adaptive MGLRU pool:* Above `max_active_tunnels`
-    (or in `tunnel_mode = "lazy"`), tunnels dial on the first packet, replay
-    the initial burst cleanly, retain hot peers using a 4-generation/4-tier
-    Linux-inspired MGLRU pool with ghost-refault adaptive sizing, and reap idle
-    tunnels (`0x1006`).
+  - *On-demand lazy dialing + inactive-tunnel cap:* Active tunnels carrying real
+    data traffic are never capped or evicted. Above `max_inactive_tunnels` (or
+    in `tunnel_mode = "lazy"`), tunnels dial on the first packet, replay the
+    initial burst cleanly, bound only inactive (control-overhead-only / idle)
+    standby tunnels via a 4-generation/4-tier MGLRU pool, and reap idle tunnels
+    (`0x1006`).
   - *Dynamic binary-trie Kademlia gossip:* Bundle updates propagate in
     $O(\log N)$ connections with bucket width auto-scaled from known network
     size, backoff-aware failover, and random anti-entropy peers.
@@ -360,8 +361,8 @@ Key optional `node.toml` settings beyond the Quick Start:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `tunnel_mode` | `"auto"` | `"auto"` (eager up to `max_active_tunnels`, lazy above), `"eager"`, or `"lazy"`. |
-| `max_active_tunnels` | `32` | Target active data-plane tunnel pool size before adaptive MGLRU lazy eviction. |
+| `tunnel_mode` | `"auto"` | `"auto"` (eager up to `max_inactive_tunnels`, lazy above), `"eager"`, or `"lazy"`. |
+| `max_inactive_tunnels` | `32` | Maximum inactive (idle / overhead-only) standby tunnels kept open (`0` closes as soon as idle; active data tunnels are never capped). |
 | `idle_tunnel_timeout_secs` | `300` | Seconds of inactivity before a lazy tunnel is reaped (`0x1006`). |
 | `mdns` | `"listen"` | LAN discovery: `"listen"`, `"advertise"` (LAN servers), or `"off"` (forced `"off"` if `relay_only`). |
 | `relay_only` / `require_relay_v3` | `false` / `false` | Force relay-only transport (no direct UDP) / require `iroh-relay-v3`. |

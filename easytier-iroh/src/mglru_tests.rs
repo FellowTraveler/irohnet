@@ -5,15 +5,43 @@ use iroh::SecretKey;
 use super::*;
 
 #[test]
-fn mglru_protects_hot_working_set_from_one_shot_scan_pollution() {
+fn active_tunnels_are_never_evicted_even_above_max_inactive() {
     let t0 = Instant::now();
+    // Cap inactive standby tunnels at 4; idle_timeout = 300s (active_window = 30s).
+    let cfg = MglruConfig::from_limits(4, Duration::from_secs(300));
+    let mut pool = MglruPeerPool::new(cfg, t0);
+
+    // 50 actively communicating peers all transfer real data within active_window.
+    let active: Vec<EndpointId> = (0..50).map(|_| SecretKey::generate().public()).collect();
+    for (i, &peer) in active.iter().enumerate() {
+        let out = pool.touch(peer, t0 + Duration::from_millis(100 * i as u64), true);
+        assert!(out.should_dial);
+        assert!(
+            out.evicted.is_empty(),
+            "active peer must never be evicted regardless of max_inactive"
+        );
+    }
+
+    let check_ts = t0 + Duration::from_secs(10);
+    assert_eq!(pool.len(), 50);
+    assert_eq!(pool.active_count(check_ts), 50);
+    assert_eq!(pool.inactive_count(check_ts), 0);
+    assert!(pool.reap_idle(check_ts).is_empty());
+    assert_eq!(pool.len(), 50);
+}
+
+#[test]
+fn inactive_tunnels_are_capped_coldest_first_while_hot_standby_and_active_survive() {
+    let t0 = Instant::now();
+    // Cap inactive standby tunnels at 4; idle_timeout = 300s (active_window = 30s).
     let cfg = MglruConfig::from_limits(4, Duration::from_secs(300));
     let mut pool = MglruPeerPool::new(cfg, t0);
 
     let hot_db = SecretKey::generate().public();
     let hot_nfs = SecretKey::generate().public();
+    let live_peer = SecretKey::generate().public();
 
-    // Repeated accesses across generations promote hot_db and hot_nfs to tier 3.
+    // Repeated accesses promote hot_db and hot_nfs to tier 3.
     for i in 0..10u64 {
         let t = t0 + Duration::from_secs(i);
         pool.touch(hot_db, t, true);
@@ -22,20 +50,52 @@ fn mglru_protects_hot_working_set_from_one_shot_scan_pollution() {
     assert_eq!(pool.tier_of(&hot_db), Some(3));
     assert_eq!(pool.tier_of(&hot_nfs), Some(3));
 
-    // A burst of 20 one-shot scanned peers (tier 0) must evict only other tier-0 peers.
-    for i in 0..20u64 {
-        let scanner_target = SecretKey::generate().public();
-        let out = pool.touch(scanner_target, t0 + Duration::from_secs(20 + i), true);
-        assert!(out.should_dial);
-        assert!(
-            !out.evicted.contains(&hot_db) && !out.evicted.contains(&hot_nfs),
-            "scan burst evicted hot working-set peer!"
+    // 10 one-shot cold scan peers touch once around t0 + 10s.
+    let scanned: Vec<EndpointId> = (0..10).map(|_| SecretKey::generate().public()).collect();
+    for (i, &p) in scanned.iter().enumerate() {
+        pool.touch(
+            p,
+            t0 + Duration::from_secs(10) + Duration::from_millis(50 * i as u64),
+            true,
         );
     }
 
-    assert_eq!(pool.len(), 4);
+    // Advance past active_window (30s) so hot_db, hot_nfs, and all 10 scanned
+    // peers are now inactive, while live_peer becomes active at t0 + 45s.
+    // Touching live_peer immediately trims ONLY inactive peers down to max_inactive = 4;
+    // hot_db and hot_nfs (tier 3) survive in standby, and 8 cold tier-0 peers are evicted.
+    let t_reap = t0 + Duration::from_secs(45);
+    let out = pool.touch(live_peer, t_reap, true);
+    assert_eq!(out.evicted.len(), 8);
+    assert!(!out.evicted.contains(&live_peer));
+    assert!(!out.evicted.contains(&hot_db));
+    assert!(!out.evicted.contains(&hot_nfs));
+    assert!(pool.reap_idle(t_reap).is_empty());
+    assert_eq!(pool.active_count(t_reap), 1);
+    assert_eq!(pool.inactive_count(t_reap), 4);
+    assert!(pool.contains(&live_peer));
     assert!(pool.contains(&hot_db));
     assert!(pool.contains(&hot_nfs));
+}
+
+#[test]
+fn max_inactive_zero_closes_tunnels_as_soon_as_they_go_inactive() {
+    let t0 = Instant::now();
+    let cfg = MglruConfig::from_limits(0, Duration::from_secs(120));
+    let mut pool = MglruPeerPool::new(cfg, t0);
+
+    let p_active = SecretKey::generate().public();
+    let p_idle = SecretKey::generate().public();
+    pool.touch(p_idle, t0, true);
+    // p_active starts communicating halfway through p_idle's active_window (so neither is inactive yet).
+    pool.touch(p_active, t0 + cfg.active_window / 2, true);
+    assert_eq!(pool.len(), 2);
+
+    // Once p_idle passes active_window (while p_active is still active), reap_idle closes p_idle.
+    let evicted = pool.reap_idle(t0 + cfg.active_window + Duration::from_secs(1));
+    assert_eq!(evicted, vec![p_idle]);
+    assert!(pool.contains(&p_active));
+    assert_eq!(pool.len(), 1);
 }
 
 #[test]
@@ -54,7 +114,7 @@ fn mglru_reaps_cold_peers_faster_than_hot_peers_and_eventually_cools_hot_peers()
     assert_eq!(pool.tier_of(&hot), Some(3));
     assert_eq!(pool.tier_of(&cold), Some(0));
 
-    // After cold_idle_timeout (30s) + 1s: cold is reaped, hot stays alive!
+    // After cold_idle_timeout (30s) + 1s: cold is reaped, hot stays in warm standby.
     let evicted_early = pool.reap_idle(t0 + Duration::from_secs(38));
     assert_eq!(evicted_early, vec![cold]);
     assert!(pool.contains(&hot));
@@ -72,12 +132,10 @@ fn inbound_peer_promotes_to_outbound_dial_when_local_traffic_starts() {
     let mut pool = MglruPeerPool::new(cfg, t0);
     let peer = SecretKey::generate().public();
 
-    // Inbound traffic registers the peer without scheduling an outbound dial.
     let inbound = pool.touch(peer, t0, false);
     assert!(!inbound.should_dial);
     assert!(pool.contains(&peer));
 
-    // Throttled passive touch within 250ms is a no-op.
     let throttled = pool.touch_throttled(
         peer,
         t0 + Duration::from_millis(100),
@@ -86,75 +144,49 @@ fn inbound_peer_promotes_to_outbound_dial_when_local_traffic_starts() {
     assert!(!throttled.should_dial);
     assert_eq!(pool.tier_of(&peer), Some(0));
 
-    // Subsequent outbound touch promotes to outbound-dialed.
     let outbound = pool.touch(peer, t0 + Duration::from_secs(1), true);
     assert!(outbound.should_dial);
     assert_eq!(pool.tier_of(&peer), Some(1));
 
-    // Repeated outbound touch does not re-trigger dial.
     let repeat = pool.touch(peer, t0 + Duration::from_secs(2), true);
     assert!(!repeat.should_dial);
 }
 
 #[test]
-fn tunnel_pool_mode_auto_switches_above_capacity() {
+fn eager_seeded_peers_start_inactive_and_trim_preserves_active_peers() {
+    let t0 = Instant::now();
+    let cfg = MglruConfig::from_limits(2, Duration::from_secs(120));
+    let mut pool = MglruPeerPool::new(cfg, t0);
+
+    let active_peer = SecretKey::generate().public();
+    let idle_peers: Vec<EndpointId> = (0..5).map(|_| SecretKey::generate().public()).collect();
+    pool.seed_inactive(active_peer, t0, true);
+    for &p in &idle_peers {
+        pool.seed_inactive(p, t0, true);
+    }
+    assert_eq!(pool.active_count(t0), 0);
+    assert_eq!(pool.inactive_count(t0), 6);
+
+    // Real data flows to active_peer while still in eager mode (no eviction yet);
+    // transitioning to lazy mode calls trim_inactive and keeps active_peer + 2 inactive peers.
+    pool.record_activity_no_evict(
+        active_peer,
+        t0 + Duration::from_secs(1),
+        Duration::from_millis(250),
+    );
+    let evicted = pool.trim_inactive(t0 + Duration::from_secs(1));
+    assert_eq!(evicted.len(), 3);
+    assert!(pool.contains(&active_peer));
+    assert_eq!(pool.active_count(t0 + Duration::from_secs(1)), 1);
+    assert_eq!(pool.inactive_count(t0 + Duration::from_secs(1)), 2);
+}
+
+#[test]
+fn tunnel_pool_mode_auto_switches_above_max_inactive() {
     assert!(!TunnelPoolMode::Eager.is_lazy_for(1000, 32));
     assert!(TunnelPoolMode::Lazy.is_lazy_for(1, 32));
     assert!(!TunnelPoolMode::Auto.is_lazy_for(32, 32));
     assert!(TunnelPoolMode::Auto.is_lazy_for(33, 32));
-}
-
-#[test]
-fn mglru_auto_grows_on_warm_refaults_ignores_cold_scans_and_shrinks_when_quiet() {
-    let t0 = Instant::now();
-    // Base target = 4, min_active = 4, max_active ceiling = 32, idle = 60s (gen = 15s, refault_window = 30s).
-    let cfg = MglruConfig::from_limits(4, Duration::from_secs(60));
-    let mut pool = MglruPeerPool::new(cfg, t0);
-    assert_eq!(pool.target_active(), 4);
-
-    // 1. One-shot cold scan burst (tier 0) must NOT inflate target_active even if a cold peer repeats.
-    let scanned: Vec<EndpointId> = (0..12).map(|_| SecretKey::generate().public()).collect();
-    for (i, &p) in scanned.iter().enumerate() {
-        pool.touch(p, t0 + Duration::from_millis(100 * i as u64), true);
-    }
-    // Re-touching an evicted tier-0 peer is NOT a warm refault.
-    pool.touch(scanned[0], t0 + Duration::from_secs(2), true);
-    assert_eq!(
-        pool.target_active(),
-        4,
-        "cold tier-0 scan churn must never grow MGLRU target_active"
-    );
-
-    // 2. Genuine busy server working set: 10 warm peers repeatedly communicating exceed target=4.
-    let t1 = t0 + Duration::from_secs(5);
-    let busy_clients: Vec<EndpointId> = (0..10).map(|_| SecretKey::generate().public()).collect();
-    for round in 0..4u64 {
-        for (i, &client) in busy_clients.iter().enumerate() {
-            let ts = t1 + Duration::from_millis(round * 2000 + i as u64 * 50);
-            // Two accesses per round make each client warm (tier >= 1) before capacity pressure evicts it.
-            pool.touch(client, ts, false);
-            pool.touch(client, ts + Duration::from_millis(10), false);
-        }
-    }
-    assert!(
-        pool.target_active() >= 10,
-        "warm refaults should auto-grow target_active to hold the 10-client working set (got {})",
-        pool.target_active()
-    );
-    assert!(pool.target_active() <= cfg.max_active);
-    assert_eq!(pool.len(), 10);
-
-    // 3. After all clients go quiet and reap, sustained quiet generations shrink target_active back to floor.
-    let t_idle = t1 + Duration::from_secs(90);
-    let reaped = pool.reap_idle(t_idle);
-    assert_eq!(reaped.len(), 10);
-    assert!(pool.is_empty());
-
-    let grown = pool.target_active();
-    // Advance across multiple quiet generations (gen_interval = 15s, shrinks every 2 quiet gens).
-    for step in 1..=10u64 {
-        pool.reap_idle(t_idle + Duration::from_secs(step * 30));
-    }
-    assert!(pool.target_active() < grown);
-    assert_eq!(pool.target_active(), cfg.min_active);
+    assert!(TunnelPoolMode::Auto.is_lazy_for(1, 0));
+    assert!(!TunnelPoolMode::Auto.is_lazy_for(0, 0));
 }

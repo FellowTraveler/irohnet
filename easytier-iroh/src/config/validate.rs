@@ -53,10 +53,6 @@ impl NodeConfig {
         self.validate_extra_keys()?;
         self.validate_transport_and_dns()?;
         ensure!(
-            self.max_active_tunnels >= 1,
-            "max_active_tunnels must be at least 1"
-        );
-        ensure!(
             self.idle_tunnel_timeout_secs >= MIN_IDLE_TUNNEL_TIMEOUT_SECS,
             "idle_tunnel_timeout_secs ({}) must be at least {MIN_IDLE_TUNNEL_TIMEOUT_SECS}",
             self.idle_tunnel_timeout_secs

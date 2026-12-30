@@ -180,12 +180,12 @@ printf '%s\n' 'irohnet://invite/...' | IROHNET_INVITE_PSK="$JOIN_PSK" sudo -E ir
 
 ### Scalable peering & lazy tunneling (`node.toml`)
 
-By default, nodes only maintain EasyTier tunnels to peers permitted by the active policy (unrelated peers appear as `policy-isolated` in `irohnet status`), gossip bundles over a dynamic binary-trie Kademlia $O(\log N)$ overlay, and switch automatically to on-demand lazy dialing with an adaptive MGLRU peer pool once policy-permitted peers exceed `max_active_tunnels`:
+By default, nodes only maintain EasyTier tunnels to peers permitted by the active policy (unrelated peers appear as `policy-isolated` in `irohnet status`), gossip bundles over a dynamic binary-trie Kademlia $O(\log N)$ overlay, keep all actively communicating data tunnels open without cap, and switch automatically to on-demand lazy dialing once policy-permitted peers exceed `max_inactive_tunnels` (bounding only inactive/overhead-only standby tunnels):
 
 ```toml
-# "auto" (default: eager up to max_active_tunnels, lazy above), "eager", or "lazy"
+# "auto" (default: eager up to max_inactive_tunnels, lazy above), "eager", or "lazy"
 tunnel_mode = "auto"
-max_active_tunnels = 32
+max_inactive_tunnels = 32
 idle_tunnel_timeout_secs = 300
 ```
 
