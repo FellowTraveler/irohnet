@@ -11,8 +11,9 @@ entire control plane is an offline-signed file gossiped peer-to-peer over
 post-quantum QUIC. Built by pairing
 [EasyTier](https://github.com/EasyTier/EasyTier) (`v2.7.2`) for
 TUN/utun/Wintun, routing, and userspace proxying with
-[iroh](https://github.com/n0-computer/iroh) (`v1.7.0`, hybrid `X25519MLKEM768`
-key exchange by default) and an admin-signed trust boundary.
+[iroh](https://github.com/n0-computer/iroh) (`v1.7.0`, enforced hybrid
+`X25519MLKEM768` post-quantum key exchange on peer & enrollment handshakes) and
+an admin-signed trust boundary.
 
 ## What Problem Does irohnet Solve?
 
@@ -45,7 +46,7 @@ compromised relay server cannot add a peer, forge a route, or decrypt traffic.
 | **One-step QR / link device onboarding** | Yes (SSO) | CLI + login | No (manual keys/IPs) | No (manual certs) | **Yes (`irohnet invite` / `join`)** |
 | **Live peer revocation without SSHing everywhere** | Yes | Yes | No | Manual blocklist push | **Yes (P2P gossip + immediate QUIC close)** |
 | **Compromised server cannot add peers or decrypt** | Yes (with Tailnet Lock) | No (control server can add peers) | N/A | Yes | **Yes (offline admin Ed25519 key)** |
-| **Post-quantum key exchange by default** | Yes (v1.106+ on both peers) | Yes (0.29.8+, v1.106+ clients) | Manual PSK only | No | **Yes (`X25519MLKEM768`)** |
+| **Post-quantum key exchange** | Yes (v1.106+ on both peers) | Yes (0.29.8+, v1.106+ clients) | Manual PSK only | No | **Enforced (`X25519MLKEM768`)** |
 
 *If you want managed SSO/OAuth and don't mind a cloud or online control server,
 Tailscale or Headscale is a great fit. Pick `irohnet` when you want zero
@@ -146,8 +147,10 @@ ssh mac-intel.mesh
   reaping. Upstream EasyTier behavior is unchanged when no external transport
   is registered.
 - **`easytier-iroh/` (new workspace crate & `irohnet` binary):**
-  - `key_store` — `0600` (and Linux root-owned `0640`/`0440`) device/admin
-    Ed25519 keys with `fstat`/ACL checks and exclusive daemon lock.
+  - `key_store` / `key_encrypt` — `0600` (and Linux root-owned `0640`/`0440`)
+    device/admin Ed25519 keys with `fstat`/NTFS-DACL checks, optional
+    Argon2id + XChaCha20-Poly1305 passphrase encryption for `admin.key`, and
+    exclusive daemon lock.
   - `endpoint` / `path_selector` / `admission` / `mdns` — `presets::Minimal`
     iroh endpoint, `MeshPathSelector` (prevents TUN-in-TUN loops and Tailscale
     piggybacking), optional LAN mDNS, bearer-authenticated relays, and
@@ -183,20 +186,20 @@ Prebuilt releases are published under `irohnet-v<X.Y.Z>` tags on the
 [GitHub Releases](https://github.com/FellowTraveler/irohnet/releases) page
 (Fedora 44/45-verified RPMs for `x86_64` and `aarch64`, macOS `.pkg` installers
 for Apple Silicon and Intel, Linux/macOS tarballs, self-contained Windows zip
-with `wintun.dll`, and `SHA256SUMS.txt`).
+with `wintun.dll`, `SHA256SUMS.txt`, and SLSA build provenance attestations).
 
 **Fedora 44/45 (or other recent RPM distros)** — install or upgrade in one step
 (places `/usr/bin/irohnet`, `/usr/bin/meshctl`, `/usr/lib/systemd/system/irohnet{,@}.service`,
 and the `irohnet` system account via `sysusers.d`):
 
 ```sh
-sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.2/irohnet-0.1.2-1.$(uname -m).rpm"
+sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.5/irohnet-0.1.5-1.$(uname -m).rpm"
 ```
 
 Bootstrap a new Linux server in 3 commands (with a PSK batch invite):
 
 ```sh
-sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.2/irohnet-0.1.2-1.$(uname -m).rpm"
+sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.5/irohnet-0.1.5-1.$(uname -m).rpm"
 printf '%s\n' "$INVITE_URI" | sudo irohnet join --system irohnet --psk-file "$PSK_FILE" -
 sudo systemctl enable --now irohnet
 ```
@@ -206,11 +209,11 @@ sudo systemctl enable --now irohnet
 
 ```sh
 ARCH=$(uname -m | sed 's/arm64/aarch64/')
-curl -fsSLO "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.2/irohnet-0.1.2-${ARCH}-apple-darwin.pkg"
-sudo installer -pkg "irohnet-0.1.2-${ARCH}-apple-darwin.pkg" -target /
+curl -fsSLO "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.5/irohnet-0.1.5-${ARCH}-apple-darwin.pkg"
+sudo installer -pkg "irohnet-0.1.5-${ARCH}-apple-darwin.pkg" -target /
 ```
 
-**Windows** — download `irohnet-0.1.2-x86_64-pc-windows-msvc.zip` (includes Authenticode-signed
+**Windows** — download `irohnet-0.1.5-x86_64-pc-windows-msvc.zip` (includes Authenticode-signed
 `irohnet.exe` and PowerShell scripts, WHQL-signed `wintun.dll`, `deploy\windows\trust-signing-cert.ps1`,
 and `deploy\windows\install-windows.ps1` with a boot-time `SYSTEM` Scheduled Task); see
 [docs/WINDOWS.md](docs/WINDOWS.md).
@@ -226,8 +229,10 @@ cargo build --release -p easytier-iroh --bin irohnet
 ### 1. Create an offline admin key (keep off mesh nodes)
 
 ```sh
-irohnet bundle keygen --out admin.key
+irohnet bundle keygen --out admin.key --encrypt
 # Prints admin_pubkey: <ADMIN_PUBKEY> and writes admin.pub
+# Omit --encrypt for an unencrypted 0600 key, or encrypt an existing key later:
+# irohnet bundle encrypt-key --admin-key admin.key
 ```
 
 ### 2. Initialize each device key
@@ -241,7 +246,8 @@ sudo irohnet init --key /etc/irohnet/device.key
 
 Create `bundle.toml` (device names may include hierarchical dots such as
 `app.us-east`; `ports` accepts integers, `"start-end"` ranges, or `"*"`;
-`proto` accepts `"tcp"`, `"udp"`, `"icmp"`, or `"any"`):
+`proto` accepts `"tcp"`, `"udp"`, `"icmp"`, `"any"`, or an array like
+`["tcp", "udp"]`; optional `expires_at` sets a Unix expiry timestamp):
 
 ```toml
 version = 1
@@ -290,14 +296,14 @@ Create `/etc/irohnet/node.toml` (or see [deploy/macos/node.toml.example](deploy/
 key_path = "/etc/irohnet/device.key"
 admin_pubkey = "<ADMIN_PUBKEY>"
 bundle_path = "/etc/irohnet/bundle.signed"    # Linux systemd: "/var/lib/irohnet/bundle.signed"
-status_socket_path = "/var/run/irohnet.sock"  # Linux: "/run/irohnet/irohnet.sock", Windows: "\\\\.\\pipe\\irohnet-status"
+status_socket_path = "/var/run/irohnet.sock"  # Linux: "/run/irohnet/status.sock", Windows: "\\\\.\\pipe\\irohnet-status"
 require_relay_v3 = true
 exclude_cidrs = ["100.64.0.0/10", "fd7a:115c:a1e0::/48"]
 dns_listen_addr = "127.0.0.1:10053"           # or "<virtual_ipv4>:53" (required for Windows NRPT)
 # dns_tld defaults to network_name from bundle.signed (e.g. "mesh"); set explicitly to override
 ```
 
-Inspect, start, and check live status (no root required for `status`):
+Inspect, start, and check live status (macOS `admin` users run `status` without `sudo`; on Linux use `sudo` or add your user to the `irohnet` group; on Windows use Administrator PowerShell):
 
 ```sh
 irohnet info --config /etc/irohnet/node.toml
@@ -344,9 +350,9 @@ The joining device proves possession of its `device.key` over QUIC TLS 1.3, rece
 | `irohnet init --key <path>` | Create a `0600` device key (idempotent) and print its `endpoint_id`. |
 | `irohnet info --config <node.toml>` | Show local `endpoint_id`, config, and active bundle summary without binding sockets. |
 | `irohnet up --config <node.toml>` | Run the node daemon (optional `--log-file`, `--log-max-bytes`, `--log-keep`). |
-| `irohnet status [--config \| --socket] [--json]` | Query live peers, paths, MTU, guard counters, and bundle serial (non-root). |
-| `irohnet bundle {keygen,sign,verify,show}` | Offline admin keygen, signing, signature verification, and bundle inspection. |
-| `irohnet dns resolver-config --config <node.toml>` | Print copy-pasteable macOS `/etc/resolver/`, Linux `resolvectl`, and Windows NRPT setup. |
+| `irohnet status [--config \| --socket] [--json]` | Query live peers, paths, MTU, guard counters, and bundle serial (`0660` socket / DACL pipe). |
+| `irohnet bundle {keygen,encrypt-key,sign,verify,show}` | Offline admin keygen (optional `--encrypt`), in-place key encryption, signing, verification, and inspection. |
+| `irohnet dns resolver-config --config <node.toml>` | Print copy-pasteable macOS `/etc/resolver/`, Linux `systemd-resolved`, and Windows NRPT setup. |
 | `irohnet invite [options]` | Host a temporary `irohnet/enroll/1` QR/link or PSK batch enrollment session. |
 | `irohnet join [--system <user>] [--multi <name>] <uri\|->` | Enroll a device and write its key, verified bundle, and `node.toml`. |
 
@@ -389,6 +395,8 @@ cargo +nightly fuzz run bundle -- -max_total_time=60
 cargo +nightly fuzz run policy -- -max_total_time=60
 cargo +nightly fuzz run dns -- -max_total_time=60
 cargo +nightly fuzz run invite -- -max_total_time=60
+cargo +nightly fuzz run conntrack -- -max_total_time=60
+cargo +nightly fuzz run packet_parse -- -max_total_time=60
 ```
 
 ## Upstream Relationship & License

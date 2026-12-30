@@ -3,8 +3,8 @@
 `irohnet` compiles and runs natively on Windows (`x86_64-pc-windows-msvc`), using:
 
 - **Wintun** (via EasyTier's built-in Windows TUN backend) for the virtual IPv4 adapter
-- **Windows Named Pipes** (`\\.\pipe\irohnet-status`) for read-only `irohnet status` IPC
-- **NTFS ACL hardening + `LockFileEx`** in `key_store_windows.rs` (strips inherited ACEs on newly generated `device.key`, grants access only to `SYSTEM`, `Administrators`, and the creating user, rejects symlinks/reparse points, and falls back to `device.pub` when `irohnet info` runs while the daemon holds the mandatory lock)
+- **Windows Named Pipes** (`\\.\pipe\irohnet-status`) for read-only `irohnet status` IPC (outbound-only pipe with a DACL restricted to `SYSTEM`, `Administrators`, and the creating user)
+- **NTFS ACL hardening + `LockFileEx`** in `key_store_windows.rs` (strips inherited ACEs on newly generated `device.key`, grants access only to `SYSTEM`, `Administrators`, and the creating user, verifies owner token SID and NTFS DACLs on load, rejects symlinks/reparse points, and falls back to `device.pub` when `irohnet info` runs while the daemon holds the mandatory lock)
 - **Windows NRPT** (Name Resolution Policy Table) for split-DNS (`*.<network_name>`) without touching global DNS
 
 ## 1. Quick Install from a Release Zip (PowerShell as Administrator)
@@ -26,13 +26,14 @@ powershell -ExecutionPolicy Bypass -File .\deploy\windows\trust-signing-cert.ps1
 .\deploy\windows\install-windows.ps1
 # (Or if you skipped trust-signing-cert.ps1: powershell -ExecutionPolicy Bypass -File .\deploy\windows\install-windows.ps1)
 
-# Join via invite link (writes device.key, bundle.signed, node.toml to C:\ProgramData\irohnet):
-irohnet.exe join --psk "$env:JOIN_PSK" 'irohnet://invite/...'
+# Join via invite link (writes device.key, bundle.signed, node.toml to C:\ProgramData\irohnet;
+# prefer --psk-file or $env:IROHNET_INVITE_PSK over passing --psk on the command line):
+irohnet.exe join --psk-file .\join.psk 'irohnet://invite/...'
 
 # Start the background service immediately (starts automatically on every reboot after this):
 Start-ScheduledTask -TaskName irohnet
 
-# Verify live mesh status (open a new PowerShell or use the full path if PATH hasn't refreshed):
+# Verify live mesh status in Administrator PowerShell (open a new shell or use the full path if PATH hasn't refreshed):
 & "C:\Program Files\irohnet\irohnet.exe" status
 ```
 
@@ -57,7 +58,7 @@ Official Windows releases are SHA-256 Authenticode-signed (with RFC 3161 timesta
   - SHA-1 thumbprint: `3A2CBD9A0AE51B6C770D5F653F37492BCAE44F78`
   - SHA-256 fingerprint: `95:4D:B0:89:97:C3:B7:E2:A4:94:EA:CD:87:E5:F4:D7:45:6A:DA:51:4C:1E:1D:6C:DE:B2:40:EE:2D:2E:A2:CC`
 
-Run `deploy\windows\trust-signing-cert.ps1` once per Windows machine (Administrator PowerShell) to install the Root CA into `LocalMachine\Root` and the Publisher cert into `LocalMachine\TrustedPublisher` (undo anytime with `trust-signing-cert.ps1 -Remove`). Once installed:
+Run `deploy\windows\trust-signing-cert.ps1` once per Windows machine (Administrator PowerShell) to install the Root CA into `LocalMachine\Root` and the Publisher cert into `LocalMachine\TrustedPublisher` (undo anytime with `trust-signing-cert.ps1 -Remove`). The script verifies the pinned SHA-256 certificate hashes above before importing and restricts the Root CA's Windows store enhanced key usage strictly to Code Signing (`1.3.6.1.5.5.7.3.3`) so Windows will never trust it for TLS/HTTPS or email. Once installed:
 - `Get-AuthenticodeSignature "C:\Program Files\irohnet\irohnet.exe"` reports `Valid`.
 - PowerShell runs `install-windows.ps1` and `uninstall-windows.ps1` cleanly under `RemoteSigned` and `AllSigned` with no bypass flag.
 - Future leaf-cert rotations signed by the same offline Root CA are trusted automatically.

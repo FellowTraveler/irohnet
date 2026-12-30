@@ -23,8 +23,10 @@ zones (`*.in-addr.arpa`) to enrolled mesh devices in `bundle.toml` via
   `dns_listen_addr` so large responses (DNSSEC, `SRV`, etc.) and RFC 2136
   dynamic updates work over both transports.
 - **No raw-IP forwarding / ACLs preserved:** Delegations target enrolled mesh
-  device names or `endpoint_id`s, and forwarded traffic traverses the mesh TUN
-  interface subject to `MeshGuard` policy rules.
+  device names or `endpoint_id`s. Outbound forwarding sockets bind to the node's
+  own mesh IPv4, traffic traverses the mesh TUN interface subject to `MeshGuard`
+  policy rules, and remote mesh clients querying a node's TUN IPv4 are checked
+  against `[policy]` before forwarding.
 
 ## 1. Enable in `node.toml`
 

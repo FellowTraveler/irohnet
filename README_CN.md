@@ -7,7 +7,7 @@
 **拥有 Tailscale 级别的 NAT 穿透与一条命令入网体验——但零云端账号、零在线控制服务器。**
 
 基于 [EasyTier](https://github.com/EasyTier/EasyTier)（`v2.7.2`）与
-[iroh](https://github.com/n0-computer/iroh)（`v1.7.0`，默认启用后量子混合密钥交换 `X25519MLKEM768`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS、Linux 与 Windows：整个控制面仅是一份由离线管理员签名的文件，通过 P2P Gossip 在全网安全同步。
+[iroh](https://github.com/n0-computer/iroh)（`v1.7.0`，在节点与入网握手中强制启用后量子混合密钥交换 `X25519MLKEM768`）构建的私有、默认拒绝（deny-by-default）Mesh VPN，适用于 macOS、Linux 与 Windows：整个控制面仅是一份由离线管理员签名的文件，通过 P2P Gossip 在全网安全同步。
 
 ## irohnet 解决什么问题？
 
@@ -27,7 +27,7 @@
 | **一次性二维码 / 链接一键入网** | 是（SSO） | CLI + 登录 | 否（手工配密钥/IP） | 否（手工签发证书） | **是（`irohnet invite` / `join`）** |
 | **无需逐台 SSH 即可实时吊销节点** | 是 | 是 | 否 | 需手动推送黑名单 | **是（P2P Gossip + 立即断开 QUIC）** |
 | **服务器失陷无法加节点或解密** | 是（需 Tailnet Lock） | 否（控制服务器可加节点） | 不适用 | 是 | **是（仅离线管理员 Ed25519 密钥有效）** |
-| **默认后量子混合密钥交换** | 是（两端均需 v1.106+） | 是（0.29.8+，客户端 v1.106+） | 仅手工配置 PSK | 否 | **是（`X25519MLKEM768`）** |
+| **后量子混合密钥交换** | 是（两端均需 v1.106+） | 是（0.29.8+，客户端 v1.106+） | 仅手工配置 PSK | 否 | **强制启用（`X25519MLKEM768`）** |
 
 *如果你需要托管 SSO/OAuth 且不介意使用云端或在线控制服务器，Tailscale 或 Headscale 非常合适。如果你追求零账号、零在线控制面攻击面、离线密钥主权以及全自托管 NAT 穿透，`irohnet` 正是为此而生。*
 
@@ -77,7 +77,7 @@ ssh mac-intel.mesh
 
 - **`easytier-core` / `easytier`（极简上游接口层）**：仅添加通用的 `NativeExternalTransport` 外部传输扩展点、`AllowedTunnelTypes` 隧道准入闸门（网格模式下限定为 `["iroh"]`）、多身份共享子网 TUN 支持与待准入连接防误清理保护；未注册外部传输时与上游 EasyTier 行为完全一致。
 - **`easytier-iroh/`（独立 workspace crate 与 `irohnet` 可执行文件）**：
-  - `key_store`：`0600` 设备与管理员 Ed25519 密钥存储、`fstat` 权限校验与守护进程互斥锁。
+  - `key_store` / `key_encrypt`：`0600`（及 Linux root 所属 `0640`/`0440`）设备与管理员 Ed25519 密钥存储、`fstat`/NTFS DACL 权限校验、可选 Argon2id + XChaCha20-Poly1305 口令加密 `admin.key` 以及守护进程互斥锁。
   - `endpoint` / `path_selector` / `admission`：`presets::Minimal` 端点、`MeshPathSelector`（防止 TUN-in-TUN 路由环路与误用 Tailscale 隧道）与 `EndpointHooks` 准入白名单。
   - `framing` / `tunnel` / `listener` / `connector`：基于 iroh QUIC Datagram 的 EasyTier `Tunnel` 实现，超 MTU 数据包自动回退至按需开启的单向 QUIC 流。
   - `bundle` / `bundle_store` / `bundle_sync` / `registry`：严格 Ed25519 签名 Bundle、`.serial` 防回滚持久化、`irohnet/bundle/1` 节点间同步与即时吊销连接注册表。
@@ -97,7 +97,9 @@ cargo build --release -p easytier-iroh --bin irohnet
 ### 1. 离线生成管理员签名密钥（切勿存放在普通节点上）
 
 ```sh
-irohnet bundle keygen --out admin.key
+irohnet bundle keygen --out admin.key --encrypt
+# 省略 --encrypt 可生成未加密的 0600 密钥，或后续原地加密已有密钥：
+# irohnet bundle encrypt-key --admin-key admin.key
 ```
 
 ### 2. 在每台设备上初始化设备密钥
@@ -122,7 +124,7 @@ irohnet bundle verify --admin-pubkey "$(cat admin.pub)" --in bundle.signed
 ```sh
 irohnet info --config /etc/irohnet/node.toml
 sudo irohnet up --config /etc/irohnet/node.toml
-# 运行时非 root 查询状态（自动检测默认套接字/Windows 命名管道，支持 --json）：
+# 运行时只读查询状态（macOS 本地 admin 用户免 sudo；Linux 需 sudo 或加入 irohnet 组；Windows 需管理员 PowerShell）：
 irohnet status
 ```
 

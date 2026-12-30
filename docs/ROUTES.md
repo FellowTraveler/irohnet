@@ -13,10 +13,12 @@ enrolled device) over iroh QUIC tunnels, governed strictly by the
 - **No OSPF route injection:** Clients pass `set_routes(Some(granted))` to
   EasyTier's route monitor, so rogue OSPF route advertisements never enter the
   OS routing table.
-- **Deny-by-default policy:** Even when a router is authorized to advertise a
-  subnet or exit node, clients cannot send packets through it without an
-  explicit `[[policy.rules]]` rule targeting `dst = ["cidr:<ipv4/prefix>"]` or
-  `dst = ["exit"]`.
+- **Deny-by-default policy & exit pinning:** Even when a router is authorized to
+  advertise a subnet or exit node, clients cannot send packets through it without
+  an explicit `[[policy.rules]]` rule targeting `dst = ["cidr:<ipv4/prefix>"]` or
+  `dst = ["exit"]`. When `use_exit_node` is configured, `MeshGuard` pins outbound
+  `EXIT_NODE` traffic strictly to that peer so another peer with `exit_node = true`
+  cannot hijack exit traffic.
 - **Userspace proxying (`smoltcp`):** Subnet routers and exit nodes enable
   EasyTier's built-in `smoltcp` TCP/UDP/ICMP proxy automatically, requiring no
   manual `iptables` or `pf` NAT rules on the router host.

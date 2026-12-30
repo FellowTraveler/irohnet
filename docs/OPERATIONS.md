@@ -26,10 +26,9 @@ sudo IROHNET_BIN=./target/release/irohnet ./deploy/macos/install-macos.sh
 
 This installs:
 - `/usr/local/bin/irohnet` and symlink `/usr/local/bin/meshctl -> irohnet`
-- `/etc/irohnet/device.key` (`0600`) and `/etc/irohnet/device.pub` (`0644`) — preserved if already present
+- `/etc/irohnet` (`0750 root:admin`) with `/etc/irohnet/device.key` (`0600`) and `/etc/irohnet/device.pub` (`0644`) — preserved if already present
 - `/etc/irohnet/node.toml` (template; never overwrites an existing file)
-- `/Library/LaunchDaemons/com.irohnet.daemon.plist`
-- `/etc/newsyslog.d/irohnet.conf` (rotates `/var/log/irohnet/irohnet.log` at 10 MiB, keeps 5 gzipped archives)
+- `/Library/LaunchDaemons/com.irohnet.daemon.plist` (rotates `/var/log/irohnet/irohnet.log` in-process via `--log-file`, `0640 root:admin`)
 
 Edit `/etc/irohnet/node.toml`, copy `bundle.signed` to `/etc/irohnet/bundle.signed`, then start:
 
@@ -45,7 +44,7 @@ meshctl status
 meshctl status --json
 ```
 
-`status` queries the daemon's read-only Unix socket (`/var/run/irohnet.sock`) without touching `device.key` or binding an iroh endpoint.
+`status` queries the daemon's read-only Unix socket (`/var/run/irohnet.sock`, `0660 root:admin`, accessible to local `admin` users without `sudo`) without touching `device.key` or binding an iroh endpoint.
 
 ### Uninstalling on macOS
 
@@ -61,19 +60,19 @@ sudo ./deploy/macos/uninstall-macos.sh --purge   # removes everything
 Download and install directly from the [GitHub Releases](https://github.com/FellowTraveler/irohnet/releases) page:
 
 ```sh
-sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.2/irohnet-0.1.2-1.$(uname -m).rpm"
+sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.5/irohnet-0.1.5-1.$(uname -m).rpm"
 ```
 
 The RPM installs `/usr/bin/irohnet` (plus `/usr/bin/meshctl` symlink), `/usr/lib/systemd/system/irohnet.service`, `/usr/lib/systemd/system/irohnet@.service`, `/usr/lib/sysusers.d/irohnet.conf` (creating system user `irohnet` with home `/var/lib/irohnet`), `/etc/irohnet` (`0750 root:irohnet`), and `/var/lib/irohnet` (`0750 irohnet:irohnet`). Subsequent RPM upgrades restart running `irohnet` / `irohnet@*` services automatically.
 
 ### Cutting a new official release
 
-Versions follow SemVer in `easytier-iroh/Cargo.toml` and use `irohnet-v<X.Y.Z>` git tags (keeping upstream EasyTier `v2.x.y` tags separate). Pushing a matching tag runs `.github/workflows/irohnet-release.yml`, builds and verifies RPMs on both `fedora:44` and `fedora:45`, builds macOS `.pkg` + `.tar.gz`, Linux `.tar.gz`, and Authenticode-signed Windows `.zip` (with RFC 3161 timestamps and real `AllSigned` E2E verification on `windows-latest`), and publishes the GitHub Release with `SHA256SUMS.txt`:
+Versions follow SemVer in `easytier-iroh/Cargo.toml` and use `irohnet-v<X.Y.Z>` git tags (keeping upstream EasyTier `v2.x.y` tags separate). Pushing a matching tag runs `.github/workflows/irohnet-release.yml`, builds and verifies RPMs on both `fedora:44` and `fedora:45`, builds macOS `.pkg` + `.tar.gz`, Linux `.tar.gz`, and Authenticode-signed Windows `.zip` (signed in an isolated job with RFC 3161 timestamps and real `AllSigned` E2E verification on `windows-latest`), and publishes the GitHub Release with `SHA256SUMS.txt` and SLSA build provenance attestations (`gh attestation verify <asset> --owner FellowTraveler`):
 
 ```sh
 # After bumping version in easytier-iroh/Cargo.toml and committing on main:
-git tag -a irohnet-v0.1.2 -m "irohnet 0.1.2"
-git push origin irohnet-v0.1.2
+git tag -a irohnet-v0.1.5 -m "irohnet 0.1.5"
+git push origin irohnet-v0.1.5
 ```
 
 ### Manual Linux systemd install (from source or tarball)
@@ -85,9 +84,10 @@ sudo IROHNET_BIN=target/release/irohnet ./deploy/linux/install-linux.sh
 # Turnkey system join: creates the `irohnet` system user (home /var/lib/irohnet) if missing,
 # places bundle.signed in the service home dir, keeps /etc/irohnet read-only (0440 key),
 # and configures all ownership and permissions automatically:
-sudo irohnet join --psk "$JOIN_PSK" --system irohnet 'irohnet://invite/...'
+sudo irohnet join --psk-file /path/to/join.psk --system irohnet 'irohnet://invite/...'
 sudo systemctl enable --now irohnet
-meshctl status
+# Run with sudo, or add your user to the `irohnet` group (/run/irohnet/status.sock is 0660 irohnet:irohnet):
+sudo meshctl status
 ```
 
 To remove the Linux service and binary (preserving `/etc/irohnet` unless `--purge` is passed):
@@ -103,20 +103,15 @@ sudo ./deploy/linux/uninstall-linux.sh
 1. Give each mesh a **non-overlapping `subnet`** in its `bundle.toml` (e.g. `10.77.0.0/16`, `10.78.0.0/16`, `10.79.0.0/16`).
 2. Join each network with `--system <user> --multi <name>` (places config in `/etc/irohnet/<name>`, mutable `bundle.signed` in `<service_home>/<name>`, and `status_socket_path` in `/run/irohnet/<name>/status.sock` with hardened permissions):
    ```sh
-   sudo irohnet join --psk "$WORK_PSK" --system irohnet --multi work 'irohnet://invite/...'
-   sudo irohnet join --psk "$HOME_PSK" --system irohnet --multi home 'irohnet://invite/...'
+   sudo irohnet join --psk-file ./work.psk --system irohnet --multi work 'irohnet://invite/...'
+   sudo irohnet join --psk-file ./home.psk --system irohnet --multi home 'irohnet://invite/...'
    ```
-3. Set a fixed `dev_name` (e.g. `iroh-work`, `iroh-home`) and `dns_listen_addr = "<local-virtual-ipv4>:10053"` in each `/etc/irohnet/<name>/node.toml` if you want firewall-pinned interface names and per-interface `systemd-resolved` split-DNS:
-   ```sh
-   sudo resolvectl dns iroh-home 10.77.0.1:10053
-   sudo resolvectl domain iroh-home '~home'
-   sudo resolvectl dnssec iroh-home no
-   ```
+3. Give each mesh a distinct `dns_listen_addr` (for example `127.0.0.1:10053` and `127.0.0.1:10054`) and add an interface-independent `/etc/systemd/dns-delegate.d/irohnet-<name>.dns-delegate` drop-in per mesh (see [docs/DNS.md](DNS.md)). Set `dev_name` (e.g. `iroh-work`, `iroh-home`) only if you need fixed interface names for host firewall rules.
 4. Start each instance:
    ```sh
    sudo systemctl enable --now irohnet@work irohnet@home
-   meshctl status --socket /run/irohnet/work/status.sock
-   meshctl status --socket /run/irohnet/home/status.sock
+   sudo meshctl status --socket /run/irohnet/work/status.sock
+   sudo meshctl status --socket /run/irohnet/home/status.sock
    ```
 
 ### Multiple device keys / identities in one process (`extra_key_paths`)
@@ -160,14 +155,15 @@ irohnet invite \
 # Add --invert-qr on dark terminals, --no-qr for link-only, --timeout 2h,
 # --ip 10.77.0.x, or --push-bundle /var/lib/irohnet/bundle.signed.
 
-# Unattended batch invite with out-of-band PSK (defaults to 24h timeout; PSK is never in URI/QR):
+# Unattended batch invite with out-of-band PSK (>= 12 chars; defaults to 24h timeout; PSK is never in URI/QR):
 irohnet invite \
   --admin-key ~/.config/irohnet-admin/admin.key \
   --bundle /var/lib/irohnet/work/bundle.signed \
-  --psk "$JOIN_PSK" \
+  --psk-file ~/.config/irohnet-admin/join.psk \
   --max-uses 10 \
   --tag servers
 ```
+(If `admin.key` is passphrase-encrypted, `irohnet invite` prompts once at startup — or reads `--passphrase-file` / `IROHNET_ADMIN_KEY_PASSPHRASE`.)
 
 On the new device, scan the QR code or paste the printed link:
 
@@ -179,7 +175,7 @@ printf '%s\n' 'irohnet://invite/...' | IROHNET_INVITE_PSK="$JOIN_PSK" sudo -E ir
 
 `irohnet join` generates (or reuses) `/etc/irohnet/device.key` (`0600`), proves key ownership via QUIC TLS 1.3 to the ephemeral inviter endpoint, verifies the newly signed bundle against the pinned `admin_pubkey`, and writes `bundle.signed` and `node.toml` (omitting `dns_tld` when it matches `network_name` in `bundle.signed`, so `node.toml` inherits `network_name` automatically).
 
-- **Parallel-safe invites:** Multiple concurrent `irohnet invite` sessions targeting the same bundle automatically serialize via an OS file lock (`<bundle>.enroll.lock`) across `read → allocate serial/IP → sign → deliver → commit`, preventing duplicate serials or IP collisions.
+- **Parallel-safe invites & anti-equivocation:** Multiple concurrent `irohnet invite` sessions targeting the same bundle serialize via `<bundle>.enroll.lock`, and `bundle sign` / `invite` share `<admin_key>.sign.lock` and `<admin_key>.serial` to prevent signing conflicting bundles at the same serial. Committed bundles are written before sending and re-delivered verbatim if a client retries after a disconnect.
 - **Zero-touch self-bootstrap:** When the newly enrolled device starts, you do **not** need to copy `bundle.signed` onto an existing mesh node. The new node connects on `irohnet/bundle/1` and presents its admin-signed newer bundle provisionally; the receiving peer verifies the Ed25519 admin signature, strictly newer serial, and caller membership before sending any reply, admitting the peer, and gossiping the bundle across the mesh.
 
 ### Scalable peering & lazy tunneling (`node.toml`)
@@ -193,9 +189,25 @@ max_active_tunnels = 32
 idle_tunnel_timeout_secs = 300
 ```
 
-## 4. Rotating membership, policy, or revoking a device
+## 4. Admin key encryption & rotating membership, policy, or revoking a device
 
-1. On your offline admin machine, edit `bundle.toml` and **increment `serial`**.
+### Passphrase-protecting `admin.key`
+
+Encrypt `admin.key` at rest (Argon2id + XChaCha20-Poly1305) when creating it or migrate an existing plaintext `admin.key` in place (same `admin_pubkey`, no mesh disruption):
+
+```sh
+# New encrypted admin key (prompts for passphrase, >= 12 bytes):
+irohnet bundle keygen --out admin.key --encrypt
+
+# Encrypt an existing raw admin.key in place:
+irohnet bundle encrypt-key --admin-key admin.key
+```
+
+`bundle sign` and `invite` detect encrypted keys automatically and prompt on a TTY, or accept `--passphrase-file <path>` / `IROHNET_ADMIN_KEY_PASSPHRASE` for non-interactive use.
+
+### Updating or revoking a device
+
+1. On your offline admin machine, edit `bundle.toml` and **increment `serial`** (optionally set `expires_at = <unix_timestamp>` to bound bundle validity).
 2. Sign offline:
    ```sh
    irohnet bundle sign --admin-key admin.key --in bundle.toml --out bundle.signed
