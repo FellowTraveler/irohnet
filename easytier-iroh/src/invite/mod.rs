@@ -28,8 +28,8 @@ pub const DEFAULT_PSK_INVITE_TTL_SECS: u64 = 86_400;
 
 pub use client::{JoinOutcome, join_with_invite, join_with_invite_psk};
 pub use provisioning::{
-    generate_node_toml, next_available_ipv4, now_unix_secs, sanitize_device_name,
-    validate_explicit_device_name,
+    DEFAULT_TUN_DEV_NAME, NodeTomlOptions, default_join_dev_name, generate_node_toml,
+    next_available_ipv4, now_unix_secs, sanitize_device_name, validate_explicit_device_name,
 };
 pub use server::{ApprovalDecision, EnrolledDevice, InviteServer, InviteServerConfig, PendingJoin};
 pub use token::{INVITE_URI_PREFIX, InviteToken};

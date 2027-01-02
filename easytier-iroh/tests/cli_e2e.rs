@@ -215,7 +215,21 @@ dns_listen_addr = "127.0.0.1:10053"
         .unwrap();
     assert!(!out.status.success());
 
-    // 7. `irohnet join` on malformed link fails cleanly
+    // 7. `irohnet join` exposes `--dev-name`, rejects invalid `--dev-name`, and rejects malformed links
+    let out = Command::new(irohnet_bin())
+        .args(["join", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("--dev-name"));
+
+    let out = Command::new(irohnet_bin())
+        .args(["join", "--dev-name", "", "https://not-an-invite"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("dev_name"));
+
     let out = Command::new(irohnet_bin())
         .args(["join", "https://not-an-invite", "--out-dir"])
         .arg(dir.path().join("join-out"))

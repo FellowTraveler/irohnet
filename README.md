@@ -355,7 +355,7 @@ The joining device proves possession of its `device.key` over QUIC TLS 1.3, rece
 | `irohnet bundle {keygen,encrypt-key,sign,verify,show}` | Offline admin keygen (optional `--encrypt`), in-place key encryption, signing, verification, and inspection. |
 | `irohnet dns resolver-config --config <node.toml>` | Print copy-pasteable macOS `/etc/resolver/`, Linux `systemd-resolved`, and Windows NRPT setup. |
 | `irohnet invite [options]` | Host a temporary `irohnet/enroll/1` QR/link or PSK batch enrollment session. |
-| `irohnet join [--system <user>] [--multi <name>] <uri\|->` | Enroll a device and write its key, verified bundle, and `node.toml`. |
+| `irohnet join [--system <user>] [--multi <name>] [--dev-name <ifname>] <uri\|->` | Enroll a device and write its key, verified bundle, and `node.toml`. |
 
 Key optional `node.toml` settings beyond the Quick Start:
 

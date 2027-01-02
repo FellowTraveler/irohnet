@@ -9,6 +9,8 @@
 mod builder;
 mod validate;
 
+pub use self::validate::validate_dev_name;
+
 use std::{
     net::{Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},

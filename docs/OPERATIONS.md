@@ -106,7 +106,7 @@ sudo ./deploy/linux/uninstall-linux.sh
    sudo irohnet join --psk-file ./work.psk --system irohnet --multi work 'irohnet://invite/...'
    sudo irohnet join --psk-file ./home.psk --system irohnet --multi home 'irohnet://invite/...'
    ```
-3. Give each mesh a distinct `dns_listen_addr` (for example `127.0.0.1:10053` and `127.0.0.1:10054`) and add an interface-independent `/etc/systemd/dns-delegate.d/irohnet-<name>.dns-delegate` drop-in per mesh (see [docs/DNS.md](DNS.md)). Set `dev_name` (e.g. `iroh-work`, `iroh-home`) only if you need fixed interface names for host firewall rules.
+3. Give each mesh a distinct `dns_listen_addr` (for example `127.0.0.1:10053` and `127.0.0.1:10054`) and add an interface-independent `/etc/systemd/dns-delegate.d/irohnet-<name>.dns-delegate` drop-in per mesh (see [docs/DNS.md](DNS.md)). On Linux and Windows, `irohnet join` defaults `dev_name` to `irohnet` (or `iroh-<name>` with `--multi <name>`); pass `--dev-name <ifname>` to override.
 4. Start each instance:
    ```sh
    sudo systemctl enable --now irohnet@work irohnet@home

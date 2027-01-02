@@ -51,6 +51,9 @@ impl NodeConfig {
             "key_path must not be empty"
         );
         self.validate_extra_keys()?;
+        if let Some(ref dev) = self.dev_name {
+            validate_dev_name(dev)?;
+        }
         self.validate_transport_and_dns()?;
         ensure!(
             self.idle_tunnel_timeout_secs >= MIN_IDLE_TUNNEL_TIMEOUT_SECS,
@@ -171,4 +174,31 @@ impl NodeConfig {
         );
         Ok(())
     }
+}
+
+/// Validates a TUN interface name (`dev_name` in `node.toml` or `irohnet join --dev-name`).
+pub fn validate_dev_name(raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    ensure!(!trimmed.is_empty(), "dev_name must not be empty");
+    ensure!(
+        trimmed.len() <= 64,
+        "dev_name {trimmed:?} must be at most 64 bytes"
+    );
+    #[cfg(target_os = "linux")]
+    ensure!(
+        trimmed.len() <= 15,
+        "Linux dev_name {trimmed:?} must be at most 15 bytes (IFNAMSIZ - 1)"
+    );
+    ensure!(
+        !trimmed
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '/' | '\\')),
+        "dev_name {trimmed:?} contains invalid characters"
+    );
+    #[cfg(unix)]
+    ensure!(
+        !trimmed.chars().any(char::is_whitespace),
+        "dev_name {trimmed:?} must not contain whitespace"
+    );
+    Ok(trimmed.to_owned())
 }

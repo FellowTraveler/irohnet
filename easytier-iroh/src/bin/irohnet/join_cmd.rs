@@ -11,9 +11,10 @@ use clap::Args;
 use easytier_iroh::{
     bundle::{BundleStore, validate_device_name},
     bundle_store::{atomic_write, atomic_write_with_mode},
+    config::validate_dev_name,
     invite::{
-        InviteToken, generate_node_toml, join_with_invite_psk, now_unix_secs, sanitize_device_name,
-        validate_explicit_device_name,
+        InviteToken, NodeTomlOptions, default_join_dev_name, generate_node_toml,
+        join_with_invite_psk, now_unix_secs, sanitize_device_name, validate_explicit_device_name,
     },
     key_store::load_or_create_and_lock,
 };
@@ -44,6 +45,10 @@ pub struct JoinArgs {
     /// Override device hostname advertised to the admin (default: invite name or OS hostname).
     #[arg(long)]
     pub name: Option<String>,
+
+    /// TUN interface name written into node.toml as `dev_name` (default on Linux/Windows: `irohnet`, or `iroh-<multi>`).
+    #[arg(long)]
+    pub dev_name: Option<String>,
 
     /// IPC socket/pipe path written into node.toml for `irohnet status`.
     #[arg(long)]
@@ -83,6 +88,7 @@ impl fmt::Debug for JoinArgs {
             .field("system", &self.system)
             .field("multi", &self.multi)
             .field("name", &self.name)
+            .field("dev_name", &self.dev_name)
             .field("status_socket", &self.status_socket)
             .field("require_relay_v3", &self.require_relay_v3)
             .field("allow_relay_v2", &self.allow_relay_v2)
@@ -93,6 +99,11 @@ impl fmt::Debug for JoinArgs {
 }
 
 pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
+    let dev_name = match args.dev_name.as_deref() {
+        Some(raw) => Some(validate_dev_name(raw)?),
+        None => default_join_dev_name(args.multi.as_deref()),
+    };
+
     let raw_uri = if args.invite_uri.trim() == "-" {
         let mut buf = String::new();
         io::stdin()
@@ -234,15 +245,16 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
         .to_ascii_lowercase();
     let explicit_dns_tld =
         (outcome.dns_tld != bundle_net_lower).then_some(outcome.dns_tld.as_str());
-    let node_toml = generate_node_toml(
-        invite.admin_pubkey,
-        &paths.key_path,
-        &paths.bundle_path,
-        &paths.status_socket,
-        explicit_dns_tld,
+    let node_toml = generate_node_toml(&NodeTomlOptions {
+        admin_pubkey: invite.admin_pubkey,
+        key_path: &paths.key_path,
+        dev_name: dev_name.as_deref(),
+        bundle_path: &paths.bundle_path,
+        status_socket_path: &paths.status_socket,
+        dns_tld: explicit_dns_tld,
         require_relay_v3,
-        invite.relay_auth_token.as_deref(),
-    )?;
+        relay_auth_token: invite.relay_auth_token.as_deref(),
+    })?;
     let node_toml_mode = if system_account.is_some() {
         0o640
     } else if invite.relay_auth_token.is_some() {
@@ -261,6 +273,7 @@ pub async fn cmd_join(args: JoinArgs) -> anyhow::Result<()> {
         &invite,
         &outcome,
         &paths,
+        dev_name.as_deref(),
         system_account.as_ref(),
         args.multi.as_deref(),
     );
@@ -279,6 +292,7 @@ fn print_join_success(
     invite: &InviteToken,
     outcome: &easytier_iroh::invite::JoinOutcome,
     paths: &JoinPaths,
+    dev_name: Option<&str>,
     system_account: Option<&SystemAccount>,
     multi: Option<&str>,
 ) {
@@ -293,6 +307,9 @@ fn print_join_success(
     println!("  device_key:    {}", paths.key_path.display());
     println!("  bundle_signed: {}", paths.bundle_path.display());
     println!("  node_toml:     {}", paths.node_toml_path.display());
+    if let Some(dev) = dev_name {
+        println!("  dev_name:      {dev}");
+    }
     if let Some(acct) = system_account {
         println!(
             "  system_user:   {} (uid {}, gid {}, home {})",
