@@ -60,7 +60,7 @@ sudo ./deploy/macos/uninstall-macos.sh --purge   # removes everything
 Download and install directly from the [GitHub Releases](https://github.com/FellowTraveler/irohnet/releases) page:
 
 ```sh
-sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.6/irohnet-0.1.6-1.$(uname -m).rpm"
+sudo dnf install -y "https://github.com/FellowTraveler/irohnet/releases/download/irohnet-v0.1.7/irohnet-0.1.7-1.$(uname -m).rpm"
 ```
 
 The RPM installs `/usr/bin/irohnet` (plus `/usr/bin/meshctl` symlink), `/usr/lib/systemd/system/irohnet.service`, `/usr/lib/systemd/system/irohnet@.service`, `/usr/lib/sysusers.d/irohnet.conf` (creating system user `irohnet` with home `/var/lib/irohnet`), `/etc/irohnet` (`0750 root:irohnet`), and `/var/lib/irohnet` (`0750 irohnet:irohnet`). Subsequent RPM upgrades restart running `irohnet` / `irohnet@*` services automatically.
@@ -71,8 +71,8 @@ Versions follow SemVer in `easytier-iroh/Cargo.toml` and use `irohnet-v<X.Y.Z>` 
 
 ```sh
 # After bumping version in easytier-iroh/Cargo.toml and committing on main:
-git tag -a irohnet-v0.1.6 -m "irohnet 0.1.6"
-git push origin irohnet-v0.1.6
+git tag -a irohnet-v0.1.7 -m "irohnet 0.1.7"
+git push origin irohnet-v0.1.7
 ```
 
 ### Manual Linux systemd install (from source or tarball)
